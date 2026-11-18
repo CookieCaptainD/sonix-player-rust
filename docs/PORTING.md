@@ -74,7 +74,9 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
 1. ✅ `system/core/config`, `system/input/hookclicks`, `system/input/keymap` (+ 17 Tests)
 2. Rest von `system/core`: ✅ base64, md5, sha1, sha256, utils (aufgeteilt in `utils`, `thread`, `mem`, `crumb`), json; ⏳ lang, logging
    (35 Tests, Windows + Linux via `tools/test-linux.sh`)
-3. `system/input` (kana, kblayout, jpdict) – reines Rust
+3. ✅ `system/input` komplett: hookclicks, keymap, kana, kblayout, jpdict (Daten per `tools/gen_jpdict_rs.py`
+   aus `jpdict_data.c` erzeugt, byte-identisch, GPL-3-Hinweis übernommen); 50 Tests.
+   `kblayout` bekommt die Oberflächensprache als Parameter statt `lang_current()`.
 4. **Toolchain-Meilenstein:** ✅ Toolchain + nightly + `tools/build-r1.sh` + `check-abi`; ⏳ Start auf dem R1
 5. `sonix-ffi`: LVGL + freetype + Decoder-Libs + SQLite + Gearboy per `cc`/`bindgen`
 6. `system/device`, `audio`, `decode`, `playback`, `library/db` (Hot Paths: Audio/Decoder mit `opt-level=3` pro Paket)
