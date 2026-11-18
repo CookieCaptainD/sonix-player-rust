@@ -96,6 +96,28 @@ pub fn has_extension(name: &str, ext: &str) -> bool {
     n.len() >= e.len() && n[n.len() - e.len()..].eq_ignore_ascii_case(e)
 }
 
+/// `pread`: up to `buf.len()` bytes at `off`, without moving the file's
+/// position; 0 at the end or on an error.
+pub fn pread(f: &fs::File, buf: &mut [u8], off: u64) -> usize {
+    #[cfg(unix)]
+    let r = std::os::unix::fs::FileExt::read_at(f, buf, off);
+    #[cfg(windows)]
+    let r = std::os::windows::fs::FileExt::seek_read(f, buf, off);
+    r.unwrap_or(0)
+}
+
+/// `pread` until `buf` is full; false on a short file or an error.
+pub fn pread_exact(f: &fs::File, buf: &mut [u8], off: u64) -> bool {
+    let mut done = 0;
+    while done < buf.len() {
+        match pread(f, &mut buf[done..], off + done as u64) {
+            0 => return false,
+            n => done += n,
+        }
+    }
+    true
+}
+
 /// Size in bytes, `None` on failure (C: -1).
 pub fn file_size(path: impl AsRef<Path>) -> Option<u64> {
     fs::metadata(path).ok().map(|m| m.len())
