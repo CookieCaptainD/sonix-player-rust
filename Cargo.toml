@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/sonix-system", "crates/sonix-player"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+# Rust std on *-linux-gnu needs glibc >= 2.17; the R1 has 2.22.
+rust-version = "1.80"
+
+[profile.release]
+# Matches the C build: the player never unwinds, and abort keeps the binary small.
+panic = "abort"
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+debug = true # strip into sonix_player / keep sonix_player_debug, as the Makefile does
+
+[profile.dev]
+panic = "abort"

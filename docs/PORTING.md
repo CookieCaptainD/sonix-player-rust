@@ -1,0 +1,92 @@
+# Rust-Port von sonix-player – Machbarkeit und Plan
+
+Stand: Stufe 2 läuft. Eigenes Repo `C:\t\git\sonix-player-rust`; das C-Repo wird daneben unter
+`../sonix-player` erwartet und bleibt unverändert.
+
+## 1. Was der C-Build heute tut (Makefile)
+
+| | Host (`make host`) | R1 (`make target`) |
+|---|---|---|
+| Compiler | gcc/g++ (Linux) | Rockbox-Toolchain `mipsel-rockbox-linux-gnu-gcc` (GCC 9, glibc 2.27), via `rockboxdev/rockboxdev.sh` gebaut |
+| Flags | `-O3 -DHOST_BUILD` | `-march=mips32r2 -mno-madd4 -mplt -ffunction-sections`, `-O2` / `-O3` für Audio, Decoder, GB-Core, LVGL-Renderer |
+| Libs | SDL2, freetype, opusfile, wavpack (System), alsa | statisch: freetype 2.13.3, ogg 1.3.5, opus 1.4 (fixed-point), opusfile 0.12, wavpack 5.6.0; dynamisch: libasound, pthread, m, dl; `-static-libstdc++ -static-libgcc` |
+| Mitgebaut | LVGL 9.6.0 (git clone), SQLite-Amalgamation, Gearboy (C++), miniz, tjpgd, ALAC/APE-Decoder | dto. |
+| Nachkontrolle | – | `check-abi`: kein Symbol über GLIBC_2.22; `glibc_compat.h` biegt `powf/expf/logf/exp2f/log2f` (+double) per `.symver` zurück |
+| Extra | | `sonix_launch` (freestanding, `-nostdlib`) |
+
+Umfang `src/`: 238 `.c`, 40 `.cpp`, 305 `.h` (davon GUI ~206 Dateien, Gearboy ~94, System ~280).
+
+## 2. Was für Rust auf dem R1 realistisch ist
+
+* **Target:** `mipsel-unknown-linux-gnu` existiert, ist aber seit Rust 1.72 **Tier 3**: kein vorgebautes `std`, also **nightly + `rust-src` + `-Zbuild-std`**. Das LLVM-MIPS-Backend ist gepflegt; Kompilieren klappt, nur ohne Garantie/CI von Rust.
+* **glibc:** Rust-`std` braucht glibc ≥ 2.17, das Gerät hat 2.22 → passt. Neuere Funktionen (statx, getrandom, copy_file_range) bindet `std` schwach/über `syscall` → unkritisch.
+* **Das eigentliche Risiko ist dasselbe wie in C:** gelinkt wird gegen die glibc 2.27 der Toolchain. Rust ruft für `f32::powf/exp/ln/…` die libm auf → genau die Symbole, die `glibc_compat.h` heute zurückbiegt. Lösung: Mathe über das reine Rust-Crate `libm` (keine glibc-Symbole) und den `check-abi`-Schritt als Skript beibehalten (readelf aus der Toolchain).
+* **Linker:** die Rockbox-gcc als Linker (`.cargo/config.toml`); `-C target-cpu=mips32r2`, `+nomadd4`, `-static-libgcc`, `--gc-sections` sind eingetragen. `-mplt`/non-PIC hat in Rust kein 1:1-Gegenstück (`-C relocation-model=static` + Nicht-PIE prüfen, wenn der erste Gerätebuild steht).
+* **musl statt glibc?** Nein: libasound/bluealsa kommen dynamisch vom Gerät; ein statisches musl-Binary kann sie nicht laden.
+* **mips32 hat keine 64-Bit-Atomics** → `AtomicU64` gibt es nicht; Crates, die das voraussetzen, scheiden aus (bei Abhängigkeiten darauf achten).
+* **Kein Big-Bang möglich:** LVGL ist C. Solange die GUI LVGL nutzt, muss ein C-Cross-Compiler im Build sein (`cc`-Crate mit der Rockbox-gcc). Ein Rust-only-Binary gäbe es nur mit Ersatz für LVGL (z. B. Slint) – das wäre ein Neuschreiben der GUI, kein Port.
+
+### Stand R1-Build (2026-11-18, WSL Ubuntu 20.04)
+
+* In WSL installiert: build-essential, texinfo, bison, flex, libtool(-bin), autotools, pkg-config, gmp/mpfr/mpc-dev; rustup mit nightly + rust-src.
+* Rockbox-Toolchain nach `/opt/rockbox-toolchain` (Linux-Dateisystem, nicht `/mnt/c`). Stolpersteine beim Bauen:
+  `rockboxdev.sh` ist im Windows-Checkout CRLF → aus einer LF-Kopie bauen; `libtool` steckt in `libtool-bin`;
+  für `glib` braucht `pkg-config` `PKG_CONFIG_LIBDIR`/`PKG_CONFIG_SYSROOT_DIR` auf den Sysroot;
+  `--restart=…` wendet die Patches erneut an und bricht ab (Kopie mit `patch -N`); nach dem ersten
+  glib-Fehlschlag musste `glib-2.46.2/` neu entpackt werden. Danach vollständig: gcc/g++ 9.5, glibc 2.27,
+  alsa-lib, zlib, libffi, glib, expat, dbus.
+  Der C-Makefile erwartet die Toolchain unter `sonix-player/rockbox-toolchain`; für den C-Build dort
+  `ROCKBOX_TOOLCHAIN_DIR=/opt/rockbox-toolchain` übergeben (oder `CROSS_CC`/`CROSS_CXX`).
+* `tools/build-r1.sh` (mit `ROCKBOX_TOOLCHAIN=/opt/rockbox-toolchain CARGO_TARGET_DIR=/root/sonix-rust-target`):
+  **baut**, `check-abi` **ok** (höchstes Symbol GLIBC_2.16), ELF `o32, mips32r2`, gestrippt 380 KB.
+* Offen:
+  * Das Binary braucht `libgcc_s.so.1` dynamisch (Rusts `unwind`-Crate linkt es trotz `-static-libgcc`), nur Symbole GCC_3.0/3.3 → auf dem Gerät vorhanden prüfen (`ls /lib/libgcc_s.so.1`); der C-Build vermeidet es.
+  * Code ist PIC (`pic, cpic`); Gegenstück zu `-mplt` (non-PIC + PLT) erst bei Performance-Arbeit angehen.
+  * Noch nicht auf dem Gerät gestartet.
+* `+nomadd4` gestrichen: rustc fusioniert nie `a*b+c` (kein fp-contract), `-mno-madd4`-Semantik gilt ohnehin.
+
+### Weitere Hinweise zur Umgebung
+
+1. **Host-Build unter Windows:** reine Rust-Teile bauen und testen (siehe unten). Der Host-Build des *ganzen* Players (C-Teile per FFI: POSIX, ALSA, pthread) läuft wie der C-`host` nur unter Linux. Der Rust-Host-Build sollte daher ebenfalls in WSL laufen, sobald dort ein gcc ist; unter Windows bleiben Unit-Tests.
+2. Hinweis: auf dieser Maschine zeigt `link.exe` im PATH auf uutils-coreutils, und VS 18 hat keine C++-Libs. Gebaut wird daher in der VS-2019-BuildTools-Umgebung:
+   `cmd /c "\"C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools\VC\Auxiliary\Build\vcvars64.bat\" && cargo test --workspace"`
+
+## 3. Architektur
+
+```
+sonix-player-rust/
+  crates/sonix-system   Port von src/system (reines Rust, plattformneutral testbar)
+  crates/sonix-player   Binary: Feature `host` (+ `sdl`) bzw. `target`
+  (später) crates/sonix-ffi   build.rs mit cc-Crate: LVGL, SQLite, Gearboy, Decoder-Libs, freetype
+  (später) crates/sonix-gui   Port von src/gui gegen LVGL-Bindings
+```
+
+**Bleibt zunächst C/C++ hinter FFI** (fremder Code, gut getestet, Port bringt nichts):
+LVGL 9.6, freetype, ogg/opus/opusfile, wavpack, SQLite-Amalgamation, Gearboy-Core (C++), miniz, tjpgd.
+Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut SQLite selbst), `miniz_oxide`, `jpeg-decoder`/`zune-jpeg`, ALAC/APE ggf. via `symphonia`.
+
+**Wird nach Rust portiert** (eigener Code): `src/system/*`, `src/gui/*` (gegen LVGL-FFI), `main.c`, `launcher/sonix_launch.c` (als `#![no_std]`, eigenes Crate).
+
+**Übergangsphase:** Damit der Player jederzeit lauffähig bleibt, kann das Rust-Crate auch als `staticlib` in den C-Build gelinkt werden und Module einzeln ersetzen (C ruft `#[no_mangle] extern "C"`-Funktionen). Das ist der sicherste Weg, Verhalten auf dem Gerät modulweise zu vergleichen.
+
+## 4. Reihenfolge
+
+1. ✅ `system/core/config`, `system/input/hookclicks`, `system/input/keymap` (+ 17 Tests)
+2. Rest von `system/core`: ✅ base64, md5, sha1, sha256, utils (aufgeteilt in `utils`, `thread`, `mem`, `crumb`), json; ⏳ lang, logging
+   (35 Tests, Windows + Linux via `tools/test-linux.sh`)
+3. `system/input` (kana, kblayout, jpdict) – reines Rust
+4. **Toolchain-Meilenstein:** ✅ Toolchain + nightly + `tools/build-r1.sh` + `check-abi`; ⏳ Start auf dem R1
+5. `sonix-ffi`: LVGL + freetype + Decoder-Libs + SQLite + Gearboy per `cc`/`bindgen`
+6. `system/device`, `audio`, `decode`, `playback`, `library/db` (Hot Paths: Audio/Decoder mit `opt-level=3` pro Paket)
+7. `system/net`, `bluetooth`, `streaming`, `lastfm`, `remote`, `ebook`, `image`, `gearboy`
+8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe
+9. `main.c`, `sonix_launch`
+
+## 5. Build
+
+```
+cargo test --workspace            # Host, Unit-Tests
+cargo run                         # Host-Binary (Konsole)
+cargo run --features sdl          # Host mit SDL-Fenster (braucht CMake + C-Compiler)
+tools/build-r1.sh                 # R1 (Linux/WSL): cargo +nightly r1, strip, check-abi
+```

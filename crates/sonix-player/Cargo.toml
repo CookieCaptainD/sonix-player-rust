@@ -1,0 +1,25 @@
+[package]
+name = "sonix-player"
+description = "The player binary: host simulator (SDL) or HiBy R1 target."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "sonix_player"
+path = "src/main.rs"
+
+[features]
+default = ["host"]
+# Simulator on the development machine, like `make host`.
+host = []
+# Window + input via SDL2, like the C host build. Off by default: the bundled
+# SDL2 build needs CMake and a C compiler on PATH.
+sdl = ["host", "dep:sdl2"]
+# The device build, like `make target` (see .cargo/config.toml, `cargo +nightly r1`).
+target = []
+
+[dependencies]
+sonix-system = { path = "../sonix-system" }
+sdl2 = { version = "0.38", optional = true, features = ["bundled", "static-link"] }

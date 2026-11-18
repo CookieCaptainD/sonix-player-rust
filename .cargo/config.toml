@@ -1,0 +1,32 @@
+# HiBy R1: Ingenic X1600, MIPS32r2 little endian, o32 hard-float, glibc 2.22.
+#
+# mipsel-unknown-linux-gnu is a tier-3 Rust target: no prebuilt std, so it needs
+# nightly + rust-src and -Zbuild-std. Build (on Linux/WSL, where the Rockbox
+# toolchain from the C repo's sonix-player/rockboxdev lives; the C repo is
+# expected beside this one, at ../sonix-player):
+#
+#   rustup toolchain install nightly --component rust-src
+#   cargo +nightly r1
+#
+# The linker path is relative to this directory's parent (sonix-player-rust/).
+[target.mipsel-unknown-linux-gnu]
+linker = "../sonix-player/sonix-player/rockbox-toolchain/bin/mipsel-rockbox-linux-gnu-gcc"
+rustflags = [
+    # -march=mips32r2 in the C build (mul, madd, movn/movz, no load delay slots).
+    "-C", "target-cpu=mips32r2",
+    # -mno-madd4 needs no flag: rustc never contracts a*b+c into madd.s (no
+    # fp-contract), so every multiply and add is rounded separately anyway.
+    # Only an explicit f32::mul_add would fuse.
+    # -static-libgcc as in GB_LDFLAGS; --gc-sections as in TARGET_LDFLAGS.
+    "-C", "link-arg=-static-libgcc",
+    "-C", "link-arg=-Wl,--gc-sections",
+]
+
+[alias]
+# Release build for the device. Needs `cargo +nightly`.
+r1 = [
+    "build", "--release", "-p", "sonix-player",
+    "--target", "mipsel-unknown-linux-gnu",
+    "-Zbuild-std=std,panic_abort",
+    "--no-default-features", "--features", "target",
+]

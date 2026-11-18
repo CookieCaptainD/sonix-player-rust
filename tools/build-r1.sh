@@ -1,0 +1,31 @@
+#!/bin/bash
+# Release build for the HiBy R1, then the ABI check. Run under Linux/WSL from
+# anywhere; needs `rustup toolchain install nightly --component rust-src` and the
+# Rockbox toolchain (sonix-player/rockboxdev/rockboxdev.sh).
+#
+#   ROCKBOX_TOOLCHAIN   toolchain prefix (default: the C repo beside this one,
+#                       ../sonix-player/sonix-player/rockbox-toolchain,
+#                       as in the Makefile; e.g. /opt/rockbox-toolchain in WSL)
+#   CARGO_TARGET_DIR    worth putting on a Linux filesystem under WSL (speed)
+set -euo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+tc="${ROCKBOX_TOOLCHAIN:-$here/../sonix-player/sonix-player/rockbox-toolchain}"
+cross="$tc/bin/mipsel-rockbox-linux-gnu"
+export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_GNU_LINKER="$cross-gcc"
+
+cd "$here"
+cargo +nightly r1
+built="${CARGO_TARGET_DIR:-$here/target}/mipsel-unknown-linux-gnu/release/sonix_player"
+dist="$(dirname "$built")/dist"
+mkdir -p "$dist"
+
+# Same split as the Makefile: sonix_player stripped, sonix_player_debug with
+# symbols. Cargo's own output is never touched, so a rebuild with nothing to
+# do still yields an unstripped debug copy.
+cp -f "$built" "$dist/sonix_player_debug"
+"$cross-strip" -o "$dist/sonix_player" "$built"
+bash <(tr -d '\r' < "$here/tools/check-abi.sh") "$dist/sonix_player_debug" "$cross-readelf"
+
+echo "needs: $("$cross-readelf" -d "$dist/sonix_player" | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p' | tr '\n' ' ')"
+"$cross-readelf" -h "$dist/sonix_player" | grep -E 'Flags|Machine'
+ls -l "$dist/sonix_player" "$dist/sonix_player_debug"

@@ -1,0 +1,12 @@
+[package]
+name = "sonix-system"
+description = "Port of sonix-player/src/system: everything below the GUI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
