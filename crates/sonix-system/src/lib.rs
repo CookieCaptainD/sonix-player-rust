@@ -2,4 +2,5 @@
 //! C file and its Rust counterpart are easy to find side by side.
 
 pub mod core;
+pub mod decode;
 pub mod input;

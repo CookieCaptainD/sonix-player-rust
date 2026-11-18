@@ -1,0 +1,7 @@
+//! `src/system/decode`. The third-party decoders (dr_flac, dr_mp3, stb_vorbis,
+//! ALAC, APE, opusfile, wavpack) stay C in sonix-ffi; the code around them is
+//! ported here.
+
+pub mod aacdec;
+pub mod growfile;
+pub mod sndfile;

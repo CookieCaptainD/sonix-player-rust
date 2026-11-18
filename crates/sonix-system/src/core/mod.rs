@@ -3,6 +3,7 @@
 pub mod base64;
 pub mod config;
 pub mod crumb;
+pub mod dynlib;
 pub mod json;
 pub mod lang;
 pub mod logging;
