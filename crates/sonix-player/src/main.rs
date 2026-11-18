@@ -31,12 +31,38 @@ fn main() {
     // The C parts are linked in (sonix-ffi, unix only); a first sign of life on
     // the device.
     #[cfg(unix)]
-    let sqlite = unsafe { std::ffi::CStr::from_ptr(sonix_ffi::sqlite::sqlite3_libversion()) };
-    #[cfg(unix)]
-    println!("sqlite {}", sqlite.to_string_lossy());
+    print_c_versions();
 
     #[cfg(feature = "sdl")]
     host_sdl::run();
+}
+
+/// Pulls every external C library into the link, so that check-abi sees their
+/// glibc references, and shows on the device that they load.
+#[cfg(unix)]
+fn print_c_versions() {
+    use sonix_ffi::{freetype, opus, sqlite, wavpack};
+    use std::ffi::CStr;
+    unsafe {
+        let s = |p| CStr::from_ptr(p).to_string_lossy().into_owned();
+        let mut ft = std::ptr::null_mut();
+        let (mut a, mut b, mut c) = (0, 0, 0);
+        if freetype::FT_Init_FreeType(&mut ft) == 0 {
+            freetype::FT_Library_Version(ft, &mut a, &mut b, &mut c);
+            freetype::FT_Done_FreeType(ft);
+        }
+        let mut err = 0;
+        let f = opus::op_open_memory(b"OggS".as_ptr(), 4, &mut err);
+        if !f.is_null() {
+            opus::op_free(f);
+        }
+        println!(
+            "sqlite {} | freetype {a}.{b}.{c} | {} | wavpack {}",
+            s(sqlite::sqlite3_libversion()),
+            s(opus::opus_get_version_string()),
+            s(wavpack::WavpackGetLibraryVersionString())
+        );
+    }
 }
 
 #[cfg(feature = "sdl")]

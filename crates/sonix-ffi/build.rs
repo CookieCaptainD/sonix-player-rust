@@ -13,6 +13,16 @@ fn c_root() -> PathBuf {
     manifest.join("../../../sonix-player/sonix-player")
 }
 
+/// `$SONIX_DEPS/<kind>`, default `deps/<kind>` in this repository (as
+/// tools/build-deps.sh).
+fn deps_prefix(kind: &str) -> PathBuf {
+    let base = match env::var_os("SONIX_DEPS") {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../deps"),
+    };
+    base.join(kind)
+}
+
 /// Options every unit gets: the include root the C sources expect ("src/..."),
 /// 64-bit file offsets on the 32-bit target, and on the R1 the CPU flags and the
 /// glibc 2.22 `.symver` header (`glibc_compat.h` is guarded by `__mips__`).
@@ -70,6 +80,24 @@ fn main() {
         .file(src.join("system/decode/ape/apecore.c"))
         .opt_level(3)
         .compile("sonix_decoders");
+
+    // FreeType and the audio libraries, built by tools/build-deps.sh with the
+    // Makefile's versions and options. Order matters for static linking:
+    // opusfile -> opus -> ogg.
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let kind = if arch == "mips" { "r1" } else { "host" };
+    let deps = deps_prefix(kind);
+    println!("cargo:rerun-if-env-changed=SONIX_DEPS");
+    if !deps.join("lib/libwavpack.a").exists() {
+        panic!("{}: libraries missing, run tools/build-deps.sh {kind} (SONIX_DEPS)", deps.display());
+    }
+    println!("cargo:rustc-link-search=native={}", deps.join("lib").display());
+    for lib in ["freetype", "opusfile", "opus", "ogg", "wavpack"] {
+        println!("cargo:rustc-link-lib=static={lib}");
+    }
+    // For the C shims and the LVGL build later: <ft2build.h>, <opusfile.h>
+    // (which includes <opus_multistream.h> unprefixed), <wavpack/wavpack.h>.
+    println!("cargo:include={}", deps.join("include").display());
 
     // SQLite needs pthread and dl (dlopen is compiled out, but the unix VFS
     // still names it), the decoders libm.

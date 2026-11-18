@@ -85,6 +85,28 @@ fn tinfl_inflates_a_stored_block() {
 }
 
 #[test]
+fn external_libraries_link() {
+    unsafe {
+        let mut ft = ptr::null_mut();
+        assert_eq!(freetype::FT_Init_FreeType(&mut ft), 0);
+        let (mut a, mut b, mut c) = (0, 0, 0);
+        freetype::FT_Library_Version(ft, &mut a, &mut b, &mut c);
+        assert_eq!((a, b, c), (2, 13, 3));
+        freetype::FT_Done_FreeType(ft);
+
+        let v = CStr::from_ptr(opus::opus_get_version_string()).to_str().unwrap();
+        assert!(v.contains("1.4") && v.contains("fixed"), "{v}");
+        let junk = [0u8; 64];
+        let mut err = 0;
+        assert!(opus::op_open_memory(junk.as_ptr(), junk.len(), &mut err).is_null());
+        assert!(err < 0);
+
+        let v = CStr::from_ptr(wavpack::WavpackGetLibraryVersionString()).to_str().unwrap();
+        assert_eq!(v, "5.6.0");
+    }
+}
+
+#[test]
 fn decoders_link() {
     unsafe {
         let a = alac::create_alac(16, 2);

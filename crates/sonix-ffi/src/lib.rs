@@ -176,6 +176,45 @@ pub mod dr {
     }
 }
 
+/// FreeType 2.13.3 (static, tools/build-deps.sh). LVGL drives it; the player
+/// itself only needs it linked.
+pub mod freetype {
+    use super::*;
+
+    pub type FT_Library = *mut c_void;
+
+    extern "C" {
+        pub fn FT_Init_FreeType(lib: *mut FT_Library) -> c_int;
+        pub fn FT_Library_Version(lib: FT_Library, major: *mut c_int, minor: *mut c_int, patch: *mut c_int);
+        pub fn FT_Done_FreeType(lib: FT_Library) -> c_int;
+    }
+}
+
+/// libopus (fixed point) + opusfile + libogg; `opusdec.c` is the user.
+pub mod opus {
+    use super::*;
+
+    #[repr(C)]
+    pub struct OggOpusFile {
+        _p: [u8; 0],
+    }
+
+    extern "C" {
+        pub fn opus_get_version_string() -> *const c_char;
+        pub fn op_open_memory(data: *const u8, size: usize, error: *mut c_int) -> *mut OggOpusFile;
+        pub fn op_free(f: *mut OggOpusFile);
+    }
+}
+
+/// libwavpack 5.6.0; `wavpackdec.c` is the user.
+pub mod wavpack {
+    use super::*;
+
+    extern "C" {
+        pub fn WavpackGetLibraryVersionString() -> *const c_char;
+    }
+}
+
 /// TJpgDec under the `sonix_jd_*` names.
 pub mod tjpgd {
     use super::*;

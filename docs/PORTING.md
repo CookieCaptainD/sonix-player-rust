@@ -91,7 +91,11 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
      bleibt C), stb_image_write, miniz/tinfl, TJpgDec (`sonix_jd_*`), dr_mp3, dr_flac, stb_vorbis, ALAC, APE-Core.
      Was die C-Dateien per `#include` in eigenen Code einbetten, kompilieren Shims in `crates/sonix-ffi/csrc`.
      5 Smoke-Tests (Linux); R1-Build mit check-abi ok.
-   * 5b freetype, ogg/opus/opusfile, wavpack (heute per configure im Makefile gebaut)
+   * 5b ✅ freetype 2.13.3, ogg 1.3.5, opus 1.4 (Festkomma), opusfile 0.12, wavpack 5.6.0: `tools/build-deps.sh r1|host`
+     lädt die Tarballs (Adressen wie im Makefile) und baut sie mit denselben configure-Optionen statisch nach
+     `$SONIX_DEPS/<r1|host>` (WSL: `/root/sonix-deps`); `-fPIC` statt `-mplt`, weil Rust PIE linkt. Der Host nimmt
+     dieselben Versionen/Optionen statt der System-Pakete. Mit allen Libs gelinkt: R1 1,06 MB gestrippt, check-abi ok,
+     zusätzlich `libm.so.6`.
    * 5c LVGL 9.6 (+ `lv_conf.h`), 5d Gearboy (C++)
 6. `system/device`, `audio`, `decode`, `playback`, `library/db` (Hot Paths: Audio/Decoder mit `opt-level=3` pro Paket)
 7. `system/net`, `bluetooth`, `streaming`, `lastfm`, `remote`, `ebook`, `image`, `gearboy`
@@ -104,5 +108,7 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
 cargo test --workspace            # Host, Unit-Tests
 cargo run                         # Host-Binary (Konsole)
 cargo run --features sdl          # Host mit SDL-Fenster (braucht CMake + C-Compiler)
+tools/build-deps.sh host|r1       # einmalig: freetype + Audio-Libs nach $SONIX_DEPS
+tools/test-linux.sh               # Tests in WSL (SONIX_DEPS Standard ~/sonix-deps)
 tools/build-r1.sh                 # R1 (Linux/WSL): cargo +nightly r1, strip, check-abi
 ```
