@@ -3,7 +3,9 @@
 //! this repository), with the options the C Makefile uses.
 
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn c_root() -> PathBuf {
     if let Some(dir) = env::var_os("SONIX_C_ROOT") {
@@ -26,11 +28,10 @@ fn deps_prefix(kind: &str) -> PathBuf {
 /// Options every unit gets: the include root the C sources expect ("src/..."),
 /// 64-bit file offsets on the 32-bit target, and on the R1 the CPU flags and the
 /// glibc 2.22 `.symver` header (`glibc_compat.h` is guarded by `__mips__`).
-fn base(root: &PathBuf) -> cc::Build {
+fn base(root: &Path) -> cc::Build {
     let mut b = cc::Build::new();
     b.include(root).define("_FILE_OFFSET_BITS", "64").warnings(false);
-    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    if arch == "mips" {
+    if arch() == "mips" {
         let compat = root.join("src/system/core/glibc_compat.h");
         b.flag("-march=mips32r2")
             .flag("-mno-madd4")
@@ -81,30 +82,124 @@ fn main() {
         .opt_level(3)
         .compile("sonix_decoders");
 
-    // FreeType and the audio libraries, built by tools/build-deps.sh with the
-    // Makefile's versions and options. Order matters for static linking:
-    // opusfile -> opus -> ogg.
-    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let kind = if arch == "mips" { "r1" } else { "host" };
+    let kind = if arch() == "mips" { "r1" } else { "host" };
     let deps = deps_prefix(kind);
     println!("cargo:rerun-if-env-changed=SONIX_DEPS");
     if !deps.join("lib/libwavpack.a").exists() {
         panic!("{}: libraries missing, run tools/build-deps.sh {kind} (SONIX_DEPS)", deps.display());
     }
+
+    lvgl(&root, &deps);
+    gearboy(&root);
+
+    // FreeType and the audio libraries, built by tools/build-deps.sh with the
+    // Makefile's versions and options. After LVGL, which calls FreeType, and in
+    // dependency order: opusfile -> opus -> ogg.
     println!("cargo:rustc-link-search=native={}", deps.join("lib").display());
     for lib in ["freetype", "opusfile", "opus", "ogg", "wavpack"] {
         println!("cargo:rustc-link-lib=static={lib}");
     }
-    // For the C shims and the LVGL build later: <ft2build.h>, <opusfile.h>
-    // (which includes <opus_multistream.h> unprefixed), <wavpack/wavpack.h>.
+    // For the decoder ports' C shims: <opusfile.h> (which includes
+    // <opus_multistream.h> unprefixed), <wavpack/wavpack.h>.
     println!("cargo:include={}", deps.join("include").display());
 
     // SQLite needs pthread and dl (dlopen is compiled out, but the unix VFS
     // still names it), the decoders libm.
-    let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if os == "linux" {
-        for lib in ["pthread", "dl", "m"] {
-            println!("cargo:rustc-link-lib={lib}");
+    for lib in ["pthread", "dl", "m"] {
+        println!("cargo:rustc-link-lib={lib}");
+    }
+}
+
+fn arch() -> String {
+    env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default()
+}
+
+/// Every `.c` below `dir`, sorted so that the archive is reproducible.
+fn c_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            c_files(&p, out);
+        } else if p.extension().is_some_and(|e| e == "c") {
+            out.push(p);
         }
+    }
+}
+
+/// LVGL 9.6.0 (`$SONIX_DEPS/lvgl`, cloned by tools/build-deps.sh), every `.c`
+/// under src/ as in the Makefile, with the C repo's lv_conf.h. The software
+/// renderer and the colour mixing at -O3, the rest at the profile's level.
+///
+/// HOST_BUILD is not set: lv_conf.h would then want SDL2's headers. The host
+/// gets the device's drivers (fbdev, evdev), which build on any Linux; the SDL
+/// simulator comes with the `sdl` feature of the GUI port.
+fn lvgl(root: &Path, deps: &Path) {
+    let lvgl = deps.parent().unwrap().join("lvgl");
+    if !lvgl.join("lvgl.h").exists() {
+        panic!("{}: LVGL missing, run tools/build-deps.sh", lvgl.display());
+    }
+    println!("cargo:rerun-if-changed={}", root.join("lv_conf.h").display());
+    println!("cargo:rerun-if-changed={}", lvgl.join("src").display());
+
+    let mut files = Vec::new();
+    c_files(&lvgl.join("src"), &mut files);
+    let is_hot = |p: &Path| {
+        let rel = p.strip_prefix(&lvgl).unwrap().to_string_lossy().replace('\\', "/");
+        rel.starts_with("src/draw/sw/") || rel.starts_with("src/misc/lv_color")
+    };
+    let setup = |b: &mut cc::Build| {
+        b.include(&lvgl)
+            .include(lvgl.join("src"))
+            .include(deps.join("include/freetype2"))
+            .define("LV_CONF_INCLUDE_SIMPLE", "1");
+    };
+
+    let mut hot = base(root);
+    setup(&mut hot);
+    hot.files(files.iter().filter(|p| is_hot(p))).opt_level(3).compile("sonix_lvgl_hot");
+
+    let mut rest = base(root);
+    setup(&mut rest);
+    rest.files(files.iter().filter(|p| !is_hot(p))).file("csrc/lvgl_glue.c").compile("sonix_lvgl");
+}
+
+/// The Game Boy core (Gearboy, C++, untouched upstream code) and its C facade
+/// gbcore.cpp, with the Makefile's GB_CFLAGS, at -O3. On the R1 libstdc++ is
+/// linked statically: the device's is the GCC 5 ABI (GLIBCXX_3.4.21), the
+/// toolchain's GCC 9.
+fn gearboy(root: &Path) {
+    let gb = root.join("src/gb");
+    println!("cargo:rerun-if-changed={}", gb.display());
+
+    let mut cpp = base(root);
+    cpp.cpp(true)
+        .cpp_link_stdlib(None)
+        .include(gb.join("core"))
+        .include(gb.join("miniz"))
+        .define("GEARBOY_DISABLE_DISASSEMBLER", None)
+        .flag("-fno-exceptions")
+        .flag("-fno-rtti")
+        .flag("-Wno-attributes")
+        .opt_level(3)
+        .file(gb.join("gbcore.cpp"));
+    for dir in ["core", "core/audio"] {
+        let mut v: Vec<_> = fs::read_dir(gb.join(dir)).unwrap().map(|e| e.unwrap().path()).collect();
+        v.sort();
+        cpp.files(v.into_iter().filter(|p| p.extension().is_some_and(|e| e == "cpp")));
+    }
+    cpp.compile("sonix_gearboy");
+
+    // Gearboy's miniz stand-in: the CRC and a zip reader that finds nothing.
+    base(root).include(gb.join("miniz")).file(gb.join("miniz/miniz.c")).opt_level(3).compile("sonix_gb_miniz");
+
+    if arch() == "mips" {
+        let cxx = cpp.get_compiler();
+        let out = Command::new(cxx.path()).arg("-print-file-name=libstdc++.a").output().expect("g++");
+        let a = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+        println!("cargo:rustc-link-search=native={}", a.parent().unwrap().display());
+        println!("cargo:rustc-link-lib=static:-bundle=stdc++");
+    } else {
+        println!("cargo:rustc-link-lib=stdc++");
     }
 }

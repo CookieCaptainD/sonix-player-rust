@@ -88,4 +88,14 @@ build libwavpack.a wavpack-5.6.0.tar.bz2 https://www.wavpack.com/wavpack-5.6.0.t
     https://github.com/dbry/WavPack/releases/download/5.6.0/wavpack-5.6.0.tar.bz2 \
     --disable-apps --disable-man --disable-asm --enable-dsd --enable-legacy --without-libiconv-prefix
 
+# LVGL, as the Makefile's self-bootstrap: the v9.6.0 tag, shallow. Shared by
+# both kinds; sonix-ffi compiles it with the C repo's lv_conf.h.
+lvgl_ver=9.6.0
+if [ ! -f "$deps/lvgl/lvgl.h" ]; then
+    echo "== lvgl $lvgl_ver"
+    git -c advice.detachedHead=false clone -q --depth 1 -b "v$lvgl_ver" https://github.com/lvgl/lvgl.git "$deps/lvgl"
+fi
+have="$(git -C "$deps/lvgl" describe --tags 2>/dev/null || true)"
+[ "$have" = "v$lvgl_ver" ] || { echo "$deps/lvgl holds '$have', not v$lvgl_ver: remove it and rerun" >&2; exit 1; }
+
 echo "deps ($kind) in $prefix"

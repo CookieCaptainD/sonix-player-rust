@@ -107,6 +107,33 @@ fn external_libraries_link() {
 }
 
 #[test]
+fn lvgl_builds_a_screen() {
+    unsafe {
+        assert_eq!(lvgl::sonix_lvgl_version(), 90600);
+        lvgl::lv_init();
+        assert!(lvgl::lv_is_initialized());
+        assert!(!lvgl::lv_display_create(480, 720).is_null());
+        let scr = lvgl::lv_screen_active();
+        let obj = lvgl::lv_obj_create(scr);
+        assert_eq!(lvgl::lv_obj_get_child_count(scr), 1);
+        lvgl::lv_obj_delete(obj);
+        assert_eq!(lvgl::lv_obj_get_child_count(scr), 0);
+        lvgl::lv_deinit();
+    }
+}
+
+#[test]
+fn gearboy_core_starts() {
+    unsafe {
+        let core = gb::gb_core_create();
+        assert!(!core.is_null());
+        assert!(!CStr::from_ptr(gb::gb_core_build()).to_bytes().is_empty());
+        assert!(!gb::gb_core_load_file(core, c"/nonexistent.gb".as_ptr(), false));
+        gb::gb_core_destroy(core);
+    }
+}
+
+#[test]
 fn decoders_link() {
     unsafe {
         let a = alac::create_alac(16, 2);

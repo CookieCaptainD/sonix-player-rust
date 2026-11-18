@@ -96,7 +96,14 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
      `$SONIX_DEPS/<r1|host>` (WSL: `/root/sonix-deps`); `-fPIC` statt `-mplt`, weil Rust PIE linkt. Der Host nimmt
      dieselben Versionen/Optionen statt der System-Pakete. Mit allen Libs gelinkt: R1 1,06 MB gestrippt, check-abi ok,
      zusätzlich `libm.so.6`.
-   * 5c LVGL 9.6 (+ `lv_conf.h`), 5d Gearboy (C++)
+   * 5c ✅ LVGL 9.6.0: `build-deps.sh` klont das Tag nach `$SONIX_DEPS/lvgl` (wie der Selbst-Bootstrap im Makefile,
+     Versionsprüfung per `git describe`); gebaut werden alle `src/**/*.c` mit dem `lv_conf.h` des C-Repos,
+     `draw/sw` und `misc/lv_color*` mit `-O3`. Ohne `HOST_BUILD` (sonst will `lv_conf.h` SDL2-Header): der Host bekommt
+     die Gerätetreiber fbdev/evdev; der SDL-Simulator kommt mit dem GUI-Port. `csrc/lvgl_glue.c` hält den Speicher der
+     `font_ui_*` (LVGL selbst verweist über `LV_FONT_DEFAULT` darauf) und die Versionsnummer.
+   * 5d ✅ Gearboy: Kern + Fassade `gbcore.cpp` (bleibt C++, sie *ist* die C-Schnittstelle) + `gb/miniz/miniz.c`, mit
+     `GB_CFLAGS`, `-O3`. Auf dem R1 libstdc++ statisch (Gerät hat GLIBCXX_3.4.21), auf dem Host dynamisch.
+   * Stand mit allem: 8 FFI-Tests (Linux); R1 2,77 MB gestrippt, check-abi ok, NEEDED + `libm.so.6`, `ld.so.1`.
 6. `system/device`, `audio`, `decode`, `playback`, `library/db` (Hot Paths: Audio/Decoder mit `opt-level=3` pro Paket)
 7. `system/net`, `bluetooth`, `streaming`, `lastfm`, `remote`, `ebook`, `image`, `gearboy`
 8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe

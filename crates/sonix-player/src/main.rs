@@ -41,7 +41,7 @@ fn main() {
 /// glibc references, and shows on the device that they load.
 #[cfg(unix)]
 fn print_c_versions() {
-    use sonix_ffi::{freetype, opus, sqlite, wavpack};
+    use sonix_ffi::{freetype, gb, lvgl, opus, sqlite, wavpack};
     use std::ffi::CStr;
     unsafe {
         let s = |p| CStr::from_ptr(p).to_string_lossy().into_owned();
@@ -61,6 +61,24 @@ fn print_c_versions() {
             s(sqlite::sqlite3_libversion()),
             s(opus::opus_get_version_string()),
             s(wavpack::WavpackGetLibraryVersionString())
+        );
+        let v = lvgl::sonix_lvgl_version();
+        lvgl::lv_init();
+        let screen = !lvgl::lv_display_create(480, 720).is_null();
+        lvgl::lv_deinit();
+        let core = gb::gb_core_create();
+        let gb_ok = !core.is_null();
+        if gb_ok {
+            gb::gb_core_destroy(core);
+        }
+        println!(
+            "lvgl {}.{}.{} (display {}) | gearboy {} (core {})",
+            v / 10000,
+            v / 100 % 100,
+            v % 100,
+            if screen { "ok" } else { "failed" },
+            s(gb::gb_core_build()),
+            if gb_ok { "ok" } else { "failed" }
         );
     }
 }

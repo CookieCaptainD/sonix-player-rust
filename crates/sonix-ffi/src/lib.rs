@@ -215,6 +215,61 @@ pub mod wavpack {
     }
 }
 
+/// LVGL 9.6.0 with the C repo's lv_conf.h. A start: the GUI port grows this
+/// (or moves to generated bindings once it needs the style structs).
+pub mod lvgl {
+    use super::*;
+
+    #[repr(C)]
+    pub struct lv_obj_t {
+        _p: [u8; 0],
+    }
+    #[repr(C)]
+    pub struct lv_display_t {
+        _p: [u8; 0],
+    }
+    #[repr(C)]
+    pub struct lv_font_t {
+        _p: [u8; 0],
+    }
+
+    extern "C" {
+        pub fn lv_init();
+        pub fn lv_deinit();
+        pub fn lv_is_initialized() -> bool;
+        /// csrc/lvgl_glue.c: major * 10000 + minor * 100 + patch.
+        pub fn sonix_lvgl_version() -> c_int;
+        pub fn lv_display_create(hor: i32, ver: i32) -> *mut lv_display_t;
+        pub fn lv_screen_active() -> *mut lv_obj_t;
+        pub fn lv_obj_create(parent: *mut lv_obj_t) -> *mut lv_obj_t;
+        pub fn lv_obj_delete(obj: *mut lv_obj_t);
+        pub fn lv_obj_get_child_count(obj: *const lv_obj_t) -> u32;
+
+        /// Storage in csrc/lvgl_glue.c, filled in by the GUI's fonts_init.
+        pub static mut font_ui_14: lv_font_t;
+    }
+}
+
+/// The Game Boy core behind its C facade (`src/gb/gbcore.h`).
+pub mod gb {
+    use super::*;
+
+    #[repr(C)]
+    pub struct gb_core_t {
+        _p: [u8; 0],
+    }
+
+    extern "C" {
+        pub fn gb_core_create() -> *mut gb_core_t;
+        pub fn gb_core_destroy(core: *mut gb_core_t);
+        pub fn gb_core_build() -> *const c_char;
+        pub fn gb_core_load_file(core: *mut gb_core_t, path: *const c_char, force_dmg: bool) -> bool;
+        pub fn gb_core_set_keys(core: *mut gb_core_t, mask: u16);
+        pub fn gb_core_run_frame(core: *mut gb_core_t, pixels: *mut u16, audio: *mut i16, samples: *mut c_int);
+        pub fn gb_core_set_sample_rate(core: *mut gb_core_t, rate: c_int);
+    }
+}
+
 /// TJpgDec under the `sonix_jd_*` names.
 pub mod tjpgd {
     use super::*;
