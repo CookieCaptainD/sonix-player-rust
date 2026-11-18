@@ -3,5 +3,6 @@
 //! ported here.
 
 pub mod aacdec;
+pub mod dsd;
 pub mod growfile;
 pub mod sndfile;
