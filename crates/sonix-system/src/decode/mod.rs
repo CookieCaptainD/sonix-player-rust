@@ -9,6 +9,7 @@ pub mod alacdec;
 pub mod apedec;
 pub mod dsd;
 pub mod growfile;
+pub mod mp4;
 #[cfg(unix)]
 pub mod opusdec;
 pub mod sndfile;
