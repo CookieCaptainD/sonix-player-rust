@@ -105,6 +105,12 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
      `GB_CFLAGS`, `-O3`. Auf dem R1 libstdc++ statisch (Gerät hat GLIBCXX_3.4.21), auf dem Host dynamisch.
    * Stand mit allem: 8 FFI-Tests (Linux); R1 2,77 MB gestrippt, check-abi ok, NEEDED + `libm.so.6`, `ld.so.1`.
 6. `system/device`, `audio`, `decode`, `playback`, `library/db` (Hot Paths: Audio/Decoder mit `opt-level=3` pro Paket)
+   * `decode` (läuft): ✅ growfile, sndfile, aacdec (beide per `core::dynlib` zur Laufzeit), dsd, alacdec, wavpackdec,
+     opusdec (inkl. Öffnen ohne Kommentarblock über Rust-Callbacks), apedec (inkl. APE-Tags/Cover).
+     Offen: mp4, decode (der Verteiler, braucht `library/cue`).
+     Wrapper über sonix-ffi sind `cfg(unix)`.
+   * Abweichung vom C-Original: `growfile` liest nach dem Ende des Downloads noch einmal von der Karte; C gab
+     einen kurzen Read zurück, wenn `finish` in dieselbe Wartescheibe fiel (Track endete zu früh).
 7. `system/net`, `bluetooth`, `streaming`, `lastfm`, `remote`, `ebook`, `image`, `gearboy`
 8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe
 9. `main.c`, `sonix_launch`
@@ -115,7 +121,8 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
 cargo test --workspace            # Host, Unit-Tests
 cargo run                         # Host-Binary (Konsole)
 cargo run --features sdl          # Host mit SDL-Fenster (braucht CMake + C-Compiler)
-tools/build-deps.sh host|r1       # einmalig: freetype + Audio-Libs nach $SONIX_DEPS
+tools/build-all.sh [--yes] [--test]  # alles auf einem Linux-System: Pakete, nightly, C-Repo, Toolchain, Deps, Binary
+tools/build-deps.sh host|r1       # einmalig: freetype + Audio-Libs + LVGL nach $SONIX_DEPS
 tools/test-linux.sh               # Tests in WSL (SONIX_DEPS Standard ~/sonix-deps)
 tools/build-r1.sh                 # R1 (Linux/WSL): cargo +nightly r1, strip, check-abi
 ```

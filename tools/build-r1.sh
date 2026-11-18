@@ -7,6 +7,9 @@
 #                       ../sonix-player/sonix-player/rockbox-toolchain,
 #                       as in the Makefile; e.g. /opt/rockbox-toolchain in WSL)
 #   CARGO_TARGET_DIR    worth putting on a Linux filesystem under WSL (speed)
+#   RUST_NIGHTLY        rustup toolchain name (default nightly, e.g. nightly-2026-11-01)
+#
+# tools/build-all.sh does all of it, prerequisites included.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 tc="${ROCKBOX_TOOLCHAIN:-$here/../sonix-player/sonix-player/rockbox-toolchain}"
@@ -19,7 +22,7 @@ export CXX_mipsel_unknown_linux_gnu="$cross-g++"
 export AR_mipsel_unknown_linux_gnu="$cross-ar"
 
 cd "$here"
-cargo +nightly r1
+cargo "+${RUST_NIGHTLY:-nightly}" r1
 built="${CARGO_TARGET_DIR:-$here/target}/mipsel-unknown-linux-gnu/release/sonix_player"
 dist="$(dirname "$built")/dist"
 mkdir -p "$dist"
