@@ -5,6 +5,8 @@
 pub mod aacdec;
 #[cfg(unix)]
 pub mod alacdec;
+#[cfg(unix)]
+pub mod apedec;
 pub mod dsd;
 pub mod growfile;
 #[cfg(unix)]

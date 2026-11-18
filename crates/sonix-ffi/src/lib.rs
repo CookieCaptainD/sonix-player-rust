@@ -152,12 +152,31 @@ pub mod ape {
         _p: [u8; 0],
     }
 
+    /// Blocks one decode call handles outside whole-frame mode.
+    pub const APE_CORE_CHUNK: u32 = 4608;
+
+    /// Asked for more bytes of the current frame; false when there are none.
+    pub type ape_refill_fn = unsafe extern "C" fn(core: *mut ape_core_t, arg: *mut c_void) -> bool;
+
     extern "C" {
         pub fn ape_core_new(fileversion: c_int, compression: c_int, flags: c_int, bps: c_int, channels: c_int)
             -> *mut ape_core_t;
         pub fn ape_core_free(core: *mut ape_core_t);
         pub fn ape_core_whole_frames(core: *const ape_core_t) -> bool;
         pub fn ape_core_swap_words(buf: *mut u8, bytes: u32);
+        pub fn ape_core_start_frame(
+            core: *mut ape_core_t,
+            data: *const u8,
+            end: *const u8,
+            skip: u32,
+            nblocks: u32,
+            refill: Option<ape_refill_fn>,
+            arg: *mut c_void,
+        ) -> c_int;
+        pub fn ape_core_decode(core: *mut ape_core_t, count: c_int, left: *mut *const i32, right: *mut *const i32)
+            -> c_int;
+        pub fn ape_core_window(core: *const ape_core_t, ptr: *mut *const u8, end: *mut *const u8);
+        pub fn ape_core_set_window(core: *mut ape_core_t, ptr: *const u8, end: *const u8);
     }
 }
 
