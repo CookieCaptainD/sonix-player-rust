@@ -210,8 +210,32 @@ pub mod opus {
 pub mod wavpack {
     use super::*;
 
+    #[repr(C)]
+    pub struct WavpackContext {
+        _p: [u8; 0],
+    }
+
+    pub const OPEN_WVC: c_int = 0x1;
+    pub const OPEN_NORMALIZE: c_int = 0x10;
+    pub const OPEN_DSD_AS_PCM: c_int = 0x200;
+    pub const MODE_FLOAT: c_int = 0x8;
+
     extern "C" {
         pub fn WavpackGetLibraryVersionString() -> *const c_char;
+        pub fn WavpackOpenFileInput(
+            path: *const c_char,
+            error: *mut c_char,
+            flags: c_int,
+            norm_offset: c_int,
+        ) -> *mut WavpackContext;
+        pub fn WavpackCloseFile(wpc: *mut WavpackContext) -> *mut WavpackContext;
+        pub fn WavpackGetNumChannels(wpc: *mut WavpackContext) -> c_int;
+        pub fn WavpackGetSampleRate(wpc: *mut WavpackContext) -> u32;
+        pub fn WavpackGetBitsPerSample(wpc: *mut WavpackContext) -> c_int;
+        pub fn WavpackGetMode(wpc: *mut WavpackContext) -> c_int;
+        pub fn WavpackGetNumSamples64(wpc: *mut WavpackContext) -> i64;
+        pub fn WavpackUnpackSamples(wpc: *mut WavpackContext, buf: *mut i32, frames: u32) -> u32;
+        pub fn WavpackSeekSample64(wpc: *mut WavpackContext, sample: i64) -> c_int;
     }
 }
 
