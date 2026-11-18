@@ -7,6 +7,8 @@ pub mod aacdec;
 pub mod alacdec;
 pub mod dsd;
 pub mod growfile;
+#[cfg(unix)]
+pub mod opusdec;
 pub mod sndfile;
 #[cfg(unix)]
 pub mod wavpackdec;

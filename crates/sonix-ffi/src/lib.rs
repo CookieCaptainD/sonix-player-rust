@@ -199,10 +199,36 @@ pub mod opus {
         _p: [u8; 0],
     }
 
+    /// opusfile's stream callbacks (`OpusFileCallbacks`).
+    #[repr(C)]
+    pub struct OpusFileCallbacks {
+        pub read: Option<unsafe extern "C" fn(stream: *mut c_void, ptr: *mut u8, nbytes: c_int) -> c_int>,
+        pub seek: Option<unsafe extern "C" fn(stream: *mut c_void, offset: i64, whence: c_int) -> c_int>,
+        pub tell: Option<unsafe extern "C" fn(stream: *mut c_void) -> i64>,
+        pub close: Option<unsafe extern "C" fn(stream: *mut c_void) -> c_int>,
+    }
+
+    /// A gap in the stream: retry the read.
+    pub const OP_HOLE: c_int = -3;
+
     extern "C" {
         pub fn opus_get_version_string() -> *const c_char;
         pub fn op_open_memory(data: *const u8, size: usize, error: *mut c_int) -> *mut OggOpusFile;
+        pub fn op_test_memory(data: *const u8, size: usize, error: *mut c_int) -> *mut OggOpusFile;
+        pub fn op_open_file(path: *const c_char, error: *mut c_int) -> *mut OggOpusFile;
+        pub fn op_open_callbacks(
+            stream: *mut c_void,
+            cb: *const OpusFileCallbacks,
+            initial: *const u8,
+            initial_bytes: usize,
+            error: *mut c_int,
+        ) -> *mut OggOpusFile;
         pub fn op_free(f: *mut OggOpusFile);
+        pub fn op_channel_count(f: *const OggOpusFile, li: c_int) -> c_int;
+        pub fn op_pcm_total(f: *const OggOpusFile, li: c_int) -> i64;
+        pub fn op_read(f: *mut OggOpusFile, pcm: *mut i16, buf_size: c_int, li: *mut c_int) -> c_int;
+        pub fn op_read_stereo(f: *mut OggOpusFile, pcm: *mut i16, buf_size: c_int) -> c_int;
+        pub fn op_pcm_seek(f: *mut OggOpusFile, pcm_offset: i64) -> c_int;
     }
 }
 
