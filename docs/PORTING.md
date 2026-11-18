@@ -83,7 +83,16 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    aus `jpdict_data.c` erzeugt, byte-identisch, GPL-3-Hinweis übernommen); 50 Tests.
    `kblayout` bekommt die Oberflächensprache als Parameter statt `lang_current()`.
 4. **Toolchain-Meilenstein:** ✅ Toolchain + nightly + `tools/build-r1.sh` + `check-abi`; ⏳ Start auf dem R1
-5. `sonix-ffi`: LVGL + freetype + Decoder-Libs + SQLite + Gearboy per `cc`/`bindgen`
+5. `sonix-ffi`: Fremdcode per `cc`, direkt aus dem C-Repo (`SONIX_C_ROOT`, Standard `../sonix-player/sonix-player`),
+   mit den Optionen des Makefiles (R1: `-march=mips32r2 -mno-madd4 -ffunction-sections`, `-include glibc_compat.h`;
+   Decoder `-O3`, SQLite `-O2`). Bindings von Hand (kein bindgen → kein libclang nötig). Nur für Unix-Ziele;
+   unter Windows bleibt das Crate leer, der C-Code ist Linux-only (z. B. `alac.c`).
+   * 5a ✅ ohne externe Abhängigkeiten: SQLite (`sqlite3_impl.c`), stb_image (+ `jpeg_planes_decode`, braucht stb-Interna,
+     bleibt C), stb_image_write, miniz/tinfl, TJpgDec (`sonix_jd_*`), dr_mp3, dr_flac, stb_vorbis, ALAC, APE-Core.
+     Was die C-Dateien per `#include` in eigenen Code einbetten, kompilieren Shims in `crates/sonix-ffi/csrc`.
+     5 Smoke-Tests (Linux); R1-Build mit check-abi ok.
+   * 5b freetype, ogg/opus/opusfile, wavpack (heute per configure im Makefile gebaut)
+   * 5c LVGL 9.6 (+ `lv_conf.h`), 5d Gearboy (C++)
 6. `system/device`, `audio`, `decode`, `playback`, `library/db` (Hot Paths: Audio/Decoder mit `opt-level=3` pro Paket)
 7. `system/net`, `bluetooth`, `streaming`, `lastfm`, `remote`, `ebook`, `image`, `gearboy`
 8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe

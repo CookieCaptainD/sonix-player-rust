@@ -23,3 +23,7 @@ target = []
 [dependencies]
 sonix-system = { path = "../sonix-system" }
 sdl2 = { version = "0.38", optional = true, features = ["bundled", "static-link"] }
+
+# The C parts build for Linux only (host and R1).
+[target.'cfg(unix)'.dependencies]
+sonix-ffi = { path = "../sonix-ffi" }

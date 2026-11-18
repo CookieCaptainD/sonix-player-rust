@@ -1,0 +1,12 @@
+[package]
+name = "sonix-ffi"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Third-party C code the player keeps (SQLite, stb, dr_libs, miniz, tjpgd, ALAC, APE), built with cc"
+build = "build.rs"
+links = "sonix_ffi"
+
+[build-dependencies]
+cc = "1"

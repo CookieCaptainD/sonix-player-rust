@@ -28,6 +28,12 @@ fn main() {
     for b in Button::ALL {
         println!("{:<16} -> {}", b.key(), KEYMAP.get(b).key());
     }
+    // The C parts are linked in (sonix-ffi, unix only); a first sign of life on
+    // the device.
+    #[cfg(unix)]
+    let sqlite = unsafe { std::ffi::CStr::from_ptr(sonix_ffi::sqlite::sqlite3_libversion()) };
+    #[cfg(unix)]
+    println!("sqlite {}", sqlite.to_string_lossy());
 
     #[cfg(feature = "sdl")]
     host_sdl::run();

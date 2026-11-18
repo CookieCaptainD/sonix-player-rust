@@ -1,0 +1,195 @@
+//! Raw bindings to the third-party C code the player keeps.
+//!
+//! Only what the ported modules call is declared, by hand (no bindgen: it
+//! would need libclang on every build machine). The safe wrappers live in the
+//! ported modules themselves (`library/db`, `image`, `decode`).
+//!
+//! The C code is compiled for unix targets only (Linux host, R1). Under
+//! Windows these are declarations without a library behind them.
+
+#![allow(non_camel_case_types)]
+
+use core::ffi::{c_char, c_int, c_void};
+
+/// SQLite, built with the options of `sqlite3_impl.c`.
+pub mod sqlite {
+    use super::*;
+
+    #[repr(C)]
+    pub struct sqlite3 {
+        _p: [u8; 0],
+    }
+    #[repr(C)]
+    pub struct sqlite3_stmt {
+        _p: [u8; 0],
+    }
+
+    pub const SQLITE_OK: c_int = 0;
+    pub const SQLITE_ROW: c_int = 100;
+    pub const SQLITE_DONE: c_int = 101;
+
+    extern "C" {
+        pub fn sqlite3_libversion() -> *const c_char;
+        pub fn sqlite3_open(path: *const c_char, db: *mut *mut sqlite3) -> c_int;
+        pub fn sqlite3_close(db: *mut sqlite3) -> c_int;
+        pub fn sqlite3_exec(
+            db: *mut sqlite3,
+            sql: *const c_char,
+            cb: Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>,
+            arg: *mut c_void,
+            err: *mut *mut c_char,
+        ) -> c_int;
+        pub fn sqlite3_free(p: *mut c_void);
+        pub fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char;
+        pub fn sqlite3_prepare_v2(
+            db: *mut sqlite3,
+            sql: *const c_char,
+            len: c_int,
+            stmt: *mut *mut sqlite3_stmt,
+            tail: *mut *const c_char,
+        ) -> c_int;
+        pub fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int;
+        pub fn sqlite3_column_int(stmt: *mut sqlite3_stmt, col: c_int) -> c_int;
+        pub fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int;
+    }
+}
+
+/// stb_image (JPEG, PNG, GIF; `stb_image_impl.c`) and stb_image_write.
+pub mod stb {
+    use super::*;
+
+    pub type stbi_write_func = unsafe extern "C" fn(ctx: *mut c_void, data: *mut c_void, size: c_int);
+
+    extern "C" {
+        pub fn stbi_load_from_memory(
+            buf: *const u8,
+            len: c_int,
+            x: *mut c_int,
+            y: *mut c_int,
+            comp: *mut c_int,
+            req_comp: c_int,
+        ) -> *mut u8;
+        pub fn stbi_image_free(p: *mut c_void);
+        /// The planar JPEG shrink in `stb_image_impl.c` (needs stb's internals,
+        /// so it stays C).
+        pub fn jpeg_planes_decode(
+            data: *const u8,
+            size: usize,
+            box_: c_int,
+            budget: usize,
+            w: *mut c_int,
+            h: *mut c_int,
+            peak: *mut usize,
+        ) -> *mut u8;
+        pub fn stbi_write_png_to_func(
+            f: stbi_write_func,
+            ctx: *mut c_void,
+            w: c_int,
+            h: c_int,
+            comp: c_int,
+            data: *const c_void,
+            stride: c_int,
+        ) -> c_int;
+        pub fn stbi_write_jpg_to_func(
+            f: stbi_write_func,
+            ctx: *mut c_void,
+            w: c_int,
+            h: c_int,
+            comp: c_int,
+            data: *const c_void,
+            quality: c_int,
+        ) -> c_int;
+    }
+}
+
+/// miniz's inflater.
+pub mod tinfl {
+    use super::*;
+
+    pub const TINFL_FLAG_PARSE_ZLIB_HEADER: c_int = 1;
+    pub const TINFL_DECOMPRESS_MEM_TO_MEM_FAILED: usize = usize::MAX;
+
+    extern "C" {
+        pub fn tinfl_decompress_mem_to_mem(
+            out: *mut c_void,
+            out_len: usize,
+            src: *const c_void,
+            src_len: usize,
+            flags: c_int,
+        ) -> usize;
+        pub fn tinfl_decompress_mem_to_heap(
+            src: *const c_void,
+            src_len: usize,
+            out_len: *mut usize,
+            flags: c_int,
+        ) -> *mut c_void;
+    }
+}
+
+/// ALAC (`decode/alac`, locally modified: `free_alac`).
+pub mod alac {
+    use super::*;
+
+    #[repr(C)]
+    pub struct alac_file {
+        _p: [u8; 0],
+    }
+
+    extern "C" {
+        pub fn create_alac(samplesize: c_int, numchannels: c_int) -> *mut alac_file;
+        pub fn free_alac(alac: *mut alac_file);
+        pub fn alac_set_info(alac: *mut alac_file, info: *mut c_char);
+        pub fn decode_frame(alac: *mut alac_file, inbuf: *mut u8, outbuf: *mut c_void, outsize: *mut c_int);
+    }
+}
+
+/// The Monkey's Audio core (`decode/ape/apecore.h`).
+pub mod ape {
+    use super::*;
+
+    #[repr(C)]
+    pub struct ape_core_t {
+        _p: [u8; 0],
+    }
+
+    extern "C" {
+        pub fn ape_core_new(fileversion: c_int, compression: c_int, flags: c_int, bps: c_int, channels: c_int)
+            -> *mut ape_core_t;
+        pub fn ape_core_free(core: *mut ape_core_t);
+        pub fn ape_core_whole_frames(core: *const ape_core_t) -> bool;
+        pub fn ape_core_swap_words(buf: *mut u8, bytes: u32);
+    }
+}
+
+/// dr_flac / dr_mp3 handles; the decoder port adds what it calls.
+pub mod dr {
+    use super::*;
+
+    #[repr(C)]
+    pub struct drflac {
+        _p: [u8; 0],
+    }
+
+    extern "C" {
+        pub fn drflac_open_memory(data: *const c_void, size: usize, alloc: *const c_void) -> *mut drflac;
+        pub fn drflac_close(f: *mut drflac);
+    }
+}
+
+/// TJpgDec under the `sonix_jd_*` names.
+pub mod tjpgd {
+    use super::*;
+
+    extern "C" {
+        pub fn sonix_jd_prepare(
+            jd: *mut c_void,
+            infunc: Option<unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> usize>,
+            pool: *mut c_void,
+            sz_pool: usize,
+            dev: *mut c_void,
+        ) -> c_int; // JRESULT, 0 = JDR_OK
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests;

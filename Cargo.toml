@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sonix-system", "crates/sonix-player"]
+members = ["crates/sonix-system", "crates/sonix-ffi", "crates/sonix-player"]
 
 [workspace.package]
 version = "0.1.0"

@@ -12,6 +12,11 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 tc="${ROCKBOX_TOOLCHAIN:-$here/../sonix-player/sonix-player/rockbox-toolchain}"
 cross="$tc/bin/mipsel-rockbox-linux-gnu"
 export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_GNU_LINKER="$cross-gcc"
+# The C parts (crates/sonix-ffi, cc crate) with the same compiler; their CPU
+# flags come from its build.rs.
+export CC_mipsel_unknown_linux_gnu="$cross-gcc"
+export CXX_mipsel_unknown_linux_gnu="$cross-g++"
+export AR_mipsel_unknown_linux_gnu="$cross-ar"
 
 cd "$here"
 cargo +nightly r1
