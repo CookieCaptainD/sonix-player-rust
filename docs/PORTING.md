@@ -72,8 +72,13 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
 ## 4. Reihenfolge
 
 1. ✅ `system/core/config`, `system/input/hookclicks`, `system/input/keymap` (+ 17 Tests)
-2. Rest von `system/core`: ✅ base64, md5, sha1, sha256, utils (aufgeteilt in `utils`, `thread`, `mem`, `crumb`), json; ⏳ lang, logging
-   (35 Tests, Windows + Linux via `tools/test-linux.sh`)
+2. ✅ `system/core` komplett: base64, md5, sha1, sha256, utils (aufgeteilt in `utils`, `thread`, `mem`, `crumb`), json,
+   respath, lang, logging. Tests auf Windows und Linux (`tools/test-linux.sh`).
+   * `lang`: das Umbeschriften der LVGL-Objekte ist ein Hook (`set_relabel_hook`) für den GUI-Port.
+   * `logging`: Rust-Code druckt über `log_info!`/`log_err!` (Zeitstempel + Schreib-Queue wie in C);
+     `println!` würde an der Stempelung vorbeigehen. Die glibc-`stdout`/`stderr` der noch gelinkten C-Teile
+     (fopencookie wie in C) werden erst mit dem FFI-Crate umgehängt. Queue-Lock ohne Prioritätsvererbung.
+   * Der Crash-Handler steckt in `main.c` und kommt mit `main`.
 3. ✅ `system/input` komplett: hookclicks, keymap, kana, kblayout, jpdict (Daten per `tools/gen_jpdict_rs.py`
    aus `jpdict_data.c` erzeugt, byte-identisch, GPL-3-Hinweis übernommen); 50 Tests.
    `kblayout` bekommt die Oberflächensprache als Parameter statt `lang_current()`.

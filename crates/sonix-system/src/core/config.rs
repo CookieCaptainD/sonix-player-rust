@@ -92,13 +92,13 @@ impl ConfigStore {
         let text = match fs::read(path) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(_) => {
-                println!("{}: {} not there yet, starting from defaults", self.name, path.display());
+                crate::log_info!("{}: {} not there yet, starting from defaults", self.name, path.display());
                 return false;
             }
         };
         self.load_str(&text);
         self.dirty = false; // what was just read is by definition already on disk
-        println!("{}: loaded {} settings from {}", self.name, self.entries.len(), path.display());
+        crate::log_info!("{}: loaded {} settings from {}", self.name, self.entries.len(), path.display());
         true
     }
 
@@ -152,7 +152,7 @@ impl ConfigStore {
             return;
         }
         if self.entries.len() >= self.capacity {
-            eprintln!("{}: no room for {}/{}", self.name, section, key);
+            crate::log_err!("{}: no room for {}/{}", self.name, section, key);
             return;
         }
         self.entries.push(Entry {
@@ -227,13 +227,13 @@ impl ConfigStore {
             f.flush()
         };
         if write().is_err() {
-            eprintln!("{}: cannot write {}: keeping settings in memory only", self.name, temp.display());
+            crate::log_err!("{}: cannot write {}: keeping settings in memory only", self.name, temp.display());
             let _ = fs::remove_file(&temp);
             return false;
         }
         if fs::rename(&temp, &path).is_err() {
             let _ = fs::remove_file(&temp);
-            eprintln!("{}: could not replace {}", self.name, path.display());
+            crate::log_err!("{}: could not replace {}", self.name, path.display());
             return false;
         }
         self.dirty = false;

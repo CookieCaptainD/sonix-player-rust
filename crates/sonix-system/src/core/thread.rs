@@ -153,7 +153,7 @@ pub fn be_background(name: Option<&str>) {
     imp::be_background();
     if let Some(n) = name {
         imp::set_name(n);
-        eprintln!("thread: {n} runs in the background (SCHED_IDLE)");
+        crate::log_err!("thread: {n} runs in the background (SCHED_IDLE)");
     }
 }
 
@@ -164,7 +164,7 @@ pub fn be_low_priority(name: Option<&str>) {
     imp::be_low_priority();
     if let Some(n) = name {
         imp::set_name(n);
-        eprintln!("thread: {n} runs below the interface (nice 10)");
+        crate::log_err!("thread: {n} runs below the interface (nice 10)");
     }
 }
 
@@ -182,7 +182,7 @@ pub fn be_realtime(name: Option<&str>, priority: i32) {
     }
     let got = imp::be_realtime(priority);
     if let Some(n) = name {
-        eprintln!("thread: {n} runs {}", if got { "at RT priority" } else { "at normal priority (RT refused)" });
+        crate::log_err!("thread: {n} runs {}", if got { "at RT priority" } else { "at normal priority (RT refused)" });
     }
 }
 
