@@ -105,10 +105,14 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
      `GB_CFLAGS`, `-O3`. Auf dem R1 libstdc++ statisch (Gerät hat GLIBCXX_3.4.21), auf dem Host dynamisch.
    * Stand mit allem: 8 FFI-Tests (Linux); R1 2,77 MB gestrippt, check-abi ok, NEEDED + `libm.so.6`, `ld.so.1`.
 6. `system/device`, `audio`, `decode`, `playback`, `library/db` (Hot Paths: Audio/Decoder mit `opt-level=3` pro Paket)
-   * `decode` (läuft): ✅ growfile, sndfile, aacdec (beide per `core::dynlib` zur Laufzeit), dsd, alacdec, wavpackdec,
-     opusdec (inkl. Öffnen ohne Kommentarblock über Rust-Callbacks), apedec (inkl. APE-Tags/Cover).
-     Offen: mp4, decode (der Verteiler, braucht `library/cue`).
-     Wrapper über sonix-ffi sind `cfg(unix)`.
+   * `decode` ✅ komplett: growfile, sndfile, aacdec (beide per `core::dynlib` zur Laufzeit), dsd, alacdec, wavpackdec,
+     opusdec (inkl. Öffnen ohne Kommentarblock über Rust-Callbacks), apedec (inkl. APE-Tags/Cover), mp4 (reines
+     Rust), und `decode.c` aufgeteilt in `format` (Erkennung nach Name und Inhalt), `adts`, `mp3index` (Frame-Index mit
+     Reservoir-Arithmetik, Hintergrund-Thread mit Idle-I/O und `posix_fadvise`, CBR-/Xing-Schnellsuche, aufbewahrte
+     Tabellen) und `decoder` (alle Formate, CUE-Fenster, wachsende Dateien, Gapless bei AAC).
+     dr_mp3/dr_flac/stb_vorbis über C-Shims in `csrc/drlibs.c` (Heap-Handles, Info-Abfragen, die statischen
+     Header-Helfer von dr_mp3) statt nachgebauter Struct-Layouts. Wrapper über sonix-ffi sind `cfg(unix)`.
+   * `library` (läuft): ✅ cue (Sheets, WAV-Marker, virtuelle `?track=N`-Pfade).
    * Abweichung vom C-Original: `growfile` liest nach dem Ende des Downloads noch einmal von der Karte; C gab
      einen kurzen Read zurück, wenn `finish` in dieselbe Wartescheibe fiel (Track endete zu früh).
 7. `system/net`, `bluetooth`, `streaming`, `lastfm`, `remote`, `ebook`, `image`, `gearboy`

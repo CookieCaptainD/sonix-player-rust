@@ -188,6 +188,91 @@ pub mod dr {
     pub struct drflac {
         _p: [u8; 0],
     }
+    #[repr(C)]
+    pub struct drmp3 {
+        _p: [u8; 0],
+    }
+    #[repr(C)]
+    pub struct stb_vorbis {
+        _p: [u8; 0],
+    }
+
+    /// Seek origins, the same numbers in both libraries.
+    pub const SEEK_SET: c_int = 0;
+    pub const SEEK_CUR: c_int = 1;
+    pub const SEEK_END: c_int = 2;
+
+    pub type read_proc = unsafe extern "C" fn(user: *mut c_void, out: *mut c_void, bytes: usize) -> usize;
+    pub type seek_proc = unsafe extern "C" fn(user: *mut c_void, offset: c_int, origin: c_int) -> u32;
+    pub type tell_proc = unsafe extern "C" fn(user: *mut c_void, cursor: *mut i64) -> u32;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct drmp3_seek_point {
+        pub seek_pos_in_bytes: u64,
+        pub pcm_frame_index: u64,
+        pub mp3_frames_to_discard: u16,
+        pub pcm_frames_to_discard: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct sonix_mp3_info {
+        pub channels: u32,
+        pub sample_rate: u32,
+        pub total_pcm_frames: u64, // u64::MAX when unknown
+        pub stream_start: u64,
+        pub delay: u32,
+        pub is_vbr: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct sonix_flac_info {
+        pub channels: u32,
+        pub sample_rate: u32,
+        pub bits: u32,
+        pub total_pcm_frames: u64,
+    }
+
+    extern "C" {
+        // csrc/drlibs.c
+        pub fn sonix_drmp3_open_file(path: *const c_char) -> *mut drmp3;
+        pub fn sonix_drmp3_open(r: read_proc, s: seek_proc, t: tell_proc, user: *mut c_void) -> *mut drmp3;
+        pub fn sonix_drmp3_close(mp3: *mut drmp3);
+        pub fn sonix_drmp3_info(mp3: *const drmp3, out: *mut sonix_mp3_info);
+        pub fn sonix_mp3_hdr_valid(h: *const u8) -> c_int;
+        pub fn sonix_mp3_hdr_compare(a: *const u8, b: *const u8) -> c_int;
+        pub fn sonix_mp3_hdr_frame_bytes(h: *const u8) -> c_int;
+        pub fn sonix_mp3_hdr_frame_samples(h: *const u8) -> u32;
+        pub fn sonix_mp3_hdr_bitrate_kbps(h: *const u8) -> u32;
+        pub fn sonix_mp3_hdr_sample_rate_hz(h: *const u8) -> u32;
+        pub fn sonix_drflac_info(f: *const drflac, out: *mut sonix_flac_info);
+        pub fn sonix_vorbis_open(
+            path: *const c_char,
+            offset: i64,
+            channels: *mut c_int,
+            rate: *mut u32,
+            frames: *mut u32,
+        ) -> *mut stb_vorbis;
+
+        pub fn drmp3_read_pcm_frames_s16(mp3: *mut drmp3, frames: u64, out: *mut i16) -> u64;
+        pub fn drmp3_seek_to_pcm_frame(mp3: *mut drmp3, frame: u64) -> u32;
+        pub fn drmp3_get_pcm_frame_count(mp3: *mut drmp3) -> u64;
+        pub fn drmp3_bind_seek_table(mp3: *mut drmp3, count: u32, points: *mut drmp3_seek_point) -> u32;
+
+        pub fn drflac_open_file(path: *const c_char, alloc: *const c_void) -> *mut drflac;
+        pub fn drflac_open(r: read_proc, s: seek_proc, t: tell_proc, user: *mut c_void, alloc: *const c_void)
+            -> *mut drflac;
+        pub fn drflac_read_pcm_frames_s16(f: *mut drflac, frames: u64, out: *mut i16) -> u64;
+        pub fn drflac_read_pcm_frames_s32(f: *mut drflac, frames: u64, out: *mut i32) -> u64;
+        pub fn drflac_seek_to_pcm_frame(f: *mut drflac, frame: u64) -> u32;
+
+        pub fn stb_vorbis_close(v: *mut stb_vorbis);
+        pub fn stb_vorbis_get_samples_short_interleaved(v: *mut stb_vorbis, channels: c_int, buf: *mut i16, n: c_int)
+            -> c_int;
+        pub fn stb_vorbis_seek(v: *mut stb_vorbis, sample: u32) -> c_int;
+    }
 
     extern "C" {
         pub fn drflac_open_memory(data: *const c_void, size: usize, alloc: *const c_void) -> *mut drflac;
