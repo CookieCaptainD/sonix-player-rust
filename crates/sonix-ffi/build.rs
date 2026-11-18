@@ -78,6 +78,7 @@ fn main() {
         .file("csrc/drlibs.c")
         .file(src.join("system/decode/stb_vorbis.c"))
         .file(src.join("system/decode/alac/alac.c"))
+        .file("csrc/alac_glue.c")
         .file(src.join("system/decode/ape/apecore.c"))
         .opt_level(3)
         .compile("sonix_decoders");

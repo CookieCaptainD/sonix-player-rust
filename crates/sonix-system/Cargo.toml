@@ -10,3 +10,6 @@ rust-version.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# The third-party C (decoders, SQLite, image libraries); Linux only, so the
+# modules wrapping it are cfg(unix).
+sonix-ffi = { path = "../sonix-ffi" }

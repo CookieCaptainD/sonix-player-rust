@@ -131,6 +131,7 @@ name = "sonix-system"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "sonix-ffi",
 ]
 
 [[package]]

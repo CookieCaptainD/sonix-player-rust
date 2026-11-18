@@ -3,6 +3,8 @@
 //! ported here.
 
 pub mod aacdec;
+#[cfg(unix)]
+pub mod alacdec;
 pub mod dsd;
 pub mod growfile;
 pub mod sndfile;
