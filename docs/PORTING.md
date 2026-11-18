@@ -113,6 +113,10 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
      dr_mp3/dr_flac/stb_vorbis über C-Shims in `csrc/drlibs.c` (Heap-Handles, Info-Abfragen, die statischen
      Header-Helfer von dr_mp3) statt nachgebauter Struct-Layouts. Wrapper über sonix-ffi sind `cfg(unix)`.
    * `library` (läuft): ✅ cue (Sheets, WAV-Marker, virtuelle `?track=N`-Pfade).
+   * `audio` (läuft): ✅ decimate, speed (WSOLA), readahead, headset, eq (Grafik-EQ, PEQ mit APO-Presets, MSEB,
+     Soundfield, Balance, Mono, Crossfeed; aufgeteilt in `eq`, `eq::apo`, `eq::engine`, `eq::effects`).
+     Offen: replaygain, swvolume, metronome, waveform, alsa-controls, usbaudio, usbdac, audio.c -- alle an ALSA
+     und/oder an noch nicht portierten Modulen (bluetooth, device, playlist, radio).
    * Abweichung vom C-Original: `growfile` liest nach dem Ende des Downloads noch einmal von der Karte; C gab
      einen kurzen Read zurück, wenn `finish` in dieselbe Wartescheibe fiel (Track endete zu früh).
 7. `system/net`, `bluetooth`, `streaming`, `lastfm`, `remote`, `ebook`, `image`, `gearboy`
