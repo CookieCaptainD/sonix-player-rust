@@ -2,6 +2,8 @@
 //! C file and its Rust counterpart are easy to find side by side.
 
 pub mod audio;
+#[cfg(target_os = "linux")]
+pub mod bluetooth;
 pub mod core;
 pub mod decode;
 pub mod device;
