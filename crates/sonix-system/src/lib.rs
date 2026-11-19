@@ -10,6 +10,7 @@ pub mod decode;
 pub mod device;
 pub mod image;
 pub mod input;
+pub mod lastfm;
 pub mod library;
 pub mod net;
 pub mod streaming;
