@@ -86,7 +86,7 @@ tools=(gcc g++ make patch tar gzip bzip2 xz wget curl git bison flex makeinfo
        autoconf automake libtool pkg-config m4 perl python3 gawk file)
 apt_pkgs=(build-essential patch tar gzip bzip2 xz-utils wget curl git ca-certificates bison flex texinfo
           autoconf automake libtool libtool-bin gettext pkg-config m4 perl python3 gawk file
-          libgmp-dev libmpfr-dev libmpc-dev)
+          libgmp-dev libmpfr-dev libmpc-dev libasound2-dev)
 if command -v dpkg-query >/dev/null; then
     need=()
     for p in "${apt_pkgs[@]}"; do

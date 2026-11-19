@@ -9,6 +9,9 @@
 
 #![allow(non_camel_case_types)]
 
+#[cfg(target_os = "linux")]
+pub mod alsa;
+
 use core::ffi::{c_char, c_int, c_void};
 
 /// SQLite, built with the options of `sqlite3_impl.c`.

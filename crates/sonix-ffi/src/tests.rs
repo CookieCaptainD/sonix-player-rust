@@ -134,6 +134,15 @@ fn gearboy_core_starts() {
 }
 
 #[test]
+fn alsa_links() {
+    // No sound card is needed for the library itself to answer.
+    assert!(!alsa::strerror(-2).is_empty());
+    let mut ctl = ptr::null_mut();
+    let rc = unsafe { alsa::snd_ctl_open(&mut ctl, c"hw:99".as_ptr(), 0) };
+    assert!(rc < 0); // no such card
+}
+
+#[test]
 fn decoders_link() {
     unsafe {
         let a = alac::create_alac(16, 2);
