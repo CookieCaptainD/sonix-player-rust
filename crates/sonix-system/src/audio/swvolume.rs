@@ -6,7 +6,7 @@
 //! HiBy's curve and arithmetic (routine 0x730c20 in the stock binary): 101
 //! attenuations in tenths of a dB, gain = 10^(SW[i]/200), as Q31.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 /// In tenths of a dB. Huge steps at the bottom, 0.3 dB at the top: the last
@@ -33,8 +33,9 @@ pub fn set_route_query(q: Option<RouteQuery>) {
 }
 
 static INDEX: AtomicUsize = AtomicUsize::new(100);
-/// The gain usbaudio asked for, Q31; 0 is silence.
-static USB_GAIN_Q31: AtomicI64 = AtomicI64::new(UNITY);
+/// The gain usbaudio asked for, Q31; 0 is silence. 0..=2^31 fits a u32 (mips32
+/// has no 64-bit atomics).
+static USB_GAIN_Q31: AtomicU32 = AtomicU32::new(UNITY as u32);
 static USB_GAIN_SET: AtomicBool = AtomicBool::new(false);
 
 /// The stock binary's own arithmetic, down to the intermediate type: the
@@ -77,13 +78,13 @@ pub fn coefficient(percent: i32) -> i64 {
 /// it replaces the index curve.
 pub fn set_usb_gain(db100: i64, mute: bool) {
     let q = if mute { 0 } else { (10f64.powf(db100.min(0) as f64 / 2000.0) * 2147483648.0) as i64 };
-    USB_GAIN_Q31.store(q, Relaxed);
+    USB_GAIN_Q31.store(q.clamp(0, UNITY) as u32, Relaxed);
     USB_GAIN_SET.store(true, Relaxed);
 }
 
 pub fn clear_usb_gain() {
     USB_GAIN_SET.store(false, Relaxed);
-    USB_GAIN_Q31.store(UNITY, Relaxed);
+    USB_GAIN_Q31.store(UNITY as u32, Relaxed);
 }
 
 /// Whether the attenuation applies now: only on the USB-C port (Bluetooth is
@@ -96,7 +97,7 @@ pub fn active() -> bool {
         return false;
     }
     if USB_GAIN_SET.load(Relaxed) {
-        return USB_GAIN_Q31.load(Relaxed) < UNITY;
+        return (USB_GAIN_Q31.load(Relaxed) as i64) < UNITY;
     }
     !usb_has_control
 }
@@ -112,7 +113,7 @@ fn gain_now() -> Action {
         return Action::Pass;
     }
     if USB_GAIN_SET.load(Relaxed) {
-        return match USB_GAIN_Q31.load(Relaxed) {
+        return match USB_GAIN_Q31.load(Relaxed) as i64 {
             0 => Action::Mute,
             q if q >= UNITY => Action::Pass,
             q => Action::Scale(q),

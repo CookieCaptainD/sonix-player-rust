@@ -7,7 +7,8 @@
 //! quiet, and a shuffle by each track's own.
 
 use crate::core::config;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -35,7 +36,8 @@ const PLAYBACK_MODE_SHUFFLE_REPEAT: i64 = 4;
 
 /// Q15, 32768 untouched: written at a track change, read by the audio thread.
 static GAIN_Q15: AtomicI32 = AtomicI32::new(32768);
-static CURRENT_DB: AtomicU64 = AtomicU64::new(0); // f64 bits
+/// For the interface; a mutex, as mips32 has no 64-bit atomics.
+static CURRENT_DB: Mutex<f64> = Mutex::new(0.0);
 
 pub fn mode() -> Mode {
     match config::main().get_int("audio", "replaygain", 0) {
@@ -57,7 +59,7 @@ pub fn set_mode(mode: Mode) {
 pub fn load(tags: Option<&Tags>) {
     let mut mode = mode();
     GAIN_Q15.store(32768, Relaxed);
-    CURRENT_DB.store(0f64.to_bits(), Relaxed);
+    *CURRENT_DB.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
     let Some(t) = tags else { return };
     if mode == Mode::Off {
         return;
@@ -74,7 +76,7 @@ pub fn load(tags: Option<&Tags>) {
     };
     let (q, db) = gain_q15(db, peak);
     GAIN_Q15.store(q, Relaxed);
-    CURRENT_DB.store(db.to_bits(), Relaxed);
+    *CURRENT_DB.lock().unwrap_or_else(|e| e.into_inner()) = db;
     crate::log_info!("replaygain: {} {db:+.2} dB (peak {peak:.4})", if mode == Mode::Album { "album" } else { "track" });
 }
 
@@ -97,7 +99,7 @@ pub fn active() -> bool {
 }
 
 pub fn current_db() -> f64 {
-    f64::from_bits(CURRENT_DB.load(Relaxed))
+    *CURRENT_DB.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// In place, audio thread only. Clamped: a tag can lie about its own peak.
