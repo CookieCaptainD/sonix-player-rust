@@ -141,7 +141,12 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
      Offen: power, system, chargescreen. Bewusst zurückgestellt: power.c und system.c sind die
      Integrationsknoten (Wi-Fi, Bluetooth, alle Streaming-Caches, AirPlay/DLNA/SonixLink, Gearboy, Library,
      Radio, Last.fm, LVGL-Timer/Display) -- sinnvoll erst nach net/bluetooth/streaming bzw. mit der GUI.
-7. `system/net`, `bluetooth`, `streaming`, `lastfm`, `remote`, `ebook`, `image`, `gearboy`
+7. `system/net` (läuft): ✅ http (HTTP/1.0, Redirects über http/https, chunked/Länge/Close, Stream mit ICY,
+   Waker zum Abbrechen; DNS folgt /etc/resolv.conf über `__res_init`), tls (OpenSSL 1.1 per dlopen wie im C,
+   Zertifikat- und Hostnamenprüfung; gegen example.com getestet, `cargo test -- --ignored`), wifi
+   (sys_server/wpa_cli ohne Shell, Worker, Join mit Fehlergrund). `net::register_hooks()` versorgt `ota` und
+   die Zonen-Ortung von `clock`. Offen: hls, mdns, webcgi, wifitransfer (mit ihren Nutzern).
+   Danach `bluetooth`, `bluetooth`, `streaming`, `lastfm`, `remote`, `ebook`, `image`, `gearboy`
 8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe
 9. `main.c`, `sonix_launch`
 
