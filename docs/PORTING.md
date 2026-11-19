@@ -157,7 +157,14 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    versorgt player, alsa_controls, usbaudio, btplayer und btlog. Hooks für noch Fehlendes:
    `bluetooth::set_hooks` (power: Bildschirm an, sonixlink: Fernbedienungs-Peer), `btplayer::set_hooks`
    (Now-Playing, Tasten). Noch nicht auf dem Gerät gelaufen.
-   Danach `streaming`, `lastfm`, `remote`, `ebook`, `gearboy`
+   `system/streaming` (läuft): ✅ `db` (sicherer SQLite-Wrapper, ohne unix gestubbt), streamturn, streamkeys
+   (Schlüssel per build.rs aus `$SONIX_STREAMKEYS_KEY` bzw. streaming-keys.key im C-Baum, wie das Makefile),
+   Podcasts (podcast, podcastrss, podcastsubs, podcaststate, podcastcache, podcastdl, opml), Qobuz (qobuz,
+   qobuzcache, qobuzsync), Tidal (tidal mit Device-Code-Login und BTS/DASH, tidalcache, tidalsync) und dafür
+   `library::mp4flac`. Gemeinsames statt dreifach kopiert: `cachecore::Cache` (Download, Prebuffer, Prune,
+   Sweep) und `accountsync::AccountSync` (Favoriten-/Playlist-Spiegel). Hooks: `podcaststate::set_metadata_reader`
+   (library/metadata). Offen: radio, radioflac, onair (+ playback/playhistory).
+   Danach `lastfm`, `remote`, `ebook`, `gearboy`
 8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe
 9. `main.c`, `sonix_launch`
 
