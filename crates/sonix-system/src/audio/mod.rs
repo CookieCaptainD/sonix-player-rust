@@ -4,4 +4,6 @@ pub mod decimate;
 pub mod eq;
 pub mod headset;
 pub mod readahead;
+pub mod replaygain;
 pub mod speed;
+pub mod swvolume;
