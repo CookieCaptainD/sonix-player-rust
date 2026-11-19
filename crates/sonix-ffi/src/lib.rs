@@ -355,6 +355,27 @@ pub mod freetype {
         pub fn FT_Library_Version(lib: FT_Library, major: *mut c_int, minor: *mut c_int, patch: *mut c_int);
         pub fn FT_Done_FreeType(lib: FT_Library) -> c_int;
     }
+
+    /// One glyph from csrc/ft_glue.c.
+    #[repr(C)]
+    pub struct sonix_ft_glyph_t {
+        pub advance: c_int,
+        pub left: c_int,
+        pub top: c_int,
+        pub width: c_int,
+        pub rows: c_int,
+        pub pitch: c_int,
+        pub gray: c_int,
+        pub buffer: *const u8,
+    }
+
+    extern "C" {
+        /// A face with a library of its own; NULL when the file does not load.
+        pub fn sonix_ft_open(path: *const c_char) -> *mut c_void;
+        pub fn sonix_ft_size(face: *mut c_void, px: c_int) -> c_int;
+        pub fn sonix_ft_glyph(face: *mut c_void, ch: u32, render: c_int, out: *mut sonix_ft_glyph_t) -> c_int;
+        pub fn sonix_ft_close(face: *mut c_void);
+    }
 }
 
 /// libopus (fixed point) + opusfile + libogg; `opusdec.c` is the user.

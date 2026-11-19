@@ -171,7 +171,14 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    external-Ausgabe), `dlna` (dmrd-Sockets, Download in den Karten-Cache über growfile), `sonixlink` (HTTP-API,
    Fingerprints, Thumbs, Art-Thread, Browse, UDP-Beacon + mDNS) und `sonixlink_bt` (bluez Profile1, RFCOMM 22).
    Hooks: `sonixlink::set_hooks` (albumart, folderorder – noch nicht portiert); `remote::register_hooks` setzt
-   `bluetooth::set_sonixlink_is_peer`. Danach `ebook`, `gearboy`
+   `bluetooth::set_sonixlink_is_peer`. ✅ device `power` (Zustandsmaschine `power::tick` alle 250 ms vom
+   GUI-Thread, Screen an/aus mit Fade, Funk-Parken, Suspend-to-RAM mit RTC-Wecker, Ladelimit, Shutdown;
+   LVGL-Teile über `power::set_ui`, nicht portierte Module über `power::set_deps`), `system` als
+   `system::{battery, storage, input}` (Akku aus sysfs, Karte mounten/Hotplug/Supervisor/Release, Tasten-Threads
+   mit Repeat, Long-Press, Seek, Doppelklick, Combos, Kabel- und BT/USB-Fernbedienungen; GUI/device_state/
+   library über `system::set_hooks`), `chargescreen` (Framebuffer + FreeType über `csrc/ft_glue.c`),
+   `linuxio` (fb/evdev-ioctls, MIPS-Nummern). `usb::start(device, mount)` ruft später main. Offen: Host-
+   Tastatur-Pipe (`input_host_button`), PEQ-Presets-Verzeichnis. Danach `ebook`, `gearboy`
 8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe
 9. `main.c`, `sonix_launch`
 

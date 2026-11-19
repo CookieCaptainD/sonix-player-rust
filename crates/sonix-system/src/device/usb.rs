@@ -46,6 +46,11 @@ pub fn set_hooks(h: Hooks) {
     *HOOKS.lock().unwrap_or_else(|e| e.into_inner()) = h;
 }
 
+/// Only the screen question, leaving the other hooks as they are.
+pub fn set_screen_on_query(f: fn() -> bool) {
+    HOOKS.lock().unwrap_or_else(|e| e.into_inner()).screen_on = Some(f);
+}
+
 fn hooks() -> Hooks {
     *HOOKS.lock().unwrap_or_else(|e| e.into_inner())
 }

@@ -92,6 +92,8 @@ fn main() {
 
     lvgl(&root, &deps);
     gearboy(&root);
+    // The charge screen's text, before FreeType itself in the link order.
+    base(&root).include(deps.join("include/freetype2")).file("csrc/ft_glue.c").compile("sonix_ft");
 
     // FreeType and the audio libraries, built by tools/build-deps.sh with the
     // Makefile's versions and options. After LVGL, which calls FreeType, and in

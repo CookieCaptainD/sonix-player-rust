@@ -4,15 +4,22 @@
 pub mod adb;
 pub mod axpcharge;
 pub mod bootlogo;
+pub mod chargescreen;
 pub mod clock;
 pub mod factoryreset;
 pub mod firmware;
 pub mod led;
+#[cfg(target_os = "linux")]
+pub mod linuxio;
 pub mod ota;
+#[cfg(target_os = "linux")]
+pub mod power;
 pub mod screensaverpics;
 pub mod screenshot;
 pub mod sysinfo;
 pub mod sysserver;
+#[cfg(target_os = "linux")]
+pub mod system;
 pub mod tzrules;
 pub mod usb;
 
