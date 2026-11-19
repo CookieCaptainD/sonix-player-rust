@@ -269,6 +269,46 @@ pub fn tr(text: &str) -> String {
     with(|l| l.map_or(text, |l| l.tr(text)).to_owned())
 }
 
+/// A translated printf-style message (the C code passes `tr(key)` as a
+/// format): each `%s`, `%d`, `%u`, `%i` or `%ld` takes the next argument in
+/// order, `%%` is a percent sign. Translations carry nothing fancier.
+pub fn trf(text: &str, args: &[&dyn std::fmt::Display]) -> String {
+    let t = tr(text);
+    let mut out = String::with_capacity(t.len() + 16);
+    let mut args = args.iter();
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        if chars.peek() == Some(&'l') {
+            chars.next();
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some('s' | 'd' | 'u' | 'i') => {
+                if let Some(a) = args.next() {
+                    out += &a.to_string();
+                }
+            }
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn trf_fills_printf_slots() {
+    assert_eq!(trf("no %s on %d (100%%)", &[&"card", &3]), "no card on 3 (100%)");
+    assert_eq!(trf("%ld left", &[&7i64]), "7 left");
+}
+
 /// `lang_current`.
 pub fn current() -> String {
     with(|l| l.map_or(FIRST_BOOT, Lang::current).to_owned())
