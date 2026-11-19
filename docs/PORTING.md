@@ -130,6 +130,11 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
      (C hielt `audio_mutex` über `snd_pcm_open`); der Watchdog liest ohnehin lock-frei.
    * Abweichung vom C-Original: `growfile` liest nach dem Ende des Downloads noch einmal von der Karte; C gab
      einen kurzen Read zurück, wenn `finish` in dieselbe Wartescheibe fiel (Track endete zu früh).
+   * `device` (läuft): ✅ sysinfo, led, axpcharge (I2C nur auf MIPS), sysserver, tzrules (aus der C-Tabelle
+     generiert), clock (RTC-ioctl mit MIPS-Kodierung, ntpdate, Zonen-Ortung über Hook `set_http_get`), adb,
+     firmware. Hooks für usb/system/power (`adb::set_hooks`, `firmware::set_hooks`); `device::register_hooks()`
+     beantwortet `alsa_controls`' Board-Frage. Offen: power, system, usb, ota, bootlogo, chargescreen,
+     screenshot, screensaverpics, factoryreset (hängen an GUI/LVGL, net, streaming, bluetooth).
 7. `system/net`, `bluetooth`, `streaming`, `lastfm`, `remote`, `ebook`, `image`, `gearboy`
 8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe
 9. `main.c`, `sonix_launch`

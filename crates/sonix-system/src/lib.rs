@@ -4,5 +4,6 @@
 pub mod audio;
 pub mod core;
 pub mod decode;
+pub mod device;
 pub mod input;
 pub mod library;
