@@ -146,7 +146,14 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    Zertifikat- und Hostnamenprüfung; gegen example.com getestet, `cargo test -- --ignored`), wifi
    (sys_server/wpa_cli ohne Shell, Worker, Join mit Fehlergrund). `net::register_hooks()` versorgt `ota` und
    die Zonen-Ortung von `clock`. Offen: hls, mdns, webcgi, wifitransfer (mit ihren Nutzern).
-   Danach `bluetooth`, `bluetooth`, `streaming`, `lastfm`, `remote`, `ebook`, `image`, `gearboy`
+   `system/bluetooth` (nur Linux): ✅ dbuslite (eigener D-Bus-Client, gegen einen echten dbus-daemon
+   getestet), btstack (bluez/bluealsa-Cache), airpods, btvolume, btlog, btplayer (MPRIS), bluetooth
+   (Bring-up UART/bluetoothd/bluealsa ohne Shell, HCI-ioctls mit MIPS-Kodierung, Jobs, Pairing, Reconnect,
+   Codec-Wahl, Empfänger-Seite), btreceiver (ALSA-Capture → `audio::external`). `bluetooth::register_hooks()`
+   versorgt player, alsa_controls, usbaudio, btplayer und btlog. Hooks für noch Fehlendes:
+   `bluetooth::set_hooks` (power: Bildschirm an, sonixlink: Fernbedienungs-Peer), `btplayer::set_hooks`
+   (Now-Playing, Tasten). Noch nicht auf dem Gerät gelaufen.
+   Danach `streaming`, `lastfm`, `remote`, `ebook`, `gearboy`
 8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe
 9. `main.c`, `sonix_launch`
 

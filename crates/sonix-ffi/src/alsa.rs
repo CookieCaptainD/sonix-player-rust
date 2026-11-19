@@ -100,6 +100,16 @@ extern "C" {
     pub fn snd_pcm_wait(pcm: *mut snd_pcm_t, timeout_ms: c_int) -> c_int;
     pub fn snd_pcm_writei(pcm: *mut snd_pcm_t, buf: *const c_void, frames: snd_pcm_uframes_t) -> snd_pcm_sframes_t;
     pub fn snd_pcm_readi(pcm: *mut snd_pcm_t, buf: *mut c_void, frames: snd_pcm_uframes_t) -> snd_pcm_sframes_t;
+    pub fn snd_pcm_recover(pcm: *mut snd_pcm_t, err: c_int, silent: c_int) -> c_int;
+    pub fn snd_pcm_set_params(
+        pcm: *mut snd_pcm_t,
+        format: c_int,
+        access: c_int,
+        channels: c_uint,
+        rate: c_uint,
+        soft_resample: c_int,
+        latency_us: c_uint,
+    ) -> c_int;
     pub fn snd_pcm_dump(pcm: *mut snd_pcm_t, out: *mut snd_output_t) -> c_int;
     pub fn snd_pcm_get_params(
         pcm: *mut snd_pcm_t,
