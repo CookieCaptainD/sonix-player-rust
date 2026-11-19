@@ -37,6 +37,17 @@ mod imp {
             Ok(db)
         }
 
+        pub fn open_readonly(path: &str) -> Result<Db, String> {
+            let c = CString::new(path).map_err(|_| "bad path".to_string())?;
+            let mut raw = std::ptr::null_mut();
+            let rc = unsafe { sqlite3_open_v2(c.as_ptr(), &mut raw, SQLITE_OPEN_READONLY, std::ptr::null()) };
+            let db = Db(raw);
+            if rc != SQLITE_OK {
+                return Err(db.errmsg());
+            }
+            Ok(db)
+        }
+
         pub fn errmsg(&self) -> String {
             if self.0.is_null() {
                 return "out of memory".into();
@@ -146,6 +157,22 @@ mod imp {
         pub fn double(&self, col: i32) -> f64 {
             unsafe { sqlite3_column_double(self.raw, col) }
         }
+        pub fn column_count(&self) -> i32 {
+            unsafe { sqlite3_column_count(self.raw) }
+        }
+        /// The SQLite storage class: 1 integer, 2 float, 3 text, 4 blob, 5 null.
+        pub fn column_type(&self, col: i32) -> i32 {
+            unsafe { sqlite3_column_type(self.raw, col) }
+        }
+        /// The column as bytes (text or blob), valid until the next step.
+        pub fn blob(&self, col: i32) -> &[u8] {
+            let p = unsafe { sqlite3_column_blob(self.raw, col) };
+            let n = unsafe { sqlite3_column_bytes(self.raw, col) };
+            if p.is_null() || n <= 0 {
+                return &[];
+            }
+            unsafe { std::slice::from_raw_parts(p.cast(), n as usize) }
+        }
     }
 
     impl Drop for Stmt<'_> {
@@ -164,6 +191,9 @@ mod imp {
 
     impl Db {
         pub fn open(_: &str) -> Result<Db, String> {
+            Err("SQLite is not built for this host".into())
+        }
+        pub fn open_readonly(_: &str) -> Result<Db, String> {
             Err("SQLite is not built for this host".into())
         }
         pub fn errmsg(&self) -> String {
@@ -221,6 +251,15 @@ mod imp {
         }
         pub fn double(&self, _: i32) -> f64 {
             0.0
+        }
+        pub fn column_count(&self) -> i32 {
+            0
+        }
+        pub fn column_type(&self, _: i32) -> i32 {
+            5
+        }
+        pub fn blob(&self, _: i32) -> &[u8] {
+            &[]
         }
     }
 }

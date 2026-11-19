@@ -166,7 +166,12 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    (library/metadata). ✅ Radio: `radio::{directory, store, transport}` (radio-browser.info, radio.db und
    radio.txt, Puffer-Thread mit MP3 über minimp3-Shim, AAC, FLAC/Ogg-FLAC über `radioflac`, HLS, Playlists,
    Favicon), `onair`. Transport nur Linux; Hook `radio::transport::set_playhistory_left` (playback/playhistory).
-   Danach `lastfm`, `remote`, `ebook`, `gearboy`
+   ✅ `lastfm` (Scrobble-Regel, Queue-Datei, signierter POST, Worker mit Backoff; Hook
+   `set_card_writable_query`). ✅ `remote` (nur Linux): `airplay` (shairport-Sockets, Ring mit Rückstau,
+   external-Ausgabe), `dlna` (dmrd-Sockets, Download in den Karten-Cache über growfile), `sonixlink` (HTTP-API,
+   Fingerprints, Thumbs, Art-Thread, Browse, UDP-Beacon + mDNS) und `sonixlink_bt` (bluez Profile1, RFCOMM 22).
+   Hooks: `sonixlink::set_hooks` (albumart, folderorder – noch nicht portiert); `remote::register_hooks` setzt
+   `bluetooth::set_sonixlink_is_peer`. Danach `ebook`, `gearboy`
 8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe
 9. `main.c`, `sonix_launch`
 

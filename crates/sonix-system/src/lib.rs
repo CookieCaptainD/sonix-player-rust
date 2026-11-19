@@ -13,4 +13,6 @@ pub mod input;
 pub mod lastfm;
 pub mod library;
 pub mod net;
+#[cfg(target_os = "linux")]
+pub mod remote;
 pub mod streaming;

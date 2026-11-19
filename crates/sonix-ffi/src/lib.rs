@@ -31,6 +31,11 @@ pub mod sqlite {
     pub const SQLITE_ROW: c_int = 100;
     pub const SQLITE_DONE: c_int = 101;
     pub const SQLITE_NULL: c_int = 5;
+    pub const SQLITE_INTEGER: c_int = 1;
+    pub const SQLITE_FLOAT: c_int = 2;
+    pub const SQLITE_TEXT: c_int = 3;
+    pub const SQLITE_BLOB: c_int = 4;
+    pub const SQLITE_OPEN_READONLY: c_int = 1;
     /// SQLITE_TRANSIENT: SQLite copies the bound text at once.
     pub const SQLITE_TRANSIENT: isize = -1;
 
@@ -61,6 +66,9 @@ pub mod sqlite {
         pub fn sqlite3_column_text(stmt: *mut sqlite3_stmt, col: c_int) -> *const u8;
         pub fn sqlite3_column_bytes(stmt: *mut sqlite3_stmt, col: c_int) -> c_int;
         pub fn sqlite3_column_type(stmt: *mut sqlite3_stmt, col: c_int) -> c_int;
+        pub fn sqlite3_column_blob(stmt: *mut sqlite3_stmt, col: c_int) -> *const c_void;
+        pub fn sqlite3_column_count(stmt: *mut sqlite3_stmt) -> c_int;
+        pub fn sqlite3_open_v2(path: *const c_char, db: *mut *mut sqlite3, flags: c_int, vfs: *const c_char) -> c_int;
         pub fn sqlite3_bind_int(stmt: *mut sqlite3_stmt, idx: c_int, v: c_int) -> c_int;
         pub fn sqlite3_bind_int64(stmt: *mut sqlite3_stmt, idx: c_int, v: i64) -> c_int;
         pub fn sqlite3_bind_double(stmt: *mut sqlite3_stmt, idx: c_int, v: f64) -> c_int;

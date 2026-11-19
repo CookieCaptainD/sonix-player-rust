@@ -111,6 +111,11 @@ pub fn set_hooks(h: Hooks) {
     *HOOKS.lock().unwrap_or_else(|e| e.into_inner()) = h;
 }
 
+/// Only the SonixLink hook, leaving screen_on as it is.
+pub fn set_sonixlink_is_peer(f: fn(&str) -> bool) {
+    HOOKS.lock().unwrap_or_else(|e| e.into_inner()).sonixlink_is_peer = Some(f);
+}
+
 fn screen_on() -> bool {
     HOOKS.lock().unwrap_or_else(|e| e.into_inner()).screen_on.is_none_or(|f| f())
 }
