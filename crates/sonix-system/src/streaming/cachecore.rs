@@ -572,26 +572,56 @@ impl Cache {
     /// hand for the decoder; the rest arrives on its own thread. One at a
     /// time; the running one is not abandoned here (prefetch calls this too).
     pub fn start(&'static self, id: i64, url: &str, mime: &str, duration_secs: i32) -> Option<String> {
-        use crate::core::lang::tr;
-        let name = self.spec.name;
         self.set_error("");
         if !self.ready() {
-            crate::log_err!("{name}: no card to write to");
-            self.set_error(&tr("download_no_card"));
+            crate::log_err!("{}: no card to write to", self.spec.name);
+            self.set_error(&crate::core::lang::tr("download_no_card"));
             return None;
         }
+        self.start_path(id, &self.path(id, mime), url, duration_secs)
+    }
+
+    pub(crate) fn set_err(&self, what: &str) {
+        self.set_error(what);
+    }
+
+    pub(crate) fn slow_start_cb(&self) -> Option<fn(i32)> {
+        *self.slow_start.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The path with an extension chosen by the caller.
+    pub fn path_ext(&self, id: i64, ext: &str) -> String {
+        let d = self.dir();
+        if d.is_empty() {
+            String::new()
+        } else {
+            format!("{d}/{id}.{ext}")
+        }
+    }
+
+    /// Complete: present, not empty, no marker.
+    pub fn have_file(path: &str) -> bool {
+        !path.is_empty()
+            && !std::path::Path::new(&marker_path(path)).exists()
+            && std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
+    }
+
+    /// start() for a path already chosen (the card is there).
+    pub fn start_path(&'static self, id: i64, path: &str, url: &str, duration_secs: i32) -> Option<String> {
+        use crate::core::lang::tr;
+        let name = self.spec.name;
         if url.is_empty() {
             self.set_error(&tr(self.spec.no_url));
             return None;
         }
-        if let Some(p) = self.has(id, mime) {
-            return Some(p);
+        if Self::have_file(path) {
+            return Some(path.to_string());
         }
         if !ensure_dir(&self.dir(), name) {
             self.set_error(&tr("cache_folder_failed"));
             return None;
         }
-        let path = self.path(id, mime);
+        let path = path.to_string();
         let marker = marker_path(&path);
         // Already coming down and playing: restarting would truncate it.
         if growfile::is_growing(&path) {
