@@ -115,8 +115,12 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    * `library` (läuft): ✅ cue (Sheets, WAV-Marker, virtuelle `?track=N`-Pfade).
    * `audio` (läuft): ✅ decimate, speed (WSOLA), readahead, headset, eq (Grafik-EQ, PEQ mit APO-Presets, MSEB,
      Soundfield, Balance, Mono, Crossfeed; aufgeteilt in `eq`, `eq::apo`, `eq::engine`, `eq::effects`).
-     Offen: replaygain, swvolume, metronome, waveform, alsa-controls, usbaudio, usbdac, audio.c -- alle an ALSA
-     und/oder an noch nicht portierten Modulen (bluetooth, device, playlist, radio).
+     ✅ replaygain, swvolume, metronome, waveform, alsa_controls, usbaudio, usbdac. ALSA über `sonix_ffi::alsa`
+     (dynamisch gelinkt wie im C-Build; Host braucht `libasound2-dev`). Was in noch nicht portierten Modulen
+     liegt (bluetooth, device/power|usb|sysinfo|system, playlist, radio, audio.c selbst), kommt über Hooks
+     (`set_hooks`, `set_route_query`, `set_quiet_query`, Trait `metronome::ExternalPcm`), die der Port von
+     audio.c bzw. der jeweiligen Module registriert. Keine 64-Bit-Atomics (mips32).
+     Offen: audio.c (~4500 Zeilen).
    * Abweichung vom C-Original: `growfile` liest nach dem Ende des Downloads noch einmal von der Karte; C gab
      einen kurzen Read zurück, wenn `finish` in dieselbe Wartescheibe fiel (Track endete zu früh).
 7. `system/net`, `bluetooth`, `streaming`, `lastfm`, `remote`, `ebook`, `image`, `gearboy`
