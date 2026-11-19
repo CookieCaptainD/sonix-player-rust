@@ -9,5 +9,6 @@ pub mod readahead;
 pub mod replaygain;
 pub mod speed;
 pub mod swvolume;
+pub mod usbaudio;
 #[cfg(unix)]
 pub mod waveform;
