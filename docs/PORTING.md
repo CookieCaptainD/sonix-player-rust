@@ -145,7 +145,11 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    Waker zum Abbrechen; DNS folgt /etc/resolv.conf über `__res_init`), tls (OpenSSL 1.1 per dlopen wie im C,
    Zertifikat- und Hostnamenprüfung; gegen example.com getestet, `cargo test -- --ignored`), wifi
    (sys_server/wpa_cli ohne Shell, Worker, Join mit Fehlergrund). `net::register_hooks()` versorgt `ota` und
-   die Zonen-Ortung von `clock`. Offen: hls, mdns, webcgi, wifitransfer (mit ihren Nutzern).
+   die Zonen-Ortung von `clock`. ✅ hls (Manifest/Varianten, TS-Demux, ID3, fMP4 erkannt und abgelehnt;
+   `Hls::abort_handle` statt `hls_abort`), mdns (A-Record-Responder), webcgi (`sonix-list`, von `main`
+   vor allem anderen geprüft), wifitransfer (thttpd/udp_server/Bind-Mount/Seite). Die Seite liegt als
+   `crates/sonix-system/assets/wifitransfer.html`: aus dem C-String in `webpage.h` dekodiert (Ausgabe von
+   tools/web_to_c.py im C-Repo) -- bei Änderungen an web/index.html neu erzeugen.
    `system/bluetooth` (nur Linux): ✅ dbuslite (eigener D-Bus-Client, gegen einen echten dbus-daemon
    getestet), btstack (bluez/bluealsa-Cache), airpods, btvolume, btlog, btplayer (MPRIS), bluetooth
    (Bring-up UART/bluetoothd/bluealsa ohne Shell, HCI-ioctls mit MIPS-Kodierung, Jobs, Pairing, Reconnect,

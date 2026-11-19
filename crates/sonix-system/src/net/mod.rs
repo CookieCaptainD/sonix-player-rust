@@ -1,10 +1,15 @@
 //! `src/system/net`: http (+ tls over the device's OpenSSL, opened at run
-//! time) and wifi. hls, mdns, webcgi and wifitransfer follow with their users.
+//! time), wifi, hls, the mDNS responder and the Wi-Fi transfer server (with
+//! the player's own listing CGI).
 
+pub mod hls;
 pub mod http;
+pub mod mdns;
 #[cfg(unix)]
 pub mod tls;
+pub mod webcgi;
 pub mod wifi;
+pub mod wifitransfer;
 
 /// Hands the network to the modules that took it through a trait.
 pub fn register_hooks() {

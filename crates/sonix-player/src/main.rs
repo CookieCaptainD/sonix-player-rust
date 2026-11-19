@@ -20,6 +20,11 @@ fn config_path() -> String {
 }
 
 fn main() {
+    // Run by thttpd as the transfer page's listing CGI: answer and leave.
+    let argv0 = std::env::args().next().unwrap_or_default();
+    if sonix_system::net::webcgi::should_run(&argv0) {
+        std::process::exit(sonix_system::net::webcgi::main());
+    }
     {
         let mut cfg = config::main();
         cfg.init(config_path());
