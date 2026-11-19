@@ -1,5 +1,6 @@
 //! `src/system/audio`.
 
+pub mod alsa_controls;
 pub mod decimate;
 pub mod eq;
 pub mod headset;
