@@ -8,5 +8,8 @@ pub mod podcastdl;
 pub mod podcastrss;
 pub mod podcaststate;
 pub mod podcastsubs;
+pub mod qobuz;
+pub mod qobuzcache;
+pub mod qobuzsync;
 pub mod streamkeys;
 pub mod streamturn;
