@@ -8,3 +8,5 @@ pub mod readahead;
 pub mod replaygain;
 pub mod speed;
 pub mod swvolume;
+#[cfg(unix)]
+pub mod waveform;
