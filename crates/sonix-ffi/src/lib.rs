@@ -439,6 +439,37 @@ pub mod tjpgd {
             sz_pool: usize,
             dev: *mut c_void,
         ) -> c_int; // JRESULT, 0 = JDR_OK
+
+        // csrc/image.c: prepare (the size), decode at 1/2^scale into RGB888.
+        pub fn sonix_jpeg_open(data: *const u8, size: usize, w: *mut c_int, h: *mut c_int) -> *mut c_void;
+        pub fn sonix_jpeg_decode(handle: *mut c_void, scale: c_int, out: *mut u8, out_w: c_int, out_h: c_int)
+            -> c_int;
+        pub fn sonix_jpeg_close(handle: *mut c_void);
+    }
+}
+
+/// miniz's streaming inflater, through the shims in `csrc/image.c`.
+pub mod tinfl_stream {
+    use super::*;
+
+    pub const TINFL_FLAG_PARSE_ZLIB_HEADER: c_int = 1;
+    pub const TINFL_FLAG_HAS_MORE_INPUT: c_int = 2;
+    pub const TINFL_LZ_DICT_SIZE: usize = 32768;
+    pub const TINFL_STATUS_DONE: c_int = 0;
+    pub const TINFL_STATUS_NEEDS_MORE_INPUT: c_int = 1;
+
+    extern "C" {
+        pub fn sonix_tinfl_new() -> *mut c_void;
+        pub fn sonix_tinfl_free(d: *mut c_void);
+        pub fn sonix_tinfl_decompress(
+            d: *mut c_void,
+            input: *const u8,
+            in_bytes: *mut usize,
+            out_start: *mut u8,
+            out_next: *mut u8,
+            out_bytes: *mut usize,
+            flags: c_int,
+        ) -> c_int;
     }
 }
 

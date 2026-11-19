@@ -10,14 +10,12 @@ use std::sync::Mutex;
 /// What firmware.c calls in modules not ported yet.
 #[derive(Clone, Copy, Default)]
 pub struct Hooks {
-    /// storage_sd_root: the card's mount point, None without a card.
-    pub sd_root: Option<fn() -> Option<String>>,
     /// Before recovery is armed: the screen out, the streaming caches and
     /// DLNA cleared, the card released for shutdown.
     pub before_update: Option<fn()>,
 }
 
-static HOOKS: Mutex<Hooks> = Mutex::new(Hooks { sd_root: None, before_update: None });
+static HOOKS: Mutex<Hooks> = Mutex::new(Hooks { before_update: None });
 
 pub fn set_hooks(h: Hooks) {
     *HOOKS.lock().unwrap_or_else(|e| e.into_inner()) = h;
@@ -56,11 +54,7 @@ pub fn find_in_dir(root: &str, stem: &str) -> Option<String> {
 
 /// The update file on the card, its full path.
 pub fn update_file_find() -> Option<String> {
-    let root = HOOKS.lock().unwrap_or_else(|e| e.into_inner()).sd_root?()?;
-    if root.is_empty() {
-        return None;
-    }
-    find_in_dir(&root, &update_stem()?)
+    find_in_dir(&super::sd_root()?, &update_stem()?)
 }
 
 /// Arms recovery and reboots into it; does not return on the device. Only
