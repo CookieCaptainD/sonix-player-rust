@@ -5,9 +5,11 @@ pub mod audio;
 #[cfg(target_os = "linux")]
 pub mod bluetooth;
 pub mod core;
+pub mod db;
 pub mod decode;
 pub mod device;
 pub mod image;
 pub mod input;
 pub mod library;
 pub mod net;
+pub mod streaming;

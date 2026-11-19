@@ -30,6 +30,9 @@ pub mod sqlite {
     pub const SQLITE_OK: c_int = 0;
     pub const SQLITE_ROW: c_int = 100;
     pub const SQLITE_DONE: c_int = 101;
+    pub const SQLITE_NULL: c_int = 5;
+    /// SQLITE_TRANSIENT: SQLite copies the bound text at once.
+    pub const SQLITE_TRANSIENT: isize = -1;
 
     extern "C" {
         pub fn sqlite3_libversion() -> *const c_char;
@@ -53,6 +56,26 @@ pub mod sqlite {
         ) -> c_int;
         pub fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int;
         pub fn sqlite3_column_int(stmt: *mut sqlite3_stmt, col: c_int) -> c_int;
+        pub fn sqlite3_column_int64(stmt: *mut sqlite3_stmt, col: c_int) -> i64;
+        pub fn sqlite3_column_double(stmt: *mut sqlite3_stmt, col: c_int) -> f64;
+        pub fn sqlite3_column_text(stmt: *mut sqlite3_stmt, col: c_int) -> *const u8;
+        pub fn sqlite3_column_bytes(stmt: *mut sqlite3_stmt, col: c_int) -> c_int;
+        pub fn sqlite3_column_type(stmt: *mut sqlite3_stmt, col: c_int) -> c_int;
+        pub fn sqlite3_bind_int(stmt: *mut sqlite3_stmt, idx: c_int, v: c_int) -> c_int;
+        pub fn sqlite3_bind_int64(stmt: *mut sqlite3_stmt, idx: c_int, v: i64) -> c_int;
+        pub fn sqlite3_bind_double(stmt: *mut sqlite3_stmt, idx: c_int, v: f64) -> c_int;
+        pub fn sqlite3_bind_null(stmt: *mut sqlite3_stmt, idx: c_int) -> c_int;
+        pub fn sqlite3_bind_text(
+            stmt: *mut sqlite3_stmt,
+            idx: c_int,
+            text: *const c_char,
+            len: c_int,
+            destructor: isize,
+        ) -> c_int;
+        pub fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int;
+        pub fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int;
+        pub fn sqlite3_changes(db: *mut sqlite3) -> c_int;
+        pub fn sqlite3_last_insert_rowid(db: *mut sqlite3) -> i64;
         pub fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int;
     }
 }
