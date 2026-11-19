@@ -2,6 +2,7 @@
 
 pub mod airpods;
 pub mod btlog;
+pub mod btplayer;
 pub mod btstack;
 pub mod btvolume;
 pub mod dbuslite;
