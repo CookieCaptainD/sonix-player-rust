@@ -133,8 +133,14 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    * `device` (läuft): ✅ sysinfo, led, axpcharge (I2C nur auf MIPS), sysserver, tzrules (aus der C-Tabelle
      generiert), clock (RTC-ioctl mit MIPS-Kodierung, ntpdate, Zonen-Ortung über Hook `set_http_get`), adb,
      firmware. Hooks für usb/system/power (`adb::set_hooks`, `firmware::set_hooks`); `device::register_hooks()`
-     beantwortet `alsa_controls`' Board-Frage. Offen: power, system, usb, ota, bootlogo, chargescreen,
-     screenshot, screensaverpics, factoryreset (hängen an GUI/LVGL, net, streaming, bluetooth).
+     beantwortet `alsa_controls`' Board-Frage. ✅ ota (Trait `ota::Net` für http/wifi), bootlogo,
+     screensaverpics, screenshot (GUI-Hälfte über Hooks), factoryreset, usb (Massenspeicher, ADB-Composite,
+     DAC-Modus; registriert sich bei adb, usbaudio, usbdac). `device::set_sd_root_query` bis system.c portiert ist.
+     Dafür vorgezogen: `image` (jpeg_scaled/png_scaled über C-Shims für TJpgDec und tinfl, art_shrink,
+     png_write mit libz zur Laufzeit) und `library::jpeginfo`.
+     Offen: power, system, chargescreen. Bewusst zurückgestellt: power.c und system.c sind die
+     Integrationsknoten (Wi-Fi, Bluetooth, alle Streaming-Caches, AirPlay/DLNA/SonixLink, Gearboy, Library,
+     Radio, Last.fm, LVGL-Timer/Display) -- sinnvoll erst nach net/bluetooth/streaming bzw. mit der GUI.
 7. `system/net`, `bluetooth`, `streaming`, `lastfm`, `remote`, `ebook`, `image`, `gearboy`
 8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe
 9. `main.c`, `sonix_launch`

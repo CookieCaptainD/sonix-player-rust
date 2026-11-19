@@ -46,20 +46,20 @@ pub fn any(max_w: i32, max_h: i32) -> bool {
     !d.is_empty() && names(&d).iter().any(|n| usable(&d, n, max_w, max_h))
 }
 
-/// A small xorshift seeded from the clock: the sequence has to vary, not be
-/// unpredictable.
+/// A small 32-bit xorshift seeded from the clock (mips32 has no 64-bit
+/// atomics): the sequence has to vary, not be unpredictable.
 fn rand_below(n: usize) -> usize {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static STATE: AtomicU64 = AtomicU64::new(0);
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static STATE: AtomicU32 = AtomicU32::new(0);
     let mut x = STATE.load(Relaxed);
     if x == 0 {
-        x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1;
+        x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos()) | 1;
     }
     x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
+    x ^= x >> 17;
+    x ^= x << 5;
     STATE.store(x, Relaxed);
-    (x % n as u64) as usize
+    (x % n as u32) as usize
 }
 
 /// One name uniformly in a single pass (the nth candidate replaces the held

@@ -33,7 +33,7 @@ pub fn set_hooks(h: Hooks) {
     *HOOKS.lock().unwrap_or_else(|e| e.into_inner()) = h;
 }
 
-fn hooks() -> Hooks {
+pub fn hooks() -> Hooks {
     *HOOKS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
