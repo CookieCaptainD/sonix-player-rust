@@ -99,6 +99,11 @@ pub fn set_hooks(h: Hooks) {
     state().hooks = h;
 }
 
+/// The hooks as registered, for a port that adds its own to them.
+pub fn hooks() -> Hooks {
+    state().hooks
+}
+
 fn first_line(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok().map(|t| t.lines().next().unwrap_or("").trim_end().to_owned())
 }

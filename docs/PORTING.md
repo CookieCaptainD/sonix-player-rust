@@ -120,7 +120,14 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
      liegt (bluetooth, device/power|usb|sysinfo|system, playlist, radio, audio.c selbst), kommt über Hooks
      (`set_hooks`, `set_route_query`, `set_quiet_query`, Trait `metronome::ExternalPcm`), die der Port von
      audio.c bzw. der jeweiligen Module registriert. Keine 64-Bit-Atomics (mips32).
-     Offen: audio.c (~4500 Zeilen).
+     ✅ audio.c, aufgeteilt in `player` (Befehle, Status, Fade, Puffergrößen; alle Plattformen), `wav`,
+     und nur Linux: `pcm` (Öffnen mit Retries/Jack-Fallback/BT-Plug, Schreiben mit Recovery, RT-Priorität,
+     Gapless, BT-Proben, Health-Zeile), `playback` (Thread, WAV- und Decoder-Schleife, Rebuffering,
+     Route-Reinit um mem), `external` (AirPlay/Emulator/Metronom/USB-DAC). `playback::init()` registriert
+     die Hooks von alsa_controls, usbaudio, swvolume, waveform, metronome und usbdac. Bluetooth kommt über
+     `player::set_hooks`. Noch nicht auf dem Gerät gelaufen.
+   * Abweichung vom C-Original: Beim Unpause wird das Gerät ohne gehaltenen Status-Mutex neu geöffnet
+     (C hielt `audio_mutex` über `snd_pcm_open`); der Watchdog liest ohnehin lock-frei.
    * Abweichung vom C-Original: `growfile` liest nach dem Ende des Downloads noch einmal von der Karte; C gab
      einen kurzen Read zurück, wenn `finish` in dieselbe Wartescheibe fiel (Track endete zu früh).
 7. `system/net`, `bluetooth`, `streaming`, `lastfm`, `remote`, `ebook`, `image`, `gearboy`

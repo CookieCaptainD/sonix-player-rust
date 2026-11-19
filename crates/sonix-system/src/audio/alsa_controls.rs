@@ -151,6 +151,11 @@ pub fn set_hooks(h: Hooks) {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).hooks = h;
 }
 
+/// The hooks as registered, for a port that adds its own to them.
+pub fn hooks() -> Hooks {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).hooks
+}
+
 /// Runs `f` on the state, then tells the listeners of a new volume index
 /// with the lock released.
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {

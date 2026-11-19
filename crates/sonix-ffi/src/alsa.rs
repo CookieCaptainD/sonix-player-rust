@@ -41,6 +41,7 @@ pub const SND_PCM_ASYNC: c_int = 0x2;
 pub const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
 
 pub const SND_PCM_FORMAT_UNKNOWN: c_int = -1;
+pub const SND_PCM_FORMAT_U8: c_int = 1;
 pub const SND_PCM_FORMAT_S16_LE: c_int = 2;
 pub const SND_PCM_FORMAT_S24_LE: c_int = 6;
 pub const SND_PCM_FORMAT_S32_LE: c_int = 10;

@@ -124,7 +124,8 @@ pub fn set_hooks(h: Hooks) {
     shared().hooks = h;
 }
 
-fn hooks() -> Hooks {
+/// The hooks as registered, for a port that adds its own to them.
+pub fn hooks() -> Hooks {
     shared().hooks
 }
 
