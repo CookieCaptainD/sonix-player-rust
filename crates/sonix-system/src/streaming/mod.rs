@@ -2,6 +2,7 @@
 
 pub mod accountsync;
 pub mod cachecore;
+pub mod onair;
 pub mod opml;
 pub mod podcast;
 pub mod podcastcache;
@@ -12,6 +13,9 @@ pub mod podcastsubs;
 pub mod qobuz;
 pub mod qobuzcache;
 pub mod qobuzsync;
+pub mod radio;
+#[cfg(unix)]
+pub mod radioflac;
 pub mod streamkeys;
 pub mod streamturn;
 pub mod tidal;

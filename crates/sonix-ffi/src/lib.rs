@@ -303,7 +303,36 @@ pub mod dr {
     extern "C" {
         pub fn drflac_open_memory(data: *const c_void, size: usize, alloc: *const c_void) -> *mut drflac;
         pub fn drflac_close(f: *mut drflac);
+        /// No header needed: opens from the first whole frame. `tell` may be None.
+        pub fn drflac_open_with_metadata_relaxed(
+            r: read_proc,
+            s: seek_proc,
+            t: Option<tell_proc>,
+            meta: Option<meta_proc>,
+            container: c_int,
+            user: *mut c_void,
+            alloc: *const c_void,
+        ) -> *mut drflac;
+        /// minimp3's frame decoder alone (shims in drlibs.c).
+        pub fn sonix_mp3dec_new() -> *mut c_void;
+        pub fn sonix_mp3dec_free(d: *mut c_void);
+        pub fn sonix_mp3dec_decode(
+            d: *mut c_void,
+            data: *const u8,
+            len: c_int,
+            pcm: *mut i16,
+            frame_bytes: *mut c_int,
+            rate: *mut c_int,
+            channels: *mut c_int,
+            bitrate_kbps: *mut c_int,
+        ) -> c_int;
+        /// A VORBIS_COMMENT block's raw body (shim in drlibs.c).
+        pub fn sonix_drflac_meta_vorbis(m: *const c_void, data: *mut *const c_void, size: *mut u32) -> c_int;
     }
+
+    pub type meta_proc = unsafe extern "C" fn(user: *mut c_void, metadata: *mut c_void);
+    pub const DRFLAC_SEEK_CUR: c_int = 1;
+    pub const DRFLAC_CONTAINER_NATIVE: c_int = 0;
 }
 
 /// FreeType 2.13.3 (static, tools/build-deps.sh). LVGL drives it; the player

@@ -163,7 +163,9 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    qobuzcache, qobuzsync), Tidal (tidal mit Device-Code-Login und BTS/DASH, tidalcache, tidalsync) und dafür
    `library::mp4flac`. Gemeinsames statt dreifach kopiert: `cachecore::Cache` (Download, Prebuffer, Prune,
    Sweep) und `accountsync::AccountSync` (Favoriten-/Playlist-Spiegel). Hooks: `podcaststate::set_metadata_reader`
-   (library/metadata). Offen: radio, radioflac, onair (+ playback/playhistory).
+   (library/metadata). ✅ Radio: `radio::{directory, store, transport}` (radio-browser.info, radio.db und
+   radio.txt, Puffer-Thread mit MP3 über minimp3-Shim, AAC, FLAC/Ogg-FLAC über `radioflac`, HLS, Playlists,
+   Favicon), `onair`. Transport nur Linux; Hook `radio::transport::set_playhistory_left` (playback/playhistory).
    Danach `lastfm`, `remote`, `ebook`, `gearboy`
 8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe
 9. `main.c`, `sonix_launch`

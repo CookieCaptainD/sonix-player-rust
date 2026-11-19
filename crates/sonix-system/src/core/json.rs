@@ -259,6 +259,13 @@ impl<'a> Doc<'a> {
         }
     }
 
+    /// An object's (key, value) pairs in order; empty for anything else.
+    pub fn members(&self, obj: TokId) -> impl Iterator<Item = (TokId, TokId)> + '_ {
+        let ok = self.ty(obj) == Some(Type::Object);
+        let keys: Vec<TokId> = if ok { self.children(obj).collect() } else { Vec::new() };
+        keys.into_iter().filter_map(move |k| (k + 1..self.toks.len()).find(|&v| self.toks[v].parent == Some(k)).map(|v| (k, v)))
+    }
+
     /// Iterates an array's elements.
     pub fn items(&self, arr: TokId) -> impl Iterator<Item = TokId> + '_ {
         let ok = self.ty(arr) == Some(Type::Array);

@@ -25,6 +25,32 @@
 
 /* ---- dr_mp3 ------------------------------------------------------------ */
 
+/* minimp3's frame decoder alone (the radio: no file, no seeking, no length),
+   its state on the heap. */
+drmp3dec *sonix_mp3dec_new(void) {
+	drmp3dec *d = malloc(sizeof(*d));
+	if (d) {
+		drmp3dec_init(d);
+	}
+	return d;
+}
+
+void sonix_mp3dec_free(drmp3dec *d) { free(d); }
+
+/* One frame from `data`: the samples per channel it produced (0 for a skipped
+   one), with the bytes it consumed and the format beside. `pcm` holds
+   DRMP3_MAX_SAMPLES_PER_FRAME shorts. */
+int sonix_mp3dec_decode(drmp3dec *d, const uint8_t *data, int len, short *pcm, int *frame_bytes, int *rate,
+						int *channels, int *bitrate_kbps) {
+	drmp3dec_frame_info info;
+	int frames = drmp3dec_decode_frame(d, data, len, pcm, &info);
+	*frame_bytes = info.frame_bytes;
+	*rate = info.sample_rate;
+	*channels = info.channels;
+	*bitrate_kbps = info.bitrate_kbps;
+	return frames;
+}
+
 // dr_mp3's state is 32 KB: on the heap, behind a pointer, as decode.c holds it.
 drmp3 *sonix_drmp3_open_file(const char *path) {
 	drmp3 *mp3 = malloc(sizeof(*mp3));
@@ -91,6 +117,17 @@ void sonix_drflac_info(const drflac *f, sonix_flac_info *out) {
 	out->sample_rate = f->sampleRate;
 	out->bits = f->bitsPerSample;
 	out->total_pcm_frames = f->totalPCMFrameCount;
+}
+
+/* A VORBIS_COMMENT block's raw body, for a metadata callback in Rust: 1 with
+   the pointer and size when `m` is one, 0 otherwise. */
+int sonix_drflac_meta_vorbis(const drflac_metadata *m, const void **data, uint32_t *size) {
+	if (!m || m->type != DRFLAC_METADATA_BLOCK_TYPE_VORBIS_COMMENT || !m->pRawData) {
+		return 0;
+	}
+	*data = m->pRawData;
+	*size = m->rawDataSize;
+	return 1;
 }
 
 /* ---- stb_vorbis -------------------------------------------------------- */
