@@ -112,7 +112,7 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
      Tabellen) und `decoder` (alle Formate, CUE-Fenster, wachsende Dateien, Gapless bei AAC).
      dr_mp3/dr_flac/stb_vorbis über C-Shims in `csrc/drlibs.c` (Heap-Handles, Info-Abfragen, die statischen
      Header-Helfer von dr_mp3) statt nachgebauter Struct-Layouts. Wrapper über sonix-ffi sind `cfg(unix)`.
-   * `library` (läuft): ✅ cue (Sheets, WAV-Marker, virtuelle `?track=N`-Pfade).
+   * `library`: ✅ cue (Sheets, WAV-Marker, virtuelle `?track=N`-Pfade); Rest s. Punkt 7.
    * `audio` (läuft): ✅ decimate, speed (WSOLA), readahead, headset, eq (Grafik-EQ, PEQ mit APO-Presets, MSEB,
      Soundfield, Balance, Mono, Crossfeed; aufgeteilt in `eq`, `eq::apo`, `eq::engine`, `eq::effects`).
      ✅ replaygain, swvolume, metronome, waveform, alsa_controls, usbaudio, usbdac. ALSA über `sonix_ffi::alsa`
@@ -162,18 +162,17 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    Podcasts (podcast, podcastrss, podcastsubs, podcaststate, podcastcache, podcastdl, opml), Qobuz (qobuz,
    qobuzcache, qobuzsync), Tidal (tidal mit Device-Code-Login und BTS/DASH, tidalcache, tidalsync) und dafür
    `library::mp4flac`. Gemeinsames statt dreifach kopiert: `cachecore::Cache` (Download, Prebuffer, Prune,
-   Sweep) und `accountsync::AccountSync` (Favoriten-/Playlist-Spiegel). Hooks: `podcaststate::set_metadata_reader`
-   (library/metadata). ✅ Radio: `radio::{directory, store, transport}` (radio-browser.info, radio.db und
+   Sweep) und `accountsync::AccountSync` (Favoriten-/Playlist-Spiegel). ✅ Radio: `radio::{directory, store, transport}` (radio-browser.info, radio.db und
    radio.txt, Puffer-Thread mit MP3 über minimp3-Shim, AAC, FLAC/Ogg-FLAC über `radioflac`, HLS, Playlists,
-   Favicon), `onair`. Transport nur Linux; Hook `radio::transport::set_playhistory_left` (playback/playhistory).
+   Favicon), `onair`. Transport nur Linux.
    ✅ `lastfm` (Scrobble-Regel, Queue-Datei, signierter POST, Worker mit Backoff; Hook
    `set_card_writable_query`). ✅ `remote` (nur Linux): `airplay` (shairport-Sockets, Ring mit Rückstau,
    external-Ausgabe), `dlna` (dmrd-Sockets, Download in den Karten-Cache über growfile), `sonixlink` (HTTP-API,
    Fingerprints, Thumbs, Art-Thread, Browse, UDP-Beacon + mDNS) und `sonixlink_bt` (bluez Profile1, RFCOMM 22).
-   Hooks: `sonixlink::set_hooks` (albumart, folderorder – noch nicht portiert); `remote::register_hooks` setzt
+   `remote::register_hooks` setzt
    `bluetooth::set_sonixlink_is_peer`. ✅ device `power` (Zustandsmaschine `power::tick` alle 250 ms vom
    GUI-Thread, Screen an/aus mit Fade, Funk-Parken, Suspend-to-RAM mit RTC-Wecker, Ladelimit, Shutdown;
-   LVGL-Teile über `power::set_ui`, nicht portierte Module über `power::set_deps`), `system` als
+   LVGL-Teile über `power::set_ui`), `system` als
    `system::{battery, storage, input}` (Akku aus sysfs, Karte mounten/Hotplug/Supervisor/Release, Tasten-Threads
    mit Repeat, Long-Press, Seek, Doppelklick, Combos, Kabel- und BT/USB-Fernbedienungen; GUI/device_state/
    library über `system::set_hooks`), `chargescreen` (Framebuffer + FreeType über `csrc/ft_glue.c`),
@@ -182,9 +181,20 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    opf/nav/ncx, xhtml → Blöcke/Spans, bookmarks; Arenen = eigene Vecs; zwei Skip-Zählfehler der C-Version
    behoben, s. xhtml.rs). ✅ `gearboy` (Emulator-Thread mit Audio-Takt, 3x-Upscale/Shader im UI-Thread,
    Frame-Übergabe per kurzem Lock statt Seqcount; `gbdb` Katalog/CRC/Cache; `gbinput` Multitouch Typ A/B mit
-   hyn_ts-Halten, Hooks für panel/rotation). Noch offen in `src/system`: `library` (albumart, audiobookdb,
-   folderorder, id3chap, library, lrclib, lyrics, metadata, oggtags, playcount, playlists, vorbischap) und
-   `playback` (audiobook, device_state, playhistory, playlist, sleeptimer) – heute über Hooks angebunden.
+   hyn_ts-Halten, Hooks für panel/rotation). ✅ `library` komplett: Blätter (metadata, albumart, oggtags,
+   flacmeta, id3chap, vorbischap, lyrics, lrclib), `library::library` aus library.c in `collate`
+   (listorder-Kollation, Sortschlüssel, Album-Schlüssel), Kern (`mod.rs`: Schema, Listen, Index-Handles,
+   Suche, Favoriten, Verlauf), `scan` (Scan-Thread, Detect changes, Neu-Ablegen, Artist-/Genre-Split, Join
+   albums, forget_deleted), `playlists` (M3U_-Tabellen), `state` (Queue, Wiedergabezustand, Playlist-Zähler,
+   Mount-Serial); dazu folderorder, playcount, playlists (M3U-Import/Backup/Migration), audiobookdb (Index,
+   Scan, Positions-Writer-Thread, Lesezeichen). ✅ `playback`: playlist (Queue mit Order-Schicht, Shuffle-Deals,
+   Index-gestützte Queues, Ordner-Walk), playhistory, sleeptimer, audiobook, device_state (Snapshot,
+   Remember-Track, Queue-Spiegel, Album-/Ordner-Ketten, Zufallsalben, Scrub). Die Hooks dafür sind entfallen:
+   power, storage, Tasten-Scrub, sonixlink, podcaststate und Radio rufen jetzt direkt. Abweichung: der Scan
+   bereitet seine INSERT-Statements pro Datei unter dem Lock vor (C hielt sie über die Lock-Pausen hinweg).
+   Unter Windows liefern APE-Header und die EXTINF-Länge nichts (Decoder nur `cfg(unix)`). Noch nicht auf dem
+   Gerät gelaufen. Verbleibende Hooks gehören zu main.c/GUI (Cover-Cache, Screensaver, Benachrichtigungen,
+   btplayer-Now-Playing, usb card_release/card_returned).
 8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe
 9. `main.c`, `sonix_launch`
 
