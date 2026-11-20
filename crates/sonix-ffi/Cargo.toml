@@ -10,3 +10,4 @@ links = "sonix_ffi"
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }
+bindgen = { version = "0.71", default-features = false, features = ["runtime", "experimental"] }

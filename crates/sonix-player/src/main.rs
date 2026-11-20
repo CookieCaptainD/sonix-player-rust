@@ -2,6 +2,8 @@
 //! (LVGL behind FFI) and the device drivers follow stage by stage, see
 //! docs/PORTING.md.
 
+#[cfg(unix)]
+use sonix_gui as _; // the interface, wired up from here once it is ported
 use sonix_system::core::config;
 use sonix_system::input::keymap::{Button, KEYMAP};
 

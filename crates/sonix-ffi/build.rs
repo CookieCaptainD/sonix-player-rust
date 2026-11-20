@@ -162,9 +162,57 @@ fn lvgl(root: &Path, deps: &Path) {
     setup(&mut hot);
     hot.files(files.iter().filter(|p| is_hot(p))).opt_level(3).compile("sonix_lvgl_hot");
 
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let statics = out.join("lvgl_static_fns");
+    bindings(root, &lvgl, deps, &statics);
+
     let mut rest = base(root);
     setup(&mut rest);
-    rest.files(files.iter().filter(|p| !is_hot(p))).file("csrc/lvgl_glue.c").compile("sonix_lvgl");
+    rest.files(files.iter().filter(|p| !is_hot(p)))
+        .file("csrc/lvgl_glue.c")
+        // LVGL's static inline functions (the style shorthands, lv_color_make
+        // and the rest), given a symbol by bindgen's wrappers.
+        .file(statics.with_extension("c"))
+        .include("csrc")
+        .compile("sonix_lvgl");
+}
+
+/// `$OUT_DIR/lvgl.rs` from csrc/lvgl_bind.h: every `lv_*` function, type and
+/// variable and every `LV_*` constant, laid out for the target being built.
+fn bindings(root: &Path, lvgl: &Path, deps: &Path, statics: &Path) {
+    println!("cargo:rerun-if-changed=csrc/lvgl_bind.h");
+    let mut args = vec![
+        format!("-I{}", root.display()),
+        format!("-I{}", lvgl.display()),
+        format!("-I{}", lvgl.join("src").display()),
+        format!("-I{}", deps.join("include/freetype2").display()),
+        "-DLV_CONF_INCLUDE_SIMPLE=1".into(),
+        "-D_FILE_OFFSET_BITS=64".into(),
+    ];
+    if arch() == "mips" {
+        // The toolchain's glibc headers; clang brings its own stddef.h & co.
+        let cc = base(root).get_compiler();
+        let out = Command::new(cc.path()).arg("-print-sysroot").output().expect("cross gcc");
+        args.push(format!("--sysroot={}", String::from_utf8(out.stdout).unwrap().trim()));
+    }
+    let b = bindgen::Builder::default()
+        .header(PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("csrc/lvgl_bind.h").to_str().unwrap())
+        .clang_args(&args)
+        .allowlist_function("lv_.*|sonix_lvgl_version")
+        .allowlist_type("lv_.*|sonix_lv_const")
+        .allowlist_var("LV_.*|lv_.*|font_ui_.*")
+        .wrap_static_fns(true)
+        .wrap_static_fns_path(statics)
+        .default_enum_style(bindgen::EnumVariation::Consts)
+        .prepend_enum_name(false)
+        .derive_default(true)
+        .derive_partialeq(true)
+        .layout_tests(false)
+        .generate_comments(false)
+        .generate()
+        .expect("bindgen on csrc/lvgl_bind.h");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    b.write_to_file(out.join("lvgl.rs")).unwrap();
 }
 
 /// The Game Boy core (Gearboy, C++, untouched upstream code) and its C facade

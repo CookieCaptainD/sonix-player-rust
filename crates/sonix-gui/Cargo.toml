@@ -1,0 +1,14 @@
+[package]
+name = "sonix-gui"
+description = "Port of sonix-player/src/gui: the LVGL interface."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# LVGL builds for Linux only (host and R1), like the C player; elsewhere the
+# crate is empty.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+sonix-system = { path = "../sonix-system" }
+sonix-ffi = { path = "../sonix-ffi" }
