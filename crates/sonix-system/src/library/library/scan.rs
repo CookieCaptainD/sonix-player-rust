@@ -781,7 +781,7 @@ impl Run {
 }
 
 fn is_junk(name: &str) -> bool {
-    name.starts_with('.') || crate::remote::sonixlink::is_junk_name(name)
+    name.starts_with('.') || crate::playback::playlist::is_junk_name(name)
 }
 
 /// A .m4a is the container a film comes in too: only what is inside decides.

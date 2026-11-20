@@ -233,11 +233,7 @@ fn hooks() -> Hooks {
 
 /// playlist_is_junk_name: what a desktop scatters over a card.
 pub fn is_junk_name(name: &str) -> bool {
-    if name.is_empty() || name.starts_with("._") {
-        return true;
-    }
-    const JUNK: &[&str] = &[".DS_Store", "__MACOSX", ".Spotlight-V100", ".Trashes", ".fseventsd", "$RECYCLE.BIN", "System Volume Information"];
-    JUNK.iter().any(|j| j.eq_ignore_ascii_case(name))
+    crate::playback::playlist::is_junk_name(name)
 }
 
 // ---------------------------------------------------------------------------
