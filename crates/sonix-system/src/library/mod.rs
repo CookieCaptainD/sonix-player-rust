@@ -1,5 +1,6 @@
 //! `src/system/library`.
 
+pub mod albumart;
 pub mod cue;
 pub mod flacmeta;
 pub mod id3chap;
