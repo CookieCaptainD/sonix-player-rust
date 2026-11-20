@@ -90,6 +90,54 @@ mod imp {
         pub fn last_insert_rowid(&self) -> i64 {
             unsafe { sqlite3_last_insert_rowid(self.0) }
         }
+
+        /// The primary result code of the last call on this connection.
+        pub fn errcode(&self) -> i32 {
+            unsafe { sqlite3_errcode(self.0) & 0xff }
+        }
+
+        /// A collation by name, comparing raw UTF-8 bytes.
+        pub fn create_collation(&self, name: &str, cmp: fn(&[u8], &[u8]) -> std::cmp::Ordering) -> bool {
+            unsafe extern "C" fn tramp(arg: *mut std::ffi::c_void, la: i32, a: *const std::ffi::c_void, lb: i32, b: *const std::ffi::c_void) -> i32 {
+                let f: fn(&[u8], &[u8]) -> std::cmp::Ordering = std::mem::transmute(arg);
+                let sa = if a.is_null() { &[][..] } else { std::slice::from_raw_parts(a as *const u8, la.max(0) as usize) };
+                let sb = if b.is_null() { &[][..] } else { std::slice::from_raw_parts(b as *const u8, lb.max(0) as usize) };
+                f(sa, sb) as i32
+            }
+            let Ok(c) = CString::new(name) else { return false };
+            unsafe { sqlite3_create_collation_v2(self.0, c.as_ptr(), SQLITE_UTF8, cmp as *mut std::ffi::c_void, Some(tramp), None) == SQLITE_OK }
+        }
+
+        /// A deterministic scalar SQL function of `n_args` text arguments
+        /// (NULL as None) returning text.
+        pub fn create_function(&self, name: &str, n_args: i32, f: fn(&[Option<&[u8]>]) -> String) -> bool {
+            unsafe extern "C" fn tramp(ctx: *mut std::ffi::c_void, argc: i32, argv: *mut *mut std::ffi::c_void) {
+                let f: fn(&[Option<&[u8]>]) -> String = std::mem::transmute(sqlite3_user_data(ctx));
+                let args: Vec<Option<&[u8]>> = (0..argc.max(0) as usize)
+                    .map(|i| {
+                        let v = *argv.add(i);
+                        let p = sqlite3_value_text(v);
+                        (!p.is_null()).then(|| std::slice::from_raw_parts(p, sqlite3_value_bytes(v).max(0) as usize))
+                    })
+                    .collect();
+                let out = f(&args);
+                sqlite3_result_text(ctx, out.as_ptr().cast(), out.len() as i32, SQLITE_TRANSIENT);
+            }
+            let Ok(c) = CString::new(name) else { return false };
+            unsafe { sqlite3_create_function_v2(self.0, c.as_ptr(), n_args, SQLITE_UTF8 | SQLITE_DETERMINISTIC, f as *mut std::ffi::c_void, Some(tramp), None, None, None) == SQLITE_OK }
+        }
+    }
+
+    /// A ceiling SQLite stays under by recycling instead of growing.
+    pub fn soft_heap_limit(bytes: i64) {
+        unsafe { sqlite3_soft_heap_limit64(bytes) };
+    }
+
+    /// Where SQLite spills sorts (sqlite3_temp_directory); None for the
+    /// default. The string is leaked: SQLite keeps the bare pointer.
+    pub fn set_temp_directory(dir: Option<&str>) {
+        let p = dir.and_then(|d| CString::new(d).ok()).map_or(std::ptr::null_mut(), |c| c.into_raw());
+        unsafe { *std::ptr::addr_of_mut!(sqlite3_temp_directory) = p };
     }
 
     impl Drop for Db {
@@ -130,6 +178,9 @@ mod imp {
         }
         pub fn reset(&mut self) {
             unsafe { sqlite3_reset(self.raw) };
+        }
+        pub fn clear_bindings(&mut self) {
+            unsafe { sqlite3_clear_bindings(self.raw) };
         }
         pub fn is_null(&self, col: i32) -> bool {
             unsafe { sqlite3_column_type(self.raw, col) == SQLITE_NULL }
@@ -212,7 +263,19 @@ mod imp {
         pub fn last_insert_rowid(&self) -> i64 {
             0
         }
+        pub fn errcode(&self) -> i32 {
+            0
+        }
+        pub fn create_collation(&self, _: &str, _: fn(&[u8], &[u8]) -> std::cmp::Ordering) -> bool {
+            false
+        }
+        pub fn create_function(&self, _: &str, _: i32, _: fn(&[Option<&[u8]>]) -> String) -> bool {
+            false
+        }
     }
+
+    pub fn soft_heap_limit(_: i64) {}
+    pub fn set_temp_directory(_: Option<&str>) {}
 
     impl Stmt<'_> {
         pub fn bind_int(&mut self, _: i32, _: i32) -> &mut Self {
@@ -234,6 +297,7 @@ mod imp {
             Step::Error
         }
         pub fn reset(&mut self) {}
+        pub fn clear_bindings(&mut self) {}
         pub fn is_null(&self, _: i32) -> bool {
             true
         }
@@ -264,7 +328,7 @@ mod imp {
     }
 }
 
-pub use imp::{Db, Stmt};
+pub use imp::{set_temp_directory, soft_heap_limit, Db, Stmt};
 
 impl Db {
     /// Runs `sql`, logging a failure under `who`; whether it went.

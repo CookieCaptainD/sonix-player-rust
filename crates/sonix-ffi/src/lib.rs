@@ -36,6 +36,10 @@ pub mod sqlite {
     pub const SQLITE_TEXT: c_int = 3;
     pub const SQLITE_BLOB: c_int = 4;
     pub const SQLITE_OPEN_READONLY: c_int = 1;
+    pub const SQLITE_UTF8: c_int = 1;
+    pub const SQLITE_DETERMINISTIC: c_int = 0x800;
+    pub const SQLITE_CORRUPT: c_int = 11;
+    pub const SQLITE_NOTADB: c_int = 26;
     /// SQLITE_TRANSIENT: SQLite copies the bound text at once.
     pub const SQLITE_TRANSIENT: isize = -1;
 
@@ -69,6 +73,33 @@ pub mod sqlite {
         pub fn sqlite3_column_blob(stmt: *mut sqlite3_stmt, col: c_int) -> *const c_void;
         pub fn sqlite3_column_count(stmt: *mut sqlite3_stmt) -> c_int;
         pub fn sqlite3_open_v2(path: *const c_char, db: *mut *mut sqlite3, flags: c_int, vfs: *const c_char) -> c_int;
+        pub fn sqlite3_close_v2(db: *mut sqlite3) -> c_int;
+        pub fn sqlite3_create_collation_v2(
+            db: *mut sqlite3,
+            name: *const c_char,
+            text_rep: c_int,
+            arg: *mut c_void,
+            cmp: Option<unsafe extern "C" fn(*mut c_void, c_int, *const c_void, c_int, *const c_void) -> c_int>,
+            destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+        ) -> c_int;
+        pub fn sqlite3_create_function_v2(
+            db: *mut sqlite3,
+            name: *const c_char,
+            n_arg: c_int,
+            text_rep: c_int,
+            app: *mut c_void,
+            func: Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_void)>,
+            step: Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_void)>,
+            fin: Option<unsafe extern "C" fn(*mut c_void)>,
+            destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+        ) -> c_int;
+        pub fn sqlite3_user_data(ctx: *mut c_void) -> *mut c_void;
+        pub fn sqlite3_value_text(v: *mut c_void) -> *const u8;
+        pub fn sqlite3_value_bytes(v: *mut c_void) -> c_int;
+        pub fn sqlite3_result_text(ctx: *mut c_void, text: *const c_char, len: c_int, destructor: isize);
+        pub fn sqlite3_soft_heap_limit64(n: i64) -> i64;
+        pub fn sqlite3_clear_bindings(stmt: *mut sqlite3_stmt) -> c_int;
+        pub static mut sqlite3_temp_directory: *mut c_char;
         pub fn sqlite3_bind_int(stmt: *mut sqlite3_stmt, idx: c_int, v: c_int) -> c_int;
         pub fn sqlite3_bind_int64(stmt: *mut sqlite3_stmt, idx: c_int, v: i64) -> c_int;
         pub fn sqlite3_bind_double(stmt: *mut sqlite3_stmt, idx: c_int, v: f64) -> c_int;
@@ -83,6 +114,7 @@ pub mod sqlite {
         pub fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int;
         pub fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int;
         pub fn sqlite3_changes(db: *mut sqlite3) -> c_int;
+        pub fn sqlite3_errcode(db: *mut sqlite3) -> c_int;
         pub fn sqlite3_last_insert_rowid(db: *mut sqlite3) -> i64;
         pub fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int;
     }
