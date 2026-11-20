@@ -316,6 +316,7 @@ fn attach(root: &str) {
     crate::streaming::podcastsubs::set_root(root);
     crate::streaming::podcaststate::set_root(root);
     crate::remote::dlna::set_root(root);
+    crate::gearboy::gbdb::set_root(root);
     // From the setting, not a remembered flag.
     crate::core::logging::attach_sd(Some(root));
     crate::bluetooth::btlog::card_attach(root);

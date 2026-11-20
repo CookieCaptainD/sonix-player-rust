@@ -114,6 +114,11 @@ pub const fn eviocgbit(ev: u16, len: u32) -> u32 {
     ioc(IOC_READ, b'E', 0x20 + ev as u32, len)
 }
 
+/// struct input_absinfo is six i32.
+pub const fn eviocgabs(abs: u16) -> u32 {
+    ioc(IOC_READ, b'E', 0x40 + abs as u32, 24)
+}
+
 pub const fn eviocgrab() -> u32 {
     ioc(IOC_WRITE, b'E', 0x90, std::mem::size_of::<i32>() as u32)
 }

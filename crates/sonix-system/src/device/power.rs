@@ -94,7 +94,6 @@ pub struct Ui {
 pub struct Deps {
     pub library_scan_running: Option<fn() -> bool>,
     pub audiobookdb_scan_running: Option<fn() -> bool>,
-    pub gearboy_running: Option<fn() -> bool>,
     /// device_state_remember_flush: where the music had got to.
     pub remember_position: Option<fn()>,
 }
@@ -109,7 +108,7 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
     wake_end: None,
     post: None,
 });
-static DEPS: Mutex<Deps> = Mutex::new(Deps { library_scan_running: None, audiobookdb_scan_running: None, gearboy_running: None, remember_position: None });
+static DEPS: Mutex<Deps> = Mutex::new(Deps { library_scan_running: None, audiobookdb_scan_running: None, remember_position: None });
 /// Run on the UI thread at both ends of a screen-off (the screensaver);
 /// true when it put something on screen.
 static WAKE_HOOK: Mutex<Option<fn() -> bool>> = Mutex::new(None);
@@ -621,7 +620,7 @@ fn player_is_busy(playing: bool, input_idle: u32) -> bool {
         || input_idle < TICK_MS * 4
         || crate::audio::usbdac::is_active()
         || usb::storage_active()
-        || dep(d.gearboy_running)
+        || crate::gearboy::running()
         || dep(d.library_scan_running)
         || dep(d.audiobookdb_scan_running)
         || wifitransfer::running()

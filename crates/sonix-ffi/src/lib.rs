@@ -141,6 +141,7 @@ pub mod tinfl {
     use super::*;
 
     pub const TINFL_FLAG_PARSE_ZLIB_HEADER: c_int = 1;
+    pub const TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF: c_int = 4;
     pub const TINFL_DECOMPRESS_MEM_TO_MEM_FAILED: usize = usize::MAX;
 
     extern "C" {
@@ -505,7 +506,20 @@ pub mod gb {
         pub fn gb_core_set_keys(core: *mut gb_core_t, mask: u16);
         pub fn gb_core_run_frame(core: *mut gb_core_t, pixels: *mut u16, audio: *mut i16, samples: *mut c_int);
         pub fn gb_core_set_sample_rate(core: *mut gb_core_t, rate: c_int);
+        pub fn gb_core_rom_name(core: *mut gb_core_t) -> *const c_char;
+        pub fn gb_core_is_color(core: *mut gb_core_t) -> bool;
+        pub fn gb_core_load_ram(core: *mut gb_core_t, dir: *const c_char);
+        pub fn gb_core_save_ram(core: *mut gb_core_t, dir: *const c_char);
+        pub fn gb_core_save_state(core: *mut gb_core_t, dir: *const c_char, index: c_int) -> bool;
+        pub fn gb_core_load_state(core: *mut gb_core_t, dir: *const c_char, index: c_int) -> bool;
+        pub fn gb_core_set_dmg_palette(core: *mut gb_core_t, colors: *const [[u8; 3]; 4]);
+        pub fn gb_core_set_color_correction(core: *mut gb_core_t, enabled: bool);
+        pub fn gb_core_set_bootroms(core: *mut gb_core_t, dmg_path: *const c_char, cgb_path: *const c_char) -> bool;
     }
+
+    /// The core can write past 160x144 (see gbcore.h).
+    pub const GB_FRAME_MAX_PIXELS: usize = 256 * 224;
+    pub const GB_AUDIO_MAX_SAMPLES: usize = 4096;
 }
 
 /// TJpgDec under the `sonix_jd_*` names.

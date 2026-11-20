@@ -32,8 +32,7 @@ pub struct Hooks {
     /// library_close, audiobookdb_close.
     pub card_detach: Option<fn()>,
     /// library_open/audiobookdb_open on <root>/.local, library_card_returned,
-    /// playlists_init, screensaver_set_card_root, cover_set_cache_dir,
-    /// gbdb_set_root.
+    /// playlists_init, screensaver_set_card_root, cover_set_cache_dir.
     pub card_attach: Option<fn(&str)>,
     /// library/audiobookdb/cover reopen_if_replaced.
     pub card_files_recheck: Option<fn()>,

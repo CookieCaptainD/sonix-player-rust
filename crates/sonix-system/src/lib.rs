@@ -8,6 +8,8 @@ pub mod core;
 pub mod db;
 pub mod decode;
 pub mod device;
+pub mod ebook;
+pub mod gearboy;
 pub mod image;
 pub mod input;
 pub mod lastfm;

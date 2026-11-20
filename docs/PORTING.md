@@ -178,7 +178,13 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    mit Repeat, Long-Press, Seek, Doppelklick, Combos, Kabel- und BT/USB-Fernbedienungen; GUI/device_state/
    library über `system::set_hooks`), `chargescreen` (Framebuffer + FreeType über `csrc/ft_glue.c`),
    `linuxio` (fb/evdev-ioctls, MIPS-Nummern). `usb::start(device, mount)` ruft später main. Offen: Host-
-   Tastatur-Pipe (`input_host_button`), PEQ-Presets-Verzeichnis. Danach `ebook`, `gearboy`
+   Tastatur-Pipe (`input_host_button`), PEQ-Presets-Verzeichnis. ✅ `ebook` (zip mit tinfl, xml-Scanner, css,
+   opf/nav/ncx, xhtml → Blöcke/Spans, bookmarks; Arenen = eigene Vecs; zwei Skip-Zählfehler der C-Version
+   behoben, s. xhtml.rs). ✅ `gearboy` (Emulator-Thread mit Audio-Takt, 3x-Upscale/Shader im UI-Thread,
+   Frame-Übergabe per kurzem Lock statt Seqcount; `gbdb` Katalog/CRC/Cache; `gbinput` Multitouch Typ A/B mit
+   hyn_ts-Halten, Hooks für panel/rotation). Noch offen in `src/system`: `library` (albumart, audiobookdb,
+   folderorder, id3chap, library, lrclib, lyrics, metadata, oggtags, playcount, playlists, vorbischap) und
+   `playback` (audiobook, device_state, playhistory, playlist, sleeptimer) – heute über Hooks angebunden.
 8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe
 9. `main.c`, `sonix_launch`
 
