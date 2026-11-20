@@ -195,7 +195,19 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    Unter Windows liefern APE-Header und die EXTINF-Länge nichts (Decoder nur `cfg(unix)`). Noch nicht auf dem
    Gerät gelaufen. Verbleibende Hooks gehören zu main.c/GUI (Cover-Cache, Screensaver, Benachrichtigungen,
    btplayer-Now-Playing, usb card_release/card_returned).
-8. **GUI** (`src/gui`, ~206 Dateien) – erst nach Freigabe
+8. **GUI** (`src/gui`, ~77k Zeilen ohne icons.c) – freigegeben 2026-11-20, in Arbeit (`crates/sonix-gui`,
+   nur unix). LVGL-Bindings per bindgen in sonix-ffi (`csrc/lvgl_bind.h`, inkl. der privaten Header, die die
+   GUI nutzt; static-inline-Funktionen über bindgens Wrapper; Konstanten aus anonymen Enums/Makros über
+   `enum sonix_lv_const`). Braucht libclang (`libclang-dev`, in build-all.sh). `lv/`: `Obj` als Copy-Handle
+   wie der C-Zeiger, `Style` statisch, Event-Handler als Closures (nicht-capturende kosten nichts,
+   capturende werden mit dem Objekt freigegeben), `Timer`, `Anim`, `Ui`/`UiRef`-Zellen für die Statics des
+   UI-Threads (Borrows nie über LVGL-Aufrufe halten). Icons: `assets/icons.bin` + `icons_gen.rs` aus icons.c
+   (`tools/gen_icons_rs.py`). Tests laufen gegen echtes LVGL mit Speicher-Display und den Fonts aus
+   `assets/fonts` des C-Repos (`testutil::with_lvgl`). ✅ fonts, theme, gui-Kern (post-Bridge mit eventfd,
+   Notice, Modal, obj_alive), pagetimer, animpark, spinner, clocklabel, confirm, popover, toast, tabbar,
+   corners, lowbattery, scrolltext. Offen: switcher/settingsrow/topbar/quickpanel + Player-Sheet (zyklisch
+   verflochten), danach die Seiten (library, nowplaying, settings, audio, bluetooth, wireless, streaming,
+   ebook, gearboy, flappybird); `gui_init` zuletzt.
 9. `main.c`, `sonix_launch`
 
 ## 5. Build
