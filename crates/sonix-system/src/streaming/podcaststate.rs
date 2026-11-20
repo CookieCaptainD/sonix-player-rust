@@ -39,13 +39,6 @@ pub struct EpisodeState {
     pub touched: i64,
 }
 
-/// library/metadata is not ported: (title, album) of a file, when wired.
-static METADATA: Mutex<Option<fn(&str) -> Option<(String, String)>>> = Mutex::new(None);
-
-pub fn set_metadata_reader(f: Option<fn(&str) -> Option<(String, String)>>) {
-    *METADATA.lock().unwrap_or_else(|e| e.into_inner()) = f;
-}
-
 static REVISION: AtomicU32 = AtomicU32::new(0);
 
 /// Changes whenever a state is written: pages redraw when it moves.
@@ -350,12 +343,10 @@ fn describe(path: &str) -> EpisodeState {
     match podcastcache::tag(path, "title") {
         Some(t) => s.title = t,
         None => {
-            let reader = *METADATA.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((title, album)) = reader.and_then(|f| f(path)) {
-                s.title = title;
-                if s.show.is_empty() && !album.is_empty() {
-                    s.show = album;
-                }
+            let m = crate::library::metadata::read(path);
+            s.title = m.title;
+            if s.show.is_empty() && !m.album.is_empty() {
+                s.show = m.album;
             }
             if s.title.is_empty() {
                 s.title = file_title(path);

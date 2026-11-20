@@ -4,11 +4,16 @@
 
 use super::{lib, Filter, IndexSpec, List, Order};
 use crate::db::Step;
-use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
+use std::sync::Mutex;
 
 /// Raised on every open of the card's database, kept on the card: a count
-/// checked against an earlier mount is checked again.
-static MOUNT_SERIAL: AtomicI64 = AtomicI64::new(0);
+/// checked against an earlier mount is checked again. A mutex: mips32 has
+/// no 64-bit atomics.
+static MOUNT_SERIAL: Mutex<i64> = Mutex::new(0);
+
+fn mount_serial() -> i64 {
+    *MOUNT_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub(crate) fn next_mount_serial() {
     let l = lib();
@@ -23,7 +28,7 @@ pub(crate) fn next_mount_serial() {
         s.bind_i64(1, serial);
         s.step();
     }
-    MOUNT_SERIAL.store(serial, SeqCst);
+    *MOUNT_SERIAL.lock().unwrap_or_else(|e| e.into_inner()) = serial;
 }
 
 // ---------------------------------------------------------------------------
@@ -48,7 +53,7 @@ pub fn playlist_count_is_verified(path: &str, mtime: i64, size: i64) -> bool {
     }
     let l = lib();
     let Some(mut s) = l.prepare("SELECT 1 FROM PLAYLIST_COUNTS WHERE path=? AND mtime=? AND size=? AND mount=?") else { return false };
-    s.bind_text(1, path).bind_i64(2, mtime).bind_i64(3, size).bind_i64(4, MOUNT_SERIAL.load(SeqCst));
+    s.bind_text(1, path).bind_i64(2, mtime).bind_i64(3, size).bind_i64(4, mount_serial());
     s.step() == Step::Row
 }
 
@@ -58,7 +63,7 @@ pub fn playlist_count_save(path: &str, mtime: i64, size: i64, tracks: i32) {
     }
     let l = lib();
     if let Some(mut s) = l.prepare("INSERT OR REPLACE INTO PLAYLIST_COUNTS(path,mtime,size,tracks,mount) VALUES(?,?,?,?,?)") {
-        s.bind_text(1, path).bind_i64(2, mtime).bind_i64(3, size).bind_int(4, tracks).bind_i64(5, MOUNT_SERIAL.load(SeqCst));
+        s.bind_text(1, path).bind_i64(2, mtime).bind_i64(3, size).bind_int(4, tracks).bind_i64(5, mount_serial());
         s.step();
     };
 }

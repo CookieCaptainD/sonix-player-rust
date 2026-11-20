@@ -661,9 +661,15 @@ fn read_ogg_embedded(path: &str) -> Option<Art> {
     best.map(|b| b.0)
 }
 
+#[cfg(unix)]
 fn read_apev2_embedded(path: &str) -> Option<Art> {
     let (at, size) = crate::decode::apedec::cover_at(path)?;
     take_file_range(path, at as u64, size as usize)
+}
+
+#[cfg(not(unix))]
+fn read_apev2_embedded(_: &str) -> Option<Art> {
+    None
 }
 
 fn read_mp4_embedded(path: &str) -> Option<Art> {

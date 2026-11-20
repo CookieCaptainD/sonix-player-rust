@@ -362,6 +362,12 @@ pub fn create(name: &str) -> bool {
 }
 
 /// The seconds an #EXTINF wants; -1 when it cannot be had cheaply.
+#[cfg(not(unix))]
+fn track_seconds(_: &str) -> i64 {
+    -1
+}
+
+#[cfg(unix)]
 fn track_seconds(path: &str) -> i64 {
     use crate::decode::{decoder::Decoder, format};
     let f = format::detect(path);

@@ -189,46 +189,14 @@ pub struct Command {
 }
 
 /// Where a track sits on its record (`library/folderorder.h`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Place {
-    pub album: u16,
-    pub disc: u16,
-    /// 0 when unknown.
-    pub track: u16,
-}
+pub use crate::library::folderorder::{cmp as place_cmp, Place};
 
-/// By album, disc, track; every known place before every unknown one;
-/// Equal when the places do not decide.
-pub fn place_cmp(a: &Place, b: &Place) -> std::cmp::Ordering {
-    use std::cmp::Ordering::*;
-    let (ka, kb) = (a.track > 0, b.track > 0);
-    if ka != kb {
-        return if ka { Less } else { Greater };
-    }
-    if !ka {
-        return Equal;
-    }
-    (a.album, a.disc, a.track).cmp(&(b.album, b.disc, b.track))
-}
-
-/// What sonixlink asks of modules not ported yet.
-#[derive(Clone, Copy)]
-pub struct Hooks {
-    /// albumart_load_for_file: the artwork bytes, None when there is none or
-    /// the card faulted under the read.
-    pub load_art: fn(&str) -> Option<Vec<u8>>,
-    /// folderorder_places(folder, names, read_tags=true).
-    pub places: fn(&str, &[String]) -> Vec<Place>,
-}
-
-static HOOKS: Mutex<Hooks> = Mutex::new(Hooks { load_art: |_| None, places: |_, n| vec![Place::default(); n.len()] });
-
-pub fn set_hooks(h: Hooks) {
-    *HOOKS.lock().unwrap_or_else(|e| e.into_inner()) = h;
-}
-
-fn hooks() -> Hooks {
-    *HOOKS.lock().unwrap_or_else(|e| e.into_inner())
+/// The artwork bytes of a file, None when there is none or the card
+/// faulted under the read.
+fn load_art(path: &str) -> Option<Vec<u8>> {
+    let art = crate::library::albumart::load_for_file(path)?;
+    let bytes = art.data().to_vec();
+    (!art.faulted()).then_some(bytes)
 }
 
 /// playlist_is_junk_name: what a desktop scatters over a card.
@@ -1309,7 +1277,7 @@ fn art_worker() {
         let mut data = None;
         if !done_already {
             let began = Instant::now();
-            if let Some(original) = (hooks().load_art)(&path).filter(|d| !d.is_empty()) {
+            if let Some(original) = load_art(&path).filter(|d| !d.is_empty()) {
                 data = Some(match crate::image::art_shrink::shrink_to_jpeg(&original, side, ART_JPEG_QUALITY) {
                     Some(j) => {
                         if VERBOSE.load(Relaxed) {
@@ -1388,7 +1356,7 @@ fn route_art(c: &mut Client, query: &str) {
         drop(a);
         return c.reply_status("202 Accepted", "preparing");
     }
-    match (hooks().load_art)(&path).filter(|d| !d.is_empty()) {
+    match load_art(&path).filter(|d| !d.is_empty()) {
         Some(d) => c.reply_raw("200 OK", art_type_of(&d), &d),
         None => c.reply_status("404 Not Found", "no artwork"),
     }
@@ -1492,7 +1460,7 @@ fn browse_read(path: &str, indexed: &str) -> Vec<BrowseEntry> {
     let tracks: Vec<usize> = (0..out.len()).filter(|&i| !out[i].dir).collect();
     if !tracks.is_empty() {
         let names: Vec<String> = tracks.iter().map(|&i| out[i].file.clone()).collect();
-        let places = (hooks().places)(indexed, &names);
+        let places = crate::library::folderorder::places(indexed, &names, true);
         for (k, &i) in tracks.iter().enumerate() {
             out[i].place = places.get(k).copied().unwrap_or_default();
         }
@@ -2071,7 +2039,7 @@ mod tests {
     #[test]
     fn json_escapes() {
         let mut j = String::new();
-        json_str(&mut j, "a\"\\\n\u{1}é");
-        assert_eq!(j, "\"a\\\"\\\\\\n\\u0001é\"");
+        json_str(&mut j, "a\"\\\n\u{1}Ã©");
+        assert_eq!(j, "\"a\\\"\\\\\\n\\u0001Ã©\"");
     }
 }

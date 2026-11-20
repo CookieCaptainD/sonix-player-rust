@@ -264,11 +264,9 @@ impl Node {
             Action::Prev => -SEEK_STEP_SECONDS,
             _ => return,
         };
-        let h = hooks();
-        if h.can_seek.is_some_and(|f| f()) {
-            if let Some(f) = h.scrub_by {
-                f(dir);
-            }
+        let s = crate::playback::device_state::get();
+        if !s.live && s.progress_total_secs > 0.0 {
+            crate::playback::device_state::scrub_by(dir);
         }
     }
 
@@ -432,9 +430,7 @@ fn min_timeout(a: i32, b: Option<i32>) -> i32 {
 }
 
 fn scrub_commit() {
-    if let Some(f) = hooks().scrub_commit {
-        f();
-    }
+    crate::playback::device_state::scrub_commit();
 }
 
 fn input_thread(node: String, headset: bool, fd: OwnedFd) {

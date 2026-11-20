@@ -27,14 +27,11 @@ pub enum Key {
 
 #[derive(Clone, Copy, Default)]
 pub struct Hooks {
-    /// Before playback stops at a card removal: device_state_note_storage_gone.
-    pub card_detach_before_stop: Option<fn()>,
-    /// library_close, audiobookdb_close.
+    /// After the card databases closed for a removal (GUI caches).
     pub card_detach: Option<fn()>,
-    /// library_open/audiobookdb_open on <root>/.local, library_card_returned,
-    /// playlists_init, screensaver_set_card_root, cover_set_cache_dir.
+    /// screensaver_set_card_root, cover_set_cache_dir.
     pub card_attach: Option<fn(&str)>,
-    /// library/audiobookdb/cover reopen_if_replaced.
+    /// cover_cache_reopen_if_replaced.
     pub card_files_recheck: Option<fn()>,
     /// cover_set_cache_dir(NULL) for the power-off.
     pub cover_cache_to_tmp: Option<fn()>,
@@ -46,17 +43,11 @@ pub struct Hooks {
     pub volume_step: Option<fn(i32)>,
     /// gui_notify_power_menu.
     pub power_menu: Option<fn()>,
-    /// Whether the track has a position to move along (not live, a length).
-    pub can_seek: Option<fn() -> bool>,
-    /// device_state_scrub_by / scrub_commit.
-    pub scrub_by: Option<fn(f64)>,
-    pub scrub_commit: Option<fn()>,
     /// panel_touch_device: the touch node main.c found.
     pub touch_device: Option<fn() -> Option<String>>,
 }
 
 static HOOKS: Mutex<Hooks> = Mutex::new(Hooks {
-    card_detach_before_stop: None,
     card_detach: None,
     card_attach: None,
     card_files_recheck: None,
@@ -65,9 +56,6 @@ static HOOKS: Mutex<Hooks> = Mutex::new(Hooks {
     key: None,
     volume_step: None,
     power_menu: None,
-    can_seek: None,
-    scrub_by: None,
-    scrub_commit: None,
     touch_device: None,
 });
 

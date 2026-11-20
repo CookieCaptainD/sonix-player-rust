@@ -103,7 +103,10 @@ fn probe_dsf(f: &mut std::fs::File) -> Option<(i32, i32)> {
 /// (rate, bits, alac) read cheaply from the header; zeros when not.
 pub fn probe_stream_format(path: &str, name: &str) -> (i32, i32, bool) {
     if has_extension(name, ".ape") {
+        #[cfg(unix)]
         return crate::decode::apedec::probe(path).map_or((0, 0, false), |(r, b)| (r as i32, b as i32, false));
+        #[cfg(not(unix))]
+        return (0, 0, false);
     }
     if has_extension(name, ".m4a") || has_extension(name, ".alac") || has_extension(name, ".mp4") {
         let Some(m) = crate::decode::mp4::Mp4::open(path) else { return (0, 0, false) };

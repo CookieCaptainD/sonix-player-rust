@@ -10,7 +10,7 @@
 //! The state machine is [`tick`], run every [`TICK_MS`] on the UI thread by
 //! the GUI (an lv_timer in C). What touches LVGL -- input devices, refresh
 //! and animation timers, the wake repaint -- goes through [`Ui`], which the
-//! GUI fills in; modules not ported yet through [`Deps`].
+//! GUI fills in.
 
 use crate::audio::player;
 use crate::bluetooth::{bluetooth, btreceiver};
@@ -89,15 +89,6 @@ pub struct Ui {
     pub post: Option<fn(fn())>,
 }
 
-/// Modules not ported yet.
-#[derive(Clone, Copy, Default)]
-pub struct Deps {
-    pub library_scan_running: Option<fn() -> bool>,
-    pub audiobookdb_scan_running: Option<fn() -> bool>,
-    /// device_state_remember_flush: where the music had got to.
-    pub remember_position: Option<fn()>,
-}
-
 static UI: Mutex<Ui> = Mutex::new(Ui {
     inactive_ms: None,
     trigger_activity: None,
@@ -108,7 +99,6 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
     wake_end: None,
     post: None,
 });
-static DEPS: Mutex<Deps> = Mutex::new(Deps { library_scan_running: None, audiobookdb_scan_running: None, remember_position: None });
 /// Run on the UI thread at both ends of a screen-off (the screensaver);
 /// true when it put something on screen.
 static WAKE_HOOK: Mutex<Option<fn() -> bool>> = Mutex::new(None);
@@ -117,24 +107,12 @@ pub fn set_ui(u: Ui) {
     *UI.lock().unwrap_or_else(|e| e.into_inner()) = u;
 }
 
-pub fn set_deps(d: Deps) {
-    *DEPS.lock().unwrap_or_else(|e| e.into_inner()) = d;
-}
-
 pub fn set_wake_hook(cb: Option<fn() -> bool>) {
     *WAKE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = cb;
 }
 
 fn ui() -> Ui {
     *UI.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn deps() -> Deps {
-    *DEPS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn dep(f: Option<fn() -> bool>) -> bool {
-    f.is_some_and(|f| f())
 }
 
 fn wake_hook() -> bool {
@@ -615,14 +593,13 @@ fn wifi_wanted() -> bool {
 
 /// What holds the shutdown timer at zero: what the player is DOING.
 fn player_is_busy(playing: bool, input_idle: u32) -> bool {
-    let d = deps();
     playing
         || input_idle < TICK_MS * 4
         || crate::audio::usbdac::is_active()
         || usb::storage_active()
         || crate::gearboy::running()
-        || dep(d.library_scan_running)
-        || dep(d.audiobookdb_scan_running)
+        || crate::library::library::scan::running()
+        || crate::library::audiobookdb::scan_running()
         || wifitransfer::running()
         || dlna::running()
         || airplay::running()
@@ -883,9 +860,7 @@ fn suspend_if_idle(s: &mut Power, now: u32, playing: bool) -> Option<String> {
 /// Switches the device off the whole way; does not return. With the cable
 /// in, off is the charging screen.
 pub fn shutdown() -> ! {
-    if let Some(f) = deps().remember_position {
-        f();
-    }
+    crate::playback::device_state::remember_flush();
     clock::shutdown();
     radio::store_close();
     // Transient tracks must not survive a power cycle.

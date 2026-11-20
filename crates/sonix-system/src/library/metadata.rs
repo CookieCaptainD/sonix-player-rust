@@ -1154,6 +1154,7 @@ fn open(path: &str) -> Option<Reader> {
 }
 
 /// APEv2 items under their Vorbis names.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn apev2_item(out: &mut Raw, ex: &mut Extras, key: &str, value: &str) {
     let k = key.to_ascii_lowercase();
     match k.as_str() {
@@ -1173,8 +1174,12 @@ fn apev2_item(out: &mut Raw, ex: &mut Extras, key: &str, value: &str) {
 }
 
 fn fill_from_ape(path: &str, out: &mut Raw, ex: &mut Extras) {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut ape = Raw::default();
+    #[cfg(unix)]
     crate::decode::apedec::tags(path, |k, v| apev2_item(&mut ape, ex, k, v));
+    #[cfg(not(unix))]
+    let _ = (path, &ex);
     fill_missing(out, &ape);
 }
 
@@ -1633,6 +1638,7 @@ fn read_mp4(path: &str, out: &mut Raw, ex: &mut Extras) {
 
 /// .ape and .wv: APEv2 at the end, ID3v2 in front and ID3v1 filling gaps.
 fn read_ape(path: &str, out: &mut Raw, ex: &mut Extras) {
+    #[cfg(unix)]
     crate::decode::apedec::tags(path, |k, v| apev2_item(out, ex, k, v));
     let Some(mut f) = open(path) else { return };
     let mut id3 = Raw::default();

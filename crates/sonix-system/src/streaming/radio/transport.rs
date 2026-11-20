@@ -38,13 +38,6 @@ const PLAYLIST_MAX_HOPS: i32 = 3;
 const PLAYLIST_MAX_BYTES: usize = 64 * 1024;
 const ADTS_CHAIN_PROOF: usize = 3;
 
-/// playback/playhistory is not ported: "the track playing has been left".
-static PLAYHISTORY_LEFT: Mutex<Option<fn()>> = Mutex::new(None);
-
-pub fn set_playhistory_left(f: Option<fn()>) {
-    *PLAYHISTORY_LEFT.lock().unwrap_or_else(|e| e.into_inner()) = f;
-}
-
 // ---------------------------------------------------------------------------
 // what is playing
 // ---------------------------------------------------------------------------
@@ -1146,9 +1139,7 @@ pub fn play(station: &Station) -> bool {
         return false;
     }
     transport_stop();
-    if let Some(f) = *PLAYHISTORY_LEFT.lock().unwrap_or_else(|e| e.into_inner()) {
-        f();
-    }
+    crate::playback::playhistory::left();
     player::stop();
     {
         let mut n = now();

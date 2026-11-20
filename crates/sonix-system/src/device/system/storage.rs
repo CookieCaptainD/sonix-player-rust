@@ -288,13 +288,13 @@ fn detach() {
         return;
     }
     // Where the track was, then playback stopped: it holds the file open.
-    if let Some(f) = hooks().card_detach_before_stop {
-        f();
-    }
+    crate::playback::device_state::note_storage_gone();
     crate::audio::player::stop();
     crate::streaming::podcaststate::set_root("");
     crate::core::logging::suspend_for_usb();
     crate::bluetooth::btlog::card_release();
+    crate::library::library::close();
+    crate::library::audiobookdb::close();
     if let Some(f) = hooks().card_detach {
         f();
     }
@@ -305,6 +305,12 @@ fn attach(root: &str) {
     if ATTACHED.swap(true, SeqCst) {
         return;
     }
+    crate::library::library::open(&format!("{root}/.local/library.db"));
+    crate::library::audiobookdb::open(&format!("{root}/.local/audiobooks.db"));
+    // The card may have been written elsewhere while it was out.
+    crate::library::library::scan::card_returned(root);
+    crate::library::playlists::init(root);
+    crate::playback::playlist::set_card_root(root);
     if let Some(f) = hooks().card_attach {
         f(root);
     }
@@ -329,6 +335,8 @@ pub fn card_files_recheck() {
     if !card_attached() || usb::storage_active() {
         return;
     }
+    crate::library::library::reopen_if_replaced();
+    crate::library::audiobookdb::reopen_if_replaced();
     if let Some(f) = hooks().card_files_recheck {
         f();
     }
