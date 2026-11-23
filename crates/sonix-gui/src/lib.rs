@@ -7,6 +7,7 @@
 
 #![cfg(unix)]
 
+pub mod audio;
 pub mod fonts;
 pub mod library;
 pub mod lv;
@@ -15,6 +16,8 @@ pub mod screens;
 pub mod settings;
 pub mod shell;
 pub mod standby;
+pub mod streaming;
+pub mod wireless;
 
 #[cfg(test)]
 pub(crate) mod testutil;
