@@ -1,3 +1,19 @@
-// SCAFFOLD
+// The settings pages (src/gui/settings).
+pub mod appearance;
+pub mod artistexceptions;
+pub mod bootlogopage;
+pub mod ccsettings;
+pub mod devoptions;
+pub mod fwupdate;
+pub mod kblayoutpage;
+pub mod language;
+pub mod lastfmsettings;
 pub mod musicsettings;
+pub mod musictiles;
+pub mod powersettings;
+pub mod processespage;
+pub mod remap;
 pub mod screensaver;
+pub mod settings;
+pub mod systempage;
+pub mod timeset;
