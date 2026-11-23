@@ -111,6 +111,7 @@ pub mod sqlite {
             len: c_int,
             destructor: isize,
         ) -> c_int;
+        pub fn sqlite3_bind_blob(stmt: *mut sqlite3_stmt, idx: c_int, data: *const c_void, len: c_int, destructor: isize) -> c_int;
         pub fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int;
         pub fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int;
         pub fn sqlite3_changes(db: *mut sqlite3) -> c_int;
@@ -136,6 +137,7 @@ pub mod stb {
             req_comp: c_int,
         ) -> *mut u8;
         pub fn stbi_image_free(p: *mut c_void);
+        pub fn stbi_info_from_memory(buf: *const u8, len: c_int, x: *mut c_int, y: *mut c_int, comp: *mut c_int) -> c_int;
         /// The planar JPEG shrink in `stb_image_impl.c` (needs stb's internals,
         /// so it stays C).
         pub fn jpeg_planes_decode(

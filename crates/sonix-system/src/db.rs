@@ -163,6 +163,12 @@ mod imp {
             unsafe { sqlite3_bind_null(self.raw, i) };
             self
         }
+        pub fn bind_blob(&mut self, i: i32, v: &[u8]) -> &mut Self {
+            unsafe {
+                sqlite3_bind_blob(self.raw, i, v.as_ptr().cast(), v.len() as i32, SQLITE_TRANSIENT);
+            }
+            self
+        }
         pub fn bind_text(&mut self, i: i32, v: &str) -> &mut Self {
             unsafe {
                 sqlite3_bind_text(self.raw, i, v.as_ptr().cast(), v.len() as i32, SQLITE_TRANSIENT);
@@ -293,6 +299,9 @@ mod imp {
         pub fn bind_text(&mut self, _: i32, _: &str) -> &mut Self {
             self
         }
+        pub fn bind_blob(&mut self, _: i32, _: &[u8]) -> &mut Self {
+            self
+        }
         pub fn step(&mut self) -> Step {
             Step::Error
         }
@@ -364,14 +373,14 @@ mod tests {
         assert!(db.run("t", "CREATE TABLE T(id INTEGER PRIMARY KEY, name TEXT, f REAL)"));
         {
             let mut s = db.prepare("INSERT INTO T(id,name,f) VALUES(?,?,?)").unwrap();
-            s.bind_i64(1, 16795090626).bind_text(2, "héllo").bind_double(3, 1.5);
+            s.bind_i64(1, 16795090626).bind_text(2, "hÃ©llo").bind_double(3, 1.5);
             assert_eq!(s.step(), Step::Done);
         }
         assert!(db.has_column("T", "name"));
         assert!(!db.has_column("T", "nope"));
         let mut s = db.prepare("SELECT id,name,f,NULL FROM T").unwrap();
         assert_eq!(s.step(), Step::Row);
-        assert_eq!((s.i64(0), s.text(1).as_deref(), s.double(2)), (16795090626, Some("héllo"), 1.5));
+        assert_eq!((s.i64(0), s.text(1).as_deref(), s.double(2)), (16795090626, Some("hÃ©llo"), 1.5));
         assert_eq!(s.text(3), None);
         assert!(db.exec("NOT SQL").is_err());
     }

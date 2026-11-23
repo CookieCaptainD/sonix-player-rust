@@ -8,8 +8,13 @@
 #![cfg(unix)]
 
 pub mod fonts;
+pub mod library;
 pub mod lv;
+pub mod nowplaying;
+pub mod screens;
+pub mod settings;
 pub mod shell;
+pub mod standby;
 
 #[cfg(test)]
 pub(crate) mod testutil;
