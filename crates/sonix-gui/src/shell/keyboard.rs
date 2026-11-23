@@ -18,4 +18,4 @@ pub fn obj(kb: Keyboard) -> Obj { unimplemented!() }
 pub fn set_visible(kb: Keyboard, visible: bool) { unimplemented!() }
 pub fn set_field(kb: Keyboard, field: Obj) { unimplemented!() }
 pub fn reset(kb: Keyboard) { unimplemented!() }
-pub fn style_caret(field: Obj) { unimplemented!() }
+pub fn style_caret(field: Obj) { unimplemented!() }pub fn is_visible(kb: Keyboard) -> bool { unimplemented!() }
