@@ -3,3 +3,4 @@
 use crate::lv::Obj;
 pub fn add_track(path: &str) { unimplemented!() }
 pub fn screen() -> Option<Obj> { unimplemented!() }
+pub fn open() { unimplemented!() }

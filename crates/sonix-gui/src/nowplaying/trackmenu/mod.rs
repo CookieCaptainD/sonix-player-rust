@@ -116,7 +116,7 @@ fn open_album() {
         return;
     };
     player::sheet_close(false);
-    medialist::open(&album, List::Tracks, Filter::Album, &album);
+    medialist::open(&album, List::Tracks, Filter::Album, Some(&album));
     // Over a track list the album takes that list's place, and the page
     // brings the list back with the player over it itself.
     if !medialist::step_back_to_player() {
