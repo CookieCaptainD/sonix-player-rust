@@ -22,7 +22,30 @@ use sonix_system::playback::playlist;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+/// A 64-bit counter shared with the worker. Not an AtomicU64: mips32 (the
+/// R1) has no 64-bit atomics.
+struct Counter(Mutex<u64>);
+
+impl Counter {
+    const fn new(v: u64) -> Counter {
+        Counter(Mutex::new(v))
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn store(&self, v: u64, _: Ordering) {
+        *self.lock() = v;
+    }
+    fn load(&self, _: Ordering) -> u64 {
+        *self.lock()
+    }
+    fn fetch_add(&self, v: u64, _: Ordering) {
+        *self.lock() += v;
+    }
+}
 
 /// A tap that ends a gesture is not a tap.
 fn gesture_not_tap() -> bool {
@@ -73,8 +96,8 @@ enum Op {
 static PENDING_OP: Ui<Op> = Ui::new(Op::None);
 /// Bytes, not files: one album and a hundred thumbnails would sit at 1 %.
 /// The total is counted by the worker, and only when there is a copy.
-static OP_TOTAL: AtomicU64 = AtomicU64::new(0);
-static OP_DONE: AtomicU64 = AtomicU64::new(0);
+static OP_TOTAL: Counter = Counter::new(0);
+static OP_DONE: Counter = Counter::new(0);
 static OP_PROGRESS: Ui<Option<Timer>> = Ui::new(None);
 
 static PICK_LAYER: Ui<Option<Obj>> = Ui::new(None);
