@@ -12,4 +12,4 @@ pub fn set_mseb_enabled(on: bool) { unimplemented!() }
 pub fn eq_screen() -> Option<Obj> { unimplemented!() }
 pub fn mseb_screen() -> Option<Obj> { unimplemented!() }
 pub fn fade_screen() -> Option<Obj> { unimplemented!() }
-pub fn playback_screen() -> Option<Obj> { unimplemented!() }
+pub fn playback_screen() -> Option<Obj> { unimplemented!() }pub fn endless_shuffle() -> bool { unimplemented!() }
