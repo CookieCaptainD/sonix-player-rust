@@ -124,9 +124,15 @@ fn make_row(parent: Obj, label: &str, index: usize) -> Obj {
 // the first-boot panel
 // ---------------------------------------------------------------------------
 
-// TEMPORARY until timeset.c and setupwifi.c are ported: the hand-over to the
-// clock (by way of the Wi-Fi, so the network can tell it the time).
-fn after_first_boot() {}
+/// The hand-over to the clock, by way of the Wi-Fi so the network can tell it
+/// the time.
+fn after_first_boot() {
+    if crate::settings::timeset::needed() {
+        // TEMPORARY until shell/setupwifi.c is ported: straight to the clock,
+        // which is where the Wi-Fi setup hands over in the C.
+        crate::settings::timeset::show_first_boot();
+    }
+}
 
 fn confirm() {
     // Whatever is on the list now is already applied -- picking a row applies

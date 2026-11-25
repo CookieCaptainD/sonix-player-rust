@@ -9,7 +9,7 @@ pub mod corners;
 pub mod gridpage;
 pub mod gui;
 pub mod icons;
-pub mod keyboard; // SCAFFOLD
+pub mod keyboard;
 pub mod lowbattery;
 mod icons_gen;
 pub mod pagetimer;

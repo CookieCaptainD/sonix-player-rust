@@ -35,50 +35,41 @@ fn link(parent: Obj, name: &str, target: fn() -> Option<Obj>) -> Obj {
 }
 
 // ---------------------------------------------------------------------------
-// TEMPORARY until screensaver.c, systempage.c, timeset.c and the display
-// rotation in power.c are ported: what this page asks of them, kept
-// to the settings they read and write.
+// What this page asks of the screensaver, the system page and the clock.
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SaverSource {
-    Album = 0,
-    Images = 1,
-}
+use crate::settings::screensaver::{self as saver, Source as SaverSource};
 
 fn screensaver_enabled() -> bool {
-    config::main().get_bool("screen", "screensaver", false)
+    saver::get_enabled()
 }
 
 fn screensaver_set_enabled(on: bool) {
-    let mut c = config::main();
-    c.set_bool("screen", "screensaver", on);
-    c.save();
+    saver::set_enabled(on);
 }
 
 fn screensaver_source() -> SaverSource {
-    if cfg_int("screen", "screensaver_source", 0) == 1 { SaverSource::Images } else { SaverSource::Album }
+    saver::source()
 }
 
 fn screensaver_set_source(s: SaverSource) {
-    cfg_set_int("screen", "screensaver_source", s as i64);
+    saver::set_source(s);
 }
 
 fn screensaver_has_images() -> bool {
-    let (w, h) = SCREEN_SIZE.get();
-    sonix_system::device::screensaverpics::any(w, h)
+    saver::has_images()
 }
 
 fn devoptions_unlocked() -> bool {
-    cfg_int("system", "devoptions_unlocked", 0) != 0
+    crate::settings::systempage::devoptions_unlocked()
 }
 
+/// The clock is a panel on the top layer, not a page.
 fn timeset_show() {
-    if let Some(s) = timeset::screen() {
-        switcher::switch_screen(s);
-    }
+    timeset::show();
 }
 
+// TEMPORARY until the display rotation in power.c is ported.
 fn display_rotation_supported() -> bool {
     false
 }
