@@ -8,6 +8,7 @@
 #![cfg(unix)]
 
 pub mod audio;
+pub mod bluetooth;
 pub mod fonts;
 pub mod library;
 pub mod lv;
