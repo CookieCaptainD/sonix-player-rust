@@ -9,6 +9,8 @@
 
 pub mod audio;
 pub mod bluetooth;
+pub mod ebook;
+pub mod flappybird;
 pub mod fonts;
 pub mod gearboy;
 pub mod library;
