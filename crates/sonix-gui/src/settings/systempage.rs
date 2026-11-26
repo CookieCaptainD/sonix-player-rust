@@ -16,11 +16,14 @@ use sonix_system::core::lang::{tr, trf};
 use sonix_system::device::{factoryreset, sysinfo, system};
 
 // ---------------------------------------------------------------------------
-// TEMPORARY until shell/easteregg.c is ported: the thank-you on the system
-// version row and its tap counter.
+// The thank-you on the system version row and its tap counter.
 // ---------------------------------------------------------------------------
-fn easteregg_attach(_row: Obj) {}
-fn easteregg_reset() {}
+fn easteregg_attach(row: Obj) {
+    crate::shell::easteregg::attach(Some(row));
+}
+fn easteregg_reset() {
+    crate::shell::easteregg::reset();
+}
 
 /// Below this charge, and not charging, an update is refused.
 const FIRMWARE_MIN_BATTERY_PERCENT: i32 = 30;

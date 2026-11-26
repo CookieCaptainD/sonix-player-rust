@@ -128,9 +128,7 @@ fn make_row(parent: Obj, label: &str, index: usize) -> Obj {
 /// the time.
 fn after_first_boot() {
     if crate::settings::timeset::needed() {
-        // TEMPORARY until shell/setupwifi.c is ported: straight to the clock,
-        // which is where the Wi-Fi setup hands over in the C.
-        crate::settings::timeset::show_first_boot();
+        crate::shell::setupwifi::show();
     }
 }
 
