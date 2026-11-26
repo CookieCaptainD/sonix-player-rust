@@ -27,3 +27,9 @@ pub mod volume_overlay;
 
 #[cfg(test)]
 mod tests;
+pub mod easteregg;
+pub mod main_menu;
+pub mod morepage;
+pub mod powermenu;
+pub mod setupwifi;
+pub mod welcome;

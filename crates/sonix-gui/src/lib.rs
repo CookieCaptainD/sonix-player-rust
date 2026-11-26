@@ -10,6 +10,7 @@
 pub mod audio;
 pub mod bluetooth;
 pub mod fonts;
+pub mod gearboy;
 pub mod library;
 pub mod lv;
 pub mod nowplaying;
