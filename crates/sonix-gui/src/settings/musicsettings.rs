@@ -100,17 +100,19 @@ fn sub_page(slot: &Slot, cfg: &GuiConfig, title: &str, wide_title: bool) -> (Obj
 // ---------------------------------------------------------------------------
 
 fn eqpage_screen() -> Option<Obj> {
-    None
+    crate::audio::eqpage::screen()
 }
 
-fn eqpage_refresh() {}
+fn eqpage_refresh() {
+    crate::audio::eqpage::refresh();
+}
 
 fn peqpage_screen() -> Option<Obj> {
     None
 }
 
 fn msebsettings_screen() -> Option<Obj> {
-    None
+    crate::audio::msebsettings::screen()
 }
 
 // The crossfeed defaults (eq.h's CROSSFEED_*_DEFAULT), which sonix-system
@@ -1618,6 +1620,8 @@ fn screen_loaded() {
 }
 
 pub fn init(cfg: &GuiConfig) {
+    // The MSEB sliders follow a preset or range change made on its page.
+    crate::audio::msebsettings::set_reload_cb(refresh_mseb_sliders_values);
     let screen = screens::MUSICSETTINGS.get().unwrap_or_else(|| {
         let s = Obj::screen();
         screens::MUSICSETTINGS.set(Some(s));
