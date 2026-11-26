@@ -6,7 +6,7 @@
 //! file's name on them and ebookcovers fills the pictures in behind -- the
 //! arrangement the album lists use, for the same reason.
 
-use super::{ebookcovers, ebookmarkspage, ebooksettings};
+use super::{ebookcovers, ebookmarkspage, ebookreader, ebooksettings};
 use crate::lv::{font, pct, sys::*, Obj, Ui, UiRef, OPA_50, OPA_COVER, OPA_TRANSP, SIZE_CONTENT};
 use crate::nowplaying::cover::CoverImage;
 use crate::nowplaying::player;
@@ -91,11 +91,6 @@ fn dragging() -> bool {
     player::sheet_drag_active() || switcher::back_drag_active()
 }
 
-// TEMPORARY until ebookreader lands: ebookreader::open(path).
-fn reader_open(path: &str) {
-    eprintln!("ebook: reader not ported yet ({path})");
-}
-
 fn open_book(index: usize) {
     if dragging() {
         return;
@@ -104,7 +99,7 @@ fn open_book(index: usize) {
         s.as_ref().and_then(|s| s.entries.get(index).map(|e| format!("{}/{}", s.dir, e.file)))
     });
     if let Some(path) = path {
-        reader_open(&path);
+        ebookreader::open(&path);
     }
 }
 

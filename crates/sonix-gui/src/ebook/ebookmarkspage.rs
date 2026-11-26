@@ -6,7 +6,7 @@
 //! list can never name a book that is not there. The covers come in behind
 //! through ebookcovers, as the shelf's do.
 
-use super::{ebookcovers, ebookpage};
+use super::{ebookcovers, ebookpage, ebookreader};
 use crate::lv::{font, pct, sys::*, Event, Obj, Ui, UiRef, OPA_50, OPA_COVER, SIZE_CONTENT};
 use crate::nowplaying::cover::CoverImage;
 use crate::nowplaying::player;
@@ -73,11 +73,6 @@ fn dragging() -> bool {
     player::sheet_drag_active() || switcher::back_drag_active()
 }
 
-// TEMPORARY until ebookreader lands: ebookreader::open_at(path, spine, block, offset).
-fn reader_open_at(path: &str, spine: u32, block: u32, offset: u32) {
-    eprintln!("ebook: reader not ported yet ({path} at {spine}/{block}/{offset})");
-}
-
 // --- one book's marks -------------------------------------------------------
 
 fn mark_pick(index: i32) {
@@ -86,7 +81,7 @@ fn mark_pick(index: i32) {
     }
     let path = OPEN_BOOK.with(|b| b.0.clone());
     if let Some(bm) = bookmarks::get(&path, index) {
-        reader_open_at(&path, bm.spine, bm.block, bm.offset);
+        ebookreader::open_at(&path, bm.spine, bm.block, bm.offset);
     }
 }
 
