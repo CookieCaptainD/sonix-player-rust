@@ -15,12 +15,19 @@ pub fn screen() -> Option<Obj> {
 
 pub fn init(cfg: &GuiConfig) {
     let Some(screen) = screen() else { return };
-    // TEMPORARY: qobuzpage, tidalpage and podcastpage are still scaffolds
-    // without a screen or init; their tiles stay dimmed ("not there yet")
-    // until they are ported and get a target here.
+    // The two services build their own pages, as the C did from here.
+    crate::streaming::tidalpage::init(cfg);
+    crate::streaming::qobuzpage::init(cfg);
+    fn open(page: Option<crate::lv::Obj>) {
+        if let Some(p) = page {
+            crate::shell::switcher::switch_screen(p);
+        }
+    }
+    // TEMPORARY: podcastpage is still a scaffold; its tile stays dimmed
+    // ("not there yet") until it is ported.
     let entries = [
-        Entry { label: "tidal", icon: &ICON_MENU_TIDAL, target: None, action: None },
-        Entry { label: "qobuz", icon: &ICON_MENU_QOBUZ, target: None, action: None },
+        Entry { label: "tidal", icon: &ICON_MENU_TIDAL, target: None, action: Some(|| open(crate::streaming::tidalpage::screen())) },
+        Entry { label: "qobuz", icon: &ICON_MENU_QOBUZ, target: None, action: Some(|| open(crate::streaming::qobuzpage::screen())) },
         Entry { label: "radio", icon: &ICON_MENU_RADIO, target: Some(&screens::RADIOPAGE), action: None },
         Entry { label: "podcasts", icon: &ICON_MENU_PODCAST, target: None, action: None },
     ];
