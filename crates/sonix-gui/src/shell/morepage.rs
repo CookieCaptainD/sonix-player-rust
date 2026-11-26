@@ -25,15 +25,13 @@ pub fn init(cfg: &GuiConfig) {
         Entry { label: "gearboy", icon: &ICON_MENU_GEARBOY, target: Some(&screens::GEARBOYPAGE), action: None },
         // An action in the C: the shelf reads the Ebook folder again every
         // time it is opened, so a book copied onto the card turns up without
-        // a restart. TEMPORARY: the ebook page is not ported yet, so the tile
-        // says "not yet available".
-        Entry { label: "books", icon: &ICON_MENU_BOOKS, target: None, action: None },
+        // a restart.
+        Entry { label: "books", icon: &ICON_MENU_BOOKS, target: None, action: Some(crate::ebook::ebookpage::open) },
         // An action: the listing is read when the page is entered, so a card
         // that changed under the player shows what is on it now.
         Entry { label: "file_explorer", icon: &ICON_MENU_FILE_EXPLORER, target: None, action: Some(filespage::open) },
-        // An action in the C (the artwork is read on the way in). TEMPORARY:
-        // Flappy Bird is not ported yet.
-        Entry { label: "flappy_bird", icon: &ICON_MENU_FLAPPY_BIRD, target: None, action: None },
+        // An action: the artwork is read on the way in.
+        Entry { label: "flappy_bird", icon: &ICON_MENU_FLAPPY_BIRD, target: None, action: Some(crate::flappybird::flappybird::open) },
         Entry { label: "metronome", icon: &ICON_MENU_METRONOME, target: Some(&screens::METRONOMEPAGE), action: None },
     ];
     // Two columns by three rows, like Music and Wireless, so a tile here is
