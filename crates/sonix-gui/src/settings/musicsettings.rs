@@ -108,7 +108,7 @@ fn eqpage_refresh() {
 }
 
 fn peqpage_screen() -> Option<Obj> {
-    None
+    crate::audio::peqpage::screen()
 }
 
 fn msebsettings_screen() -> Option<Obj> {
