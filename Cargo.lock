@@ -313,6 +313,7 @@ dependencies = [
 name = "sonix-player"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "sdl2",
  "sonix-ffi",
  "sonix-gui",
