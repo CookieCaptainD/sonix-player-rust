@@ -9,7 +9,12 @@
 //! handed the table being left and the one being entered, plus
 //! [`Table::convert`] which does the per-text work.
 
-use std::collections::HashMap;
+use std::collections::HashMap as StdHashMap;
+use std::hash::{BuildHasherDefault, DefaultHasher};
+
+/// A fixed-seed hasher: RandomState seeds itself with getrandom (GLIBC_2.25),
+/// which the R1's glibc 2.22 does not have.
+type HashMap<K, V> = StdHashMap<K, V, BuildHasherDefault<DefaultHasher>>;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};

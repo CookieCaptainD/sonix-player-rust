@@ -372,7 +372,22 @@ mod fds {
         let size = held.stream_position().unwrap_or(0).min(HELD_MAX);
         if let (Some(dest), true) = (dest, size > 0) {
             if held.seek(SeekFrom::Start(0)).is_ok() {
-                let _ = std::io::copy(&mut (&mut held).take(size), dest);
+                // A plain read/write loop: io::copy between two files uses
+                // copy_file_range (GLIBC_2.27), and the R1 has glibc 2.22.
+                let mut buf = [0u8; 4096];
+                let mut left = size as usize;
+                while left > 0 {
+                    let want = left.min(buf.len());
+                    match held.read(&mut buf[..want]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if dest.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                            left -= n;
+                        }
+                    }
+                }
                 let _ = dest.flush();
             }
         }

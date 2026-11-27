@@ -202,7 +202,10 @@ pub(super) fn row_long_pressed(p: usize, e: Event) {
 
 /// Drops every path already seen earlier in the list, keeping the order.
 pub(super) fn dedupe_paths(paths: Vec<String>) -> Vec<String> {
-    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+    // A fixed-seed hasher: RandomState seeds itself with getrandom
+    // (GLIBC_2.25), which the R1's glibc 2.22 does not have.
+    type Hasher = std::hash::BuildHasherDefault<std::hash::DefaultHasher>;
+    let mut seen = std::collections::HashSet::with_capacity_and_hasher(paths.len(), Hasher::default());
     paths.into_iter().filter(|p| seen.insert(p.clone())).collect()
 }
 
