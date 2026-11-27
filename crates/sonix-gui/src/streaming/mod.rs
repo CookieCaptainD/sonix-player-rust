@@ -1,4 +1,4 @@
-// The streaming pages (src/gui/streaming); qobuzpage, tidalpage and podcastpage are still scaffolds.
+// The streaming pages (src/gui/streaming).
 pub mod podcastcard;
 pub mod podcastopml;
 pub mod podcastpage;

@@ -512,9 +512,7 @@ fn follow() {
     open.style_border_width(0, 0);
     open.add_style(&STYLE_ACCENT_BG, 0);
     open.style_margin_top(10, 0);
-    // TEMPORARY until podcastpage lands: podcastpage_open_followed() is not
-    // ported yet; going back is the nearest thing.
-    open.on(LV_EVENT_CLICKED, |_| switcher::back());
+    open.on(LV_EVENT_CLICKED, |_| crate::streaming::podcastpage::open_followed());
     let open_label = Obj::label(open);
     open_label.text(&tr("podcast_opml_open_followed"));
     open_label.style_text_font(font::ui22(), 0);

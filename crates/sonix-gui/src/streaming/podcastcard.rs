@@ -22,13 +22,14 @@ use crate::shell::popover::{self, Item};
 use crate::shell::tabbar::Tabbar;
 use crate::shell::theme::{self, theme, STYLE_ACCENT_BG, STYLE_CARD, STYLE_CARD_PRESSED, STYLE_ICON, STYLE_SCREEN, STYLE_TEXT, STYLE_TEXT_DIM};
 use crate::shell::{confirm, pagetimer, settingsrow, spinner, switcher, toast};
+use crate::streaming::podcastpage;
 use sonix_system::audio::player::Status;
 use sonix_system::core::config;
 use sonix_system::core::lang::{tr, trf};
 use sonix_system::core::thread;
 use sonix_system::library::metadata;
 use sonix_system::playback::{device_state, playlist};
-use sonix_system::streaming::podcast::{Episode, Feed};
+use sonix_system::streaming::podcast::Feed;
 use sonix_system::streaming::podcaststate::{self, EpisodeState};
 use sonix_system::streaming::{podcast, podcastcache, podcastdl, podcastsubs};
 use std::cmp::Ordering as CmpOrdering;
@@ -44,7 +45,7 @@ pub const SLOT_HERO: usize = 103; // the cover at the head of a podcast's page
 pub const SLOT_LISTENING: usize = 104; // four, for the episodes being listened to
 
 const CARD_MAX_EPISODES: usize = 400;
-const FEED_MAX_EPISODES: usize = pp::FEED_MAX;
+const FEED_MAX_EPISODES: usize = podcastpage::FEED_MAX;
 const HERO_COVER: i32 = 112;
 
 // Below this an episode has not really been started (see podcaststate).
@@ -514,7 +515,7 @@ pub fn set_oldest_first(on: bool) {
 fn episode_title(p: Which, e: &Ep) -> String {
     match p {
         Which::Card => e.title.clone(),
-        Which::Feed => pp::feed_episode(e.item).map(|i| i.title).unwrap_or_default(),
+        Which::Feed => podcastpage::feed_episode(e.item).map(|i| i.title).unwrap_or_default(),
     }
 }
 
@@ -628,7 +629,7 @@ fn feed_state(d: &mut Data, state: &EpisodeState) {
 fn feed_read_states() {
     let items: Vec<i32> = data(Which::Feed, |d| d.episodes.iter().map(|e| e.item).collect());
     let durations: Vec<f64> =
-        items.iter().map(|&i| pp::feed_episode(i).map_or(0.0, |x| x.duration_secs as f64)).collect();
+        items.iter().map(|&i| podcastpage::feed_episode(i).map_or(0.0, |x| x.duration_secs as f64)).collect();
     let states = podcaststate::for_feed(OPEN_FEED.with(|f| f.id));
     data(Which::Feed, |d| {
         d.resume = None;
@@ -647,10 +648,10 @@ fn feed_read_states() {
 
 // The list the catalogue has just answered with, in place of the one drawn.
 fn feed_take_list() {
-    let n = pp::feed_count().min(FEED_MAX_EPISODES);
+    let n = podcastpage::feed_count().min(FEED_MAX_EPISODES);
     let episodes: Vec<Ep> = (0..n as i32)
         .map(|i| {
-            let item = pp::feed_episode(i);
+            let item = podcastpage::feed_episode(i);
             Ep {
                 item: i,
                 id: item.as_ref().map_or(0, |x| x.id),
@@ -865,7 +866,7 @@ fn feed_maybe_more(p: Which) {
     if w.page.scroll_bottom() > w.page.get_height() {
         return;
     }
-    feed_request(pp::feed_want() + pp::FEED_STEP, false);
+    feed_request(podcastpage::feed_want() + podcastpage::FEED_STEP, false);
 }
 
 fn window_update(p: Which) {
@@ -1057,7 +1058,7 @@ fn hero_poll(timer: Timer) {
         if !data(p, |d| d.hero_waiting) {
             continue;
         }
-        let taken = if p == Which::Card { coverloader::take(SLOT_HERO) } else { pp::hero_take() };
+        let taken = if p == Which::Card { coverloader::take(SLOT_HERO) } else { podcastpage::hero_take() };
         match taken {
             Some(Some(image)) => {
                 hero_show(p, image);
@@ -1099,12 +1100,12 @@ fn card_hero_load() {
 
 fn feed_hero_load() {
     hero_clear(Which::Feed);
-    pp::hero_release();
+    podcastpage::hero_release();
     let image = OPEN_FEED.with(|f| f.image.clone());
     if image.is_empty() {
         return;
     }
-    pp::hero_request(&image, HERO_COVER);
+    podcastpage::hero_request(&image, HERO_COVER);
     data(Which::Feed, |d| d.hero_waiting = true);
     hero_wake();
 }
@@ -1146,7 +1147,7 @@ fn row_clicked(p: Which, slot: usize) {
         return;
     }
     if p == Which::Feed {
-        pp::feed_play(ep.item);
+        podcastpage::feed_play(ep.item);
         return;
     }
     let paths = data(p, |d| d.shown[index..].iter().map(|&k| d.episodes[k].path.clone()).collect());
@@ -1213,10 +1214,10 @@ fn resume_clicked(p: Which) {
     }
     // In the list drawn: as a tap on its row, with the episodes after it.
     if let Some(item) = data(p, |d| d.episodes.iter().find(|e| e.id == st.episode_id).map(|e| e.item)) {
-        pp::feed_play(item);
+        podcastpage::feed_play(item);
         return;
     }
-    pp::resume(&st);
+    podcastpage::resume(&st);
 }
 
 // ---------------------------------------------------------------------------
@@ -1235,7 +1236,7 @@ fn menu_episode() -> Option<(Which, Ep)> {
 fn mark(heard_now: bool) {
     let Some((p, e)) = menu_episode() else { return };
     if p == Which::Feed {
-        let Some(item) = pp::feed_episode(e.item) else { return };
+        let Some(item) = podcastpage::feed_episode(e.item) else { return };
         let image = OPEN_FEED.with(|f| f.image.clone());
         podcaststate::set_played_episode(&item, &image, heard_now);
     } else {
@@ -1263,7 +1264,7 @@ fn mark(heard_now: bool) {
 
 fn play_next() {
     let Some((p, e)) = menu_episode() else { return };
-    let ok = if p == Which::Feed { pp::feed_play_next(e.item) } else { playlist::insert_next(&e.path) };
+    let ok = if p == Which::Feed { podcastpage::feed_play_next(e.item) } else { playlist::insert_next(&e.path) };
     if ok {
         device_state::queue_changed();
         toast::success("added_to_the_queue");
@@ -1275,7 +1276,7 @@ fn play_next() {
 fn download() {
     let Some((p, e)) = menu_episode() else { return };
     if p == Which::Feed {
-        pp::feed_download(e.item, &OPEN_FEED.with(|f| f.title.clone()));
+        podcastpage::feed_download(e.item, &OPEN_FEED.with(|f| f.title.clone()));
     }
 }
 
@@ -1304,15 +1305,21 @@ fn delete_episode_file(path: &str) -> bool {
     true
 }
 
+// Nothing left on this page: back to the section, dropping this page from the
+// history.
+fn return_to_section() {
+    if let Some(s) = podcastpage::screen() {
+        switcher::switch_screen_return_to(s);
+    }
+}
+
 fn after_delete() {
     unsafe { libc::sync() };
     remove_folder_if_empty(&OPEN_SHOW.with(|s| s.folder.clone()));
     data(Which::Card, |d| d.menu_shown = -1);
     card_read();
     if data(Which::Card, |d| d.episodes.is_empty()) {
-        // TEMPORARY until podcastpage lands: the C returns to podcast_screen,
-        // which is not ported yet; back is where it was opened from.
-        switcher::back();
+        return_to_section();
         return;
     }
     refill(Which::Card, true);
@@ -1449,7 +1456,7 @@ fn sel_action(p: Which) {
     if p == Which::Feed {
         let items: Vec<i32> = chosen.iter().map(|c| c.0).collect();
         if !items.is_empty() {
-            pp::feed_download_many(&items, &OPEN_FEED.with(|f| f.title.clone()));
+            podcastpage::feed_download_many(&items, &OPEN_FEED.with(|f| f.title.clone()));
         }
         return;
     }
@@ -1498,7 +1505,7 @@ fn row_long(p: Which, slot: usize) {
 
 fn feed_request(want: usize, with_info: bool) {
     let id = OPEN_FEED.with(|f| f.id);
-    FEED_TICKET.set(pp::feed_load(id, want, with_info));
+    FEED_TICKET.set(podcastpage::feed_load(id, want, with_info));
     FEED_LOADING.set(true);
     FEED_ERROR.with(|e| e.clear());
     if let Some(w) = widgets(Which::Feed) {
@@ -1568,11 +1575,11 @@ pub fn feed_loaded(ticket: u32, count: i32, error: Option<&str>, info: Option<&F
         if new_image {
             feed_hero_load();
         }
-        pp::set_browsing(&feed);
+        podcastpage::set_browsing(&feed);
     }
     let first = !FEED_LOADED.get();
     FEED_LOADED.set(true);
-    FEED_MORE.set(pp::feed_more());
+    FEED_MORE.set(podcastpage::feed_more());
     feed_take_list();
     let revision = podcaststate::revision();
     data(p, |d| d.states_seen = revision);
@@ -1605,8 +1612,8 @@ pub fn open_feed(feed: &Feed) {
             feed_hero_load();
         }
         w.page_title.text(&if feed.title.is_empty() { tr("podcasts") } else { feed.title.clone() });
-        pp::set_browsing(feed);
-        feed_request(pp::FEED_STEP, needs_info(feed));
+        podcastpage::set_browsing(feed);
+        feed_request(podcastpage::FEED_STEP, needs_info(feed));
         refill(p, false);
     } else {
         // The same podcast again: whatever this record knows that the page
@@ -1627,7 +1634,7 @@ pub fn open_feed(feed: &Feed) {
         if new_image {
             feed_hero_load();
         }
-        pp::set_browsing(&open_feed_copy());
+        podcastpage::set_browsing(&open_feed_copy());
         // Opened again, from its top.
         w.page.scroll_to_y(0, false);
         window_update(p);
@@ -1875,8 +1882,7 @@ fn card_loaded() {
     // moved on.
     card_read();
     if data(p, |d| d.episodes.is_empty()) {
-        // TEMPORARY until podcastpage lands: the C returns to podcast_screen.
-        switcher::back();
+        return_to_section();
         return;
     }
     refill(p, true);
@@ -1892,7 +1898,7 @@ fn feed_loaded_screen() {
     let p = Which::Feed;
     let feed = open_feed_copy();
     if !FEED_LOADED.get() && !FEED_LOADING.get() && feed.id > 0 {
-        feed_request(pp::FEED_STEP, needs_info(&feed));
+        feed_request(podcastpage::FEED_STEP, needs_info(&feed));
         refill(p, false);
         return;
     }
@@ -2169,51 +2175,6 @@ pub fn init(cfg: &GuiConfig) {
     let hero = Timer::new(100, hero_poll);
     hero.pause();
     HERO_TIMER.set(Some(hero));
-}
-
-// TEMPORARY until podcastpage lands: the catalogue's worker lives in
-// podcastpage, still a scaffold. These stand in for its feed_* and hero_*
-// calls: a request is answered at once with an empty list, so the feed page
-// says "nothing to show" instead of waiting for ever. Swap each for the
-// podcastpage function of the same name once it is ported.
-mod pp {
-    use super::*;
-
-    pub const FEED_MAX: usize = 1000;
-    pub const FEED_STEP: usize = 100;
-    static TICKET: Ui<u32> = Ui::new(0);
-
-    pub fn feed_load(_feed_id: i64, _want: usize, _with_info: bool) -> u32 {
-        let ticket = TICKET.get().wrapping_add(1);
-        TICKET.set(ticket);
-        gui::post(move || feed_loaded(ticket, 0, None, None));
-        ticket
-    }
-    pub fn feed_episode(_index: i32) -> Option<Episode> {
-        None
-    }
-    pub fn feed_count() -> usize {
-        0
-    }
-    pub fn feed_want() -> usize {
-        0
-    }
-    pub fn feed_more() -> bool {
-        false
-    }
-    pub fn feed_play(_index: i32) {}
-    pub fn feed_play_next(_index: i32) -> bool {
-        false
-    }
-    pub fn feed_download(_index: i32, _feed_title: &str) {}
-    pub fn feed_download_many(_indices: &[i32], _feed_title: &str) {}
-    pub fn resume(_state: &EpisodeState) {}
-    pub fn set_browsing(_feed: &Feed) {}
-    pub fn hero_request(_url: &str, _size: i32) {}
-    pub fn hero_release() {}
-    pub fn hero_take() -> Option<Option<CoverImage>> {
-        Some(None)
-    }
 }
 
 #[cfg(test)]
