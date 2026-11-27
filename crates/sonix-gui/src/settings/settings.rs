@@ -69,12 +69,13 @@ fn timeset_show() {
     timeset::show();
 }
 
-// TEMPORARY until the display rotation in power.c is ported.
 fn display_rotation_supported() -> bool {
-    false
+    crate::shell::display::rotation_supported()
 }
 
-fn display_set_rotated(_on: bool) {}
+fn display_set_rotated(on: bool) {
+    crate::shell::display::set_rotated(on);
+}
 
 // ---------------------------------------------------------------------------
 // Screen: the panel brightness, a continuous slider written straight to the

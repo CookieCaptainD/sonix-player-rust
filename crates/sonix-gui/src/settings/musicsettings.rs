@@ -94,9 +94,7 @@ fn sub_page(slot: &Slot, cfg: &GuiConfig, title: &str, wide_title: bool) -> (Obj
 }
 
 // ---------------------------------------------------------------------------
-// TEMPORARY until eqpage.c, peqpage.c and msebsettings.c are ported: their
-// pages are not there yet (audio::peqpage::screen is still a stub that must
-// not be called), so the rows lead nowhere and the hooks do nothing.
+// The audio pages' screens and refresh, as the rows below reach them.
 // ---------------------------------------------------------------------------
 
 fn eqpage_screen() -> Option<Obj> {
@@ -1693,8 +1691,10 @@ pub fn init(cfg: &GuiConfig) {
     )));
     rg_refresh();
 
+    crate::audio::eqpage::init(cfg);
     EQ_ROW.set(Some(link(container, "equaliser", eq_screen)));
     // PEQ right below: the same thing said more precisely.
+    crate::audio::peqpage::init(cfg);
     PEQ_ROW.set(Some(link(container, "peq", peqpage_screen)));
 
     build_mseb_page(cfg);

@@ -1,14 +1,33 @@
 //! The interface's core (gui.c): the bridge from other threads onto the UI
 //! thread, the three-second notice, the modal that stays until its job is
-//! over, and the check whether an object is still alive.
+//! over, the check whether an object is still alive, the keys from the
+//! button threads, and gui_init, which builds every page.
 
 use super::icons::{ICON_BLUETOOTH_CONNECTING, ICON_HEADPHONES_BIG};
 use super::theme::{self, STYLE_CARD, STYLE_ICON, STYLE_TEXT, STYLE_TEXT_DIM};
+use super::{confirm, corners, lowbattery, main_menu, morepage, popover, powermenu, quickpanel, setupwifi, switcher, toast, topbar, volume_overlay, welcome};
+use crate::audio::{dacpage, eqsettings, metronomepage, msebsettings, peqautoeq, peqsettings};
+use crate::bluetooth::{airpodspage, btaudio, btreceiverpage, btsettings};
+use crate::ebook::{ebookmarkspage, ebookpage, ebookreader, ebooksettings};
+use crate::flappybird::flappybird;
+use crate::gearboy::{gearboypage, gearboyplay, gearboysettings};
+use crate::library::{audiobookextras, audiobooks, browser, filespage, imageview, libraryscan, medialist, music, playlistpage, search, textview};
 use crate::lv::{self, font, sys::*, Image, Obj, Timer, Ui, OPA_60, SIZE_CONTENT};
-use sonix_system::core::lang::tr;
+use crate::nowplaying::{chapters, coverflow, lyricsearch, player, trackmenu};
+use crate::screens;
+use crate::settings::{appearance, ccsettings, devoptions, kblayoutpage, language, musicsettings, powersettings, processespage, remap, screensaver, settings, systempage, timeset};
+use crate::streaming::{qobuzart, radiopage, streaming};
+use crate::wireless::{airplay, dlna, sonixlink, wifisettings, wifitransfer, wireless};
+use sonix_system::audio::usbdac;
+use sonix_system::bluetooth::btreceiver;
+use sonix_system::core::lang::{self, tr, Table};
+use sonix_system::device::power;
+use sonix_system::device::system::Key;
 use sonix_system::device::{system::storage, usb};
 use sonix_system::log_err;
+use sonix_system::net::wifitransfer as transfer_server;
 use std::collections::VecDeque;
+use std::ptr;
 use std::sync::Mutex;
 
 /// The screen and the chrome's measures, as main.c sets them.
@@ -343,6 +362,352 @@ fn modal_init(cfg: &GuiConfig) {
     MODAL_BAR.set(Some(bar));
 }
 
+// ---------------------------------------------------------------------------
+// Notifications from the button threads
+// ---------------------------------------------------------------------------
+
+fn key_on_ui(key: Key) {
+    // The side keys act on the local transport, and there are states in
+    // which that transport is not what the device is doing: a press would
+    // start a local track underneath, which is worse than nothing.
+    if usbdac::is_active() || transfer_server::running() {
+        return;
+    }
+    // The same while the metronome holds the output.
+    if metronomepage::key(key) {
+        return;
+    }
+    // Receiver mode is the one exception: the music is on the phone at the
+    // other end, so the key goes there over AVRCP -- what a pair of
+    // headphones does with its own buttons, and this device is the
+    // headphones now.
+    let sent = match key {
+        Key::PlayPause => btreceiver::key(btreceiver::Key::PlayPause),
+        Key::Next => btreceiver::key(btreceiver::Key::Next),
+        Key::Prev => btreceiver::key(btreceiver::Key::Prev),
+        // AVRCP has no "seek by": in receiver mode a held key does nothing
+        // rather than rewind a local track underneath.
+        Key::StepBack | Key::StepBackEnd => btreceiver::is_active(),
+    };
+    if sent {
+        return;
+    }
+    // This is where a hardware key reaches the player.
+    match key {
+        Key::PlayPause => player::key_play_pause(),
+        Key::Next => player::key_next(),
+        Key::Prev => player::key_prev(),
+        Key::StepBack => player::key_step_back(),
+        Key::StepBackEnd => player::key_step_back_end(),
+    }
+}
+
+/// From the key threads and the AVRCP reader: across the bridge, because the
+/// player's progress timer (the one that advances the queue) lives on the
+/// timer list the UI thread walks unlocked.
+pub fn notify_key(key: Key) {
+    post(move || key_on_ui(key));
+}
+
+/// From the AVRCP reader and btvolume when the headphones move the level
+/// themselves, so across the bridge like the key.
+pub fn notify_volume(percent: i32) {
+    post(move || {
+        volume_overlay::show(percent);
+        topbar::refresh_volume(percent);
+    });
+}
+
+pub fn notify_power_menu() {
+    post(powermenu::show);
+}
+
+// ---------------------------------------------------------------------------
+// Re-labelling the screen on a language change (lang.c's relabel_everything,
+// handed to lang as a hook). Each text on screen is looked up by value in the
+// table being left and replaced by the same key's text in the new one; what
+// is not a translation (a title, a count) is left alone.
+// ---------------------------------------------------------------------------
+
+fn relabel_tree(obj: Obj, from: &Table, to: &Table) {
+    let raw = obj.raw();
+    unsafe {
+        // A roller is not a label: its options are one string it parses into
+        // rows, keyed whole in the source. Translated at once, with the
+        // selection put back (set_options resets it); never descended into.
+        if obj.check_type(&raw const lv_roller_class) {
+            let options = lv::from_cstr(lv_roller_get_options(raw));
+            if !options.is_empty() {
+                let now = Table::convert(from, to, &options);
+                if now != options {
+                    let selected = obj.get_roller_selected();
+                    // A bitfield in the private struct, as in the C.
+                    let mode = (*raw.cast::<lv_roller_t>()).mode();
+                    obj.roller_options(now, mode as _);
+                    obj.roller_selected(selected, false);
+                }
+            }
+            return;
+        }
+        // A text field's placeholder is a string inside the widget, not a
+        // child. The typed text is somebody's input and is never touched, so
+        // no descending either.
+        if obj.check_type(&raw const lv_textarea_class) {
+            let hint = lv_textarea_get_placeholder_text(raw);
+            if !hint.is_null() {
+                let hint = lv::from_cstr(hint);
+                if !hint.is_empty() {
+                    let now = Table::convert(from, to, &hint);
+                    if now != hint {
+                        obj.ta_placeholder(now);
+                    }
+                }
+            }
+            return;
+        }
+        if obj.is_label() {
+            // A dotted label hands back its shortened text, which matches
+            // nothing; set_text(NULL) puts the characters back first.
+            if lv_label_get_long_mode(raw) == LV_LABEL_LONG_MODE_DOTS {
+                lv_label_set_text(raw, ptr::null());
+            }
+            let text = obj.get_text();
+            if !text.is_empty() {
+                let now = Table::convert(from, to, &text);
+                if now != text {
+                    obj.text(now);
+                }
+            }
+        }
+    }
+    for c in obj.children() {
+        relabel_tree(c, from, to);
+    }
+}
+
+/// Every screen, the top, system and bottom layers included: the top bar,
+/// the quick panel, the pop-overs and the toasts live there.
+fn relabel_everything(from: &Table, to: &Table) {
+    for s in lv::all_screens() {
+        relabel_tree(s, from, to);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gui_init
+// ---------------------------------------------------------------------------
+
+/// Builds the whole interface, every page in the order the pages need each
+/// other, and opens the main menu (or the first-boot questions). Once, on the
+/// UI thread, after the fonts and a display.
+pub fn init(cfg: &GuiConfig) {
+    // Colours first: every screen below styles itself from the palette.
+    theme::init();
+
+    // The player sheet is parked off the right edge of the top layer, which
+    // makes that layer scrollable unless told otherwise -- and then a
+    // sideways drag scrolls the whole layer, status bar and back button with
+    // it.
+    let top = lv::layer_top();
+    top.scrollable(false);
+    top.scrollbar_mode(LV_SCROLLBAR_MODE_OFF);
+
+    screens::create_all();
+    if screens::PLAYER.get().is_none() {
+        screens::PLAYER.set(Some(Obj::new_obj(top))); // a sheet, not a page
+    }
+
+    // The persistent top bar, and the back button that hides on the main page.
+    topbar::init(cfg);
+    switcher::back_btn_init(cfg);
+
+    // Before the settings pages: the display page draws its screensaver
+    // switch from what this has read from the config.
+    screensaver::init(cfg);
+    // The rounded corners, above everything, the screensaver included.
+    corners::init(cfg);
+
+    main_menu::init(cfg);
+    music::init(cfg);
+    coverflow::init(cfg);
+
+    // Wireless: the radio pages first, so the section's tiles and the control
+    // centre's long presses have somewhere to point.
+    wifisettings::init(cfg);
+    wifitransfer::init(cfg); // after wifisettings: its "no Wi-Fi" row points there
+    airplay::init(cfg); // likewise
+    dlna::init(cfg); // likewise
+    sonixlink::init(cfg); // likewise
+    airpodspage::init(cfg); // before btaudio: its AirPods row points here
+    btaudio::init(cfg); // before btsettings: its gear points here
+    btreceiverpage::init(cfg); // likewise, the button beside the gear
+    btsettings::init(cfg);
+    wireless::init(cfg);
+
+    // Radio before the section, so its tile has somewhere to point.
+    radiopage::init(cfg);
+    dacpage::init(cfg);
+    // After dacpage: the More section points at its pages.
+    gearboyplay::init(cfg); // before the list: one of its rows leads here
+    gearboysettings::init(cfg); // before the page: its gear opens this
+    gearboypage::init(cfg);
+    flappybird::init(cfg);
+    metronomepage::init(cfg);
+    // Before morepage: the books tile opens the shelf, the shelf the reader.
+    ebookreader::init(cfg);
+    ebookmarkspage::init(cfg); // before ebookpage: its corner button opens it
+    ebooksettings::init(cfg); // likewise, the other corner button
+    ebookpage::init(cfg);
+    morepage::init(cfg);
+    textview::init(cfg); // before filespage: a text file tapped there opens here
+    imageview::init(cfg); // likewise, a picture
+    filespage::init(cfg);
+    // The streamed artwork's cache on the card, before the services' pages.
+    qobuzart::init(cfg);
+    streaming::init(cfg);
+
+    player::init(cfg);
+    browser::init(cfg);
+
+    // remap and the control centre's order page before settings: their rows
+    // carry the screens, which have to exist already.
+    remap::init(cfg);
+    ccsettings::init(cfg);
+    kblayoutpage::init(cfg); // the keyboard-language row on the same page
+    settings::init(cfg);
+    devoptions::init(cfg);
+    processespage::init(cfg); // what the devoptions entry opens
+    // After devoptions: the system entry opens the page that can unlock it.
+    systempage::init(cfg);
+    // appearance::init builds the boot-logo page its row carries first.
+    appearance::init(cfg);
+    language::init(cfg);
+    libraryscan::init(cfg);
+    msebsettings::init(cfg); // before musicsettings: the MSEB page hangs its gear off it
+    eqsettings::init(cfg); // and the equalizer page its own
+    peqsettings::init(cfg); // the parametric page's preset screen
+    peqautoeq::init(cfg); // the AutoEq search on that page
+    // Also builds the artist exceptions, Last.fm, EQ and PEQ pages.
+    musicsettings::init(cfg);
+    search::init(cfg);
+    medialist::init(cfg);
+    playlistpage::init(cfg);
+    audiobookextras::init(cfg); // the bookmarks and summary pages
+    audiobooks::init(cfg);
+    chapters::init(cfg);
+    lyricsearch::init(cfg);
+    trackmenu::init(cfg);
+
+    // The leftward swipe that pulls the player in works on the browsing
+    // pages, NOT on the settings pages nor the queue, where a stray drag
+    // would yank the player over what is being adjusted or read. The details
+    // page is absent on purpose: it is reached FROM the player.
+    for s in [
+        &screens::MAIN_MENU,
+        &screens::MUSIC,
+        &screens::BROWSER,
+        &screens::MEDIALIST,
+        &screens::MEDIALIST_TRACKS,
+        &screens::MEDIALIST_ALBUMS,
+        &screens::AUDIOBOOKS,
+        &screens::WIRELESS,
+        &screens::STREAMING,
+        &screens::RADIOPAGE,
+        &screens::RADIOLIST,
+        &screens::RADIOSEARCH,
+        &screens::MOREPAGE,
+    ] {
+        if let Some(o) = s.get() {
+            player::sheet_attach_drag(o, true);
+        }
+    }
+
+    // The rightward swipe back works everywhere a page can go back from,
+    // settings and queue included. The scan pages stay out -- their only
+    // exits are their own buttons -- and the handler skips the main menu.
+    for s in [
+        &screens::MAIN_MENU,
+        &screens::MUSIC,
+        &screens::BROWSER,
+        &screens::SETTINGS,
+        &screens::DEVOPTIONS,
+        &screens::PROCESSESPAGE,
+        &screens::MUSICSETTINGS,
+        &screens::POWERSETTINGS,
+        &screens::APPEARANCE,
+        &screens::LANGUAGE,
+        &screens::MEDIALIST,
+        &screens::MEDIALIST_TRACKS,
+        &screens::MEDIALIST_ALBUMS,
+        &screens::AUDIOBOOKS,
+        &screens::AUDIOBOOKSETTINGS,
+        &screens::QUEUE,
+        &screens::CHAPTERS,
+        &screens::DETAILS,
+        &screens::AUDIOBOOKCONTROLS,
+        &screens::LYRICSEARCH,
+        &screens::WIRELESS,
+        &screens::WIFISETTINGS,
+        &screens::BTSETTINGS,
+        &screens::BTAUDIO,
+        &screens::AIRPODSPAGE,
+        &screens::AIRPLAY,
+        &screens::STREAMING,
+        &screens::RADIOPAGE,
+        &screens::RADIOLIST,
+        &screens::RADIOSEARCH,
+        &screens::DLNA,
+        &screens::SONIXLINK,
+        &screens::MOREPAGE,
+        &screens::GEARBOYPAGE,
+        &screens::METRONOMEPAGE,
+    ] {
+        switcher::attach_back_gesture(s.get());
+    }
+
+    quickpanel::init(cfg); // above the pages, under the popover and power menu
+    popover::init(); // its veil must sit above the other top-layer chrome
+    powersettings::init(cfg);
+    confirm::init(cfg);
+    toast::init(cfg);
+    lowbattery::init(cfg);
+
+    // The screensaver is drawn both when the panel goes dark (so the wake
+    // opens on it) and when it lights up; and the player tells it to let go
+    // of the artwork before freeing it, since a track can change behind a
+    // blanked panel.
+    power::set_wake_hook(Some(screensaver::prepare));
+    player::set_cover_release_cb(Some(screensaver::release_artwork));
+
+    // The notice card, the bridge's drain timer and the modal.
+    init_core(cfg);
+
+    // The volume HUD and the power menu, above every page.
+    volume_overlay::init(cfg);
+    powermenu::init(cfg);
+
+    // On a first boot the clock panel comes up over everything: nothing the
+    // player timestamps can be trusted until it knows the time.
+    timeset::init(cfg);
+    // Two questions on a player that has never run, language first, so the
+    // clock is asked in a language just chosen. Confirming the language
+    // brings the clock (via the Wi-Fi step) up itself.
+    welcome::init(cfg);
+    setupwifi::init(cfg); // the step between the language and the clock
+
+    lang::set_relabel_hook(relabel_everything);
+
+    if language::needed() {
+        welcome::show_first_boot();
+    } else if timeset::needed() {
+        timeset::show();
+    }
+
+    if let Some(m) = screens::MAIN_MENU.get() {
+        switcher::switch_screen(m);
+    }
+}
+
 /// The notice card, the bridge and the modal. Part of gui_init in C; the
 /// pages are built around it.
 pub fn init_core(cfg: &GuiConfig) {
@@ -368,4 +733,59 @@ pub fn init_core(cfg: &GuiConfig) {
 
     post_init();
     modal_init(cfg);
+}
+
+#[cfg(test)]
+mod init_tests {
+    use super::*;
+    use crate::testutil::{with_lvgl, H, W};
+
+    /// gui_init end to end: every page built in the C order, without a card,
+    /// then a few passes of the timers with a key and a notice through the
+    /// bridge, as the button threads would send them.
+    #[test]
+    fn gui_init_builds_every_page() {
+        with_lvgl(|| {
+            let cfg = GuiConfig { screen_width: W, screen_height: H, padding: 15, top_bar_height: 44, sd_root_path: String::new() };
+            init(&cfg);
+            for s in [&screens::MAIN_MENU, &screens::PLAYER, &screens::SETTINGS, &screens::MUSICSETTINGS, &screens::STREAMING, &screens::MOREPAGE] {
+                assert!(s.get().is_some_and(|o| o.child_count() > 0), "a page was left empty");
+            }
+            assert!(crate::audio::eqpage::screen().is_some() && crate::audio::peqpage::screen().is_some());
+            std::thread::spawn(|| {
+                notify_volume(30);
+                notify_popup("sd_card_missing");
+            })
+            .join()
+            .unwrap();
+            for _ in 0..5 {
+                post_service();
+                lv::tick_inc(40);
+                lv::timer_handler();
+            }
+            assert!(POPUP_VEIL.get().is_some_and(|v| !v.is_hidden()));
+        });
+    }
+
+    #[test]
+    fn relabel_follows_the_language() {
+        with_lvgl(|| {
+            let from = Table::parse("music = Music\nmonths = Jan\\nFeb\n");
+            let to = Table::parse("music = Musik\nmonths = Jän\\nFeb\n");
+            let scr = Obj::screen();
+            let l = Obj::label(scr);
+            l.text("Music");
+            let other = Obj::label(scr);
+            other.text("Some Track");
+            let ta = Obj::textarea(scr);
+            ta.ta_placeholder("Music");
+            ta.ta_text("Music");
+            relabel_tree(scr, &from, &to);
+            assert_eq!(l.get_text(), "Musik");
+            assert_eq!(other.get_text(), "Some Track");
+            assert_eq!(unsafe { lv::from_cstr(lv_textarea_get_placeholder_text(ta.raw())) }, "Musik");
+            assert_eq!(ta.ta_get_text(), "Music"); // typed text is never touched
+            scr.delete();
+        });
+    }
 }
