@@ -123,6 +123,11 @@ pub const fn eviocgrab() -> u32 {
     ioc(IOC_WRITE, b'E', 0x90, std::mem::size_of::<i32>() as u32)
 }
 
+/// Which clock stamps the node's events (an int: CLOCK_MONOTONIC...).
+pub const fn eviocsclockid() -> u32 {
+    ioc(IOC_WRITE, b'E', 0xa0, std::mem::size_of::<i32>() as u32)
+}
+
 pub const EV_SYN: u16 = 0;
 pub const EV_KEY: u16 = 1;
 pub const EV_ABS: u16 = 3;

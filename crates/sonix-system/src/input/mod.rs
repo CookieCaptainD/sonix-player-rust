@@ -1,6 +1,6 @@
-//! `src/system/input`.
+﻿//! `src/system/input`.
 
-pub mod hookclicks;
+pub mod handler;
 pub mod jpdict;
 mod jpdict_data;
 pub mod kana;

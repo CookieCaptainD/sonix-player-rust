@@ -292,8 +292,10 @@ pub fn key_prev() {
     update_progress();
 }
 
-/// A held key rewinds: one step per repeat, the music heard in between.
-pub fn key_step_back() {
+/// A remote's play/pause key held: one step of HOLD_STEP_SECONDS per
+/// repeat, the music heard in between (a paused track plays for it).
+/// `was_playing`: what it did before the hold, read by the input handler.
+pub fn key_seek(forward: bool, was_playing: bool) {
     if radio::is_active() {
         return;
     }
@@ -301,23 +303,80 @@ pub fn key_step_back() {
     if state.live || state.progress_total_secs <= 0.0 {
         return;
     }
-    if !STEP_BACK_ACTIVE.replace(true) {
-        STEP_BACK_WAS_PAUSED.set(audio::status() != audio::Status::Playing);
+    if !HOLD_SEEK_ACTIVE.replace(true) {
+        HOLD_SEEK_WAS_PAUSED.set(!was_playing);
     }
-    audiobook_seek_by(-(step_back_seconds() as f64), &state);
+    let step = sonix_system::input::handler::HOLD_STEP_SECONDS;
+    audiobook_seek_by(if forward { step } else { -step }, &state);
     if audio::status() == audio::Status::Paused {
         apply_playback_status(device_state::toggle_play_pause());
     }
     update_progress();
 }
 
-/// Paused before the rewind: paused again where it reached.
-pub fn key_step_back_end() {
-    let pause_again = STEP_BACK_ACTIVE.replace(false) && STEP_BACK_WAS_PAUSED.replace(false);
+/// Paused before the hold: paused again where it reached.
+pub fn key_seek_end() {
+    let pause_again = HOLD_SEEK_ACTIVE.replace(false) && HOLD_SEEK_WAS_PAUSED.replace(false);
     if pause_again && audio::status() == audio::Status::Playing {
         apply_playback_status(device_state::toggle_play_pause());
         update_progress();
     }
+}
+
+/// Starts part `index` of the folder book from its start, the book's parts
+/// the queue (as the chapters page does).
+fn play_book_part(index: usize) {
+    let count = audiobook::part_count();
+    let paths: Vec<String> = (0..count).map_while(|i| audiobook::part(i).map(|(_, p)| p)).collect();
+    if index < count && paths.len() == count {
+        device_state::play_list_ordered(&paths, index);
+        refresh_now_playing();
+    }
+}
+
+fn book_seek_to(target: f64, state: &device_state::State) {
+    audiobook_seek_by(target - state.progress_current_secs, state);
+    refresh_now_playing();
+}
+
+/// Two clicks of a remote's play/pause: in a book the next chapter (at
+/// most five minutes on), anywhere else the next track.
+pub fn key_chapter_next() {
+    if !AUDIOBOOK_MODE.get() || radio::is_active() || dlna::owns_playback() {
+        return key_next();
+    }
+    let state = device_state::get();
+    let length = if state.progress_total_secs > 0.0 { state.progress_total_secs } else { CURRENT_TOTAL_LENGTH.get() };
+    match audiobook::chapter_jump_next(state.progress_current_secs, &audiobook::chapter_starts(), length, audiobook::has_next_part()) {
+        Some(audiobook::ChapterJump::Seek(t)) => book_seek_to(t, &state),
+        Some(audiobook::ChapterJump::NextPart) => {
+            if let Some(i) = audiobook::part_current() {
+                play_book_part(i + 1);
+            }
+        }
+        Some(audiobook::ChapterJump::PrevPart) | None => {}
+    }
+    update_progress();
+}
+
+/// Three clicks: in a book the chapter's start, in its first three seconds
+/// the previous chapter (at most five minutes back); anywhere else the
+/// track's start or, in its first three seconds, the previous track.
+pub fn key_chapter_prev() {
+    if !AUDIOBOOK_MODE.get() || radio::is_active() || dlna::owns_playback() {
+        return key_prev();
+    }
+    let state = device_state::get();
+    match audiobook::chapter_jump_prev(state.progress_current_secs, &audiobook::chapter_starts(), audiobook::has_prev_part()) {
+        audiobook::ChapterJump::Seek(t) => book_seek_to(t, &state),
+        audiobook::ChapterJump::PrevPart => {
+            if let Some(i) = audiobook::part_current() {
+                play_book_part(i.saturating_sub(1));
+            }
+        }
+        audiobook::ChapterJump::NextPart => {}
+    }
+    update_progress();
 }
 
 /// The book's menu, the episodes on a podcast, the track menu otherwise.

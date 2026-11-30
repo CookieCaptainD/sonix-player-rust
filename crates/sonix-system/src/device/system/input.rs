@@ -1,17 +1,33 @@
-//! The physical buttons, the headphone cable remote, and media remotes over
-//! Bluetooth (AVRCP) or USB. One thread per input node; the device sends no
-//! kernel autorepeat, so held keys repeat here, the power key's long press
-//! is timed here, and next/previous held become a seek.
+//! The central input handler: the physical buttons, the touch panel's wake
+//! taps, the headphone cable remote, and media remotes over USB-C or
+//! Bluetooth (AVRCP).
+//!
+//! One reader thread per input node does nothing but read: it stamps each
+//! event with its source and hands it to the ONE handler thread, which owns
+//! every bit of key state -- the case buttons' repeats, long presses, double
+//! clicks and combinations, the remotes' play/pause gestures
+//! ([`crate::input::handler::Gestures`]) -- and acts. The device sends no
+//! kernel autorepeat, so held keys repeat here, the power key's long press is
+//! timed here, and next/previous held become a seek.
+//!
+//! A reader that loses its node (a read error: the driver went away across a
+//! suspend, the remote was unplugged) reports it and opens the node again --
+//! the built-in buttons by their driver's name, wherever the node is now; the
+//! cable remote and the media remotes are found again by the scanner. Nothing
+//! ends on an interrupted read. Events are stamped by CLOCK_MONOTONIC (the
+//! clock the handler times with, which a clock set after a wake does not
+//! move), or by the arrival time where the kernel will not.
 
 use super::{hooks, Key};
-use crate::device::linuxio::{self, InputEvent, EV_KEY, KEY_POWER};
+use crate::device::linuxio::{self, InputEvent as RawEvent, EV_KEY, KEY_POWER};
 use crate::device::{power, screenshot, sysinfo};
-use crate::input::hookclicks::{HookClicks, HookGesture};
+use crate::input::handler::{left, reached, timeval_from_ms, Gesture, Gestures, InputEvent, InputEventSource};
 use crate::input::keymap::{Action, Button, KEYMAP};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::*};
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::*};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Mutex;
+use std::time::Duration;
 
 const KEY_VOLUMEDOWN: u16 = 114;
 const KEY_VOLUMEUP: u16 = 115;
@@ -38,34 +54,44 @@ const DOUBLE_CLICK_MS: u32 = 350;
 const SEEK_HOLD_MS: u32 = 500;
 const SEEK_REPEAT_MS: u32 = 250;
 const SEEK_STEP_SECONDS: f64 = 5.0;
-/// The centre button held: what the driver reports instead of play/pause.
-const HEADSET_REWIND_KEY: u16 = KEY_FASTFORWARD;
-const HEADSET_REWIND_PLAY_MS: u32 = 850;
+/// The centre button held: what sa_earpods_adc reports instead of
+/// play/pause (press and release; no KEY_PLAYPAUSE for it).
+const HEADSET_HOLD_KEY: u16 = KEY_FASTFORWARD;
 const BT_INPUT_SCAN_MS: u64 = 2000;
 const USB_INPUT_SCAN_MS: u64 = 3000;
 const BT_INPUT_MAX: usize = 4;
 const BT_REMOTE_KEYS: [u16; 9] = [KEY_PLAYPAUSE, KEY_PLAYCD, KEY_PLAY, KEY_PAUSECD, KEY_PAUSE, KEY_STOPCD, KEY_STOP, KEY_NEXTSONG, KEY_PREVIOUSSONG];
+/// A lost built-in node is looked for this often, later less often.
+const REOPEN_FAST_MS: u64 = 500;
+const REOPEN_FAST_TRIES: u32 = 20;
+const REOPEN_SLOW_MS: u64 = 5000;
 
 pub const VOLUME_STEP_MIN: i32 = 1;
 pub const VOLUME_STEP_MAX: i32 = 5;
 
+/// CLOCK_MONOTONIC in milliseconds, wrapping: the clock the event times are
+/// on (EVIOCSCLOCKID), so both can be compared.
 fn now_ms() -> u32 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u32
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as i64).wrapping_mul(1000).wrapping_add(ts.tv_nsec as i64 / 1_000_000) as u32
 }
 
-fn reached(now: u32, due: u32) -> bool {
-    now.wrapping_sub(due) as i32 >= 0
-}
-
-fn left(now: u32, due: u32) -> i32 {
-    (due.wrapping_sub(now) as i32).max(0)
+fn min_timeout(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 fn key(k: Key) {
     if let Some(f) = hooks().key {
         f(k);
     }
+}
+
+fn was_playing() -> bool {
+    crate::playback::device_state::get().status == crate::audio::player::Status::Playing
 }
 
 // ---------------------------------------------------------------------------
@@ -195,7 +221,7 @@ fn combo_release(code: u16) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// the side buttons, as held
+// the side buttons (and the cable remote's other keys), as held
 // ---------------------------------------------------------------------------
 
 /// The R3 Pro II reports the media keys swapped (the stock firmware too).
@@ -214,15 +240,48 @@ fn button_for_code(code: u16) -> Option<Button> {
     }
 }
 
-/// Per thread: the second click of a double click does the double action.
+/// One built-in node (or the cable remote's keys other than play/pause): the
+/// state the node's thread kept in locals before the handler was central.
+/// Its timing reads the handler's clock at arrival, as it always did.
 struct Node {
     name: String,
     headset: bool,
+    /// The second click of a double click does the double action.
     override_button: Option<Button>,
     override_action: Action,
+    held: Option<u16>,
+    held_since: u32,
+    next_repeat: u32,
+    long_press_done: bool,
+    /// Next/previous act on release, so a hold can be a seek instead.
+    deferred: bool,
+    seeked: bool,
+    dbl_first: bool,
+    dbl_code: Option<u16>,
+    dbl_until: u32,
+    held_repeated: bool,
 }
 
 impl Node {
+    fn new(name: String, headset: bool) -> Node {
+        Node {
+            name,
+            headset,
+            override_button: None,
+            override_action: Action::None,
+            held: None,
+            held_since: 0,
+            next_repeat: 0,
+            long_press_done: false,
+            deferred: false,
+            seeked: false,
+            dbl_first: false,
+            dbl_code: None,
+            dbl_until: 0,
+            held_repeated: false,
+        }
+    }
+
     fn action(&self, b: Option<Button>) -> Action {
         match b {
             Some(b) if Some(b) == self.override_button => self.override_action,
@@ -335,14 +394,146 @@ impl Node {
             }
         }
     }
-}
 
-fn run_hook_gesture(h: &mut HookClicks) {
-    match h.take() {
-        Some(HookGesture::PlayPause) => key(Key::PlayPause),
-        Some(HookGesture::Next) => key(Key::Next),
-        Some(HookGesture::Prev) => key(Key::Prev),
-        None => {}
+    /// A key that is not this node's to time any more (the cable remote's
+    /// play/pause went to the gesture engine): what the press of another
+    /// key did to the held one before.
+    fn forget_held(&mut self) {
+        self.held = None;
+        self.long_press_done = false;
+        self.deferred = false;
+        self.seeked = false;
+        self.held_repeated = false;
+        self.dbl_first = false;
+        self.override_button = None;
+    }
+
+    /// Milliseconds until [`tick`](Self::tick) has something to do.
+    fn timeout(&self, now: u32) -> Option<u32> {
+        let mut t = None;
+        if self.repeats_held(self.held) {
+            t = Some(left(now, self.next_repeat));
+        } else if self.held == Some(KEY_POWER) && !self.long_press_done {
+            t = Some(left(now, self.held_since.wrapping_add(POWER_LONG_PRESS_MS)));
+        }
+        min_timeout(t, self.dbl_code.map(|_| left(now, self.dbl_until)))
+    }
+
+    /// The timed part: a double click that did not come, a repeat, the power
+    /// key's long press. Everything is guarded by its deadline, so it may run
+    /// on any wake of the handler.
+    fn tick(&mut self, now: u32) {
+        if let Some(code) = self.dbl_code.filter(|_| reached(now, self.dbl_until)) {
+            self.dbl_code = None;
+            self.run_mapped(button_for_code(code));
+        }
+        // A combination completed later on the other node.
+        let suppressed = combo_active();
+        if self.repeats_held(self.held) {
+            if !reached(now, self.next_repeat) {
+                return;
+            }
+            let seeking = self.seeks_held(self.held);
+            if !suppressed {
+                self.repeat_held(self.held.unwrap());
+            }
+            if seeking {
+                self.seeked = true;
+            }
+            self.held_repeated = true;
+            self.next_repeat = now.wrapping_add(if seeking { SEEK_REPEAT_MS } else { VOLUME_REPEAT_PERIOD_MS });
+        } else if self.held == Some(KEY_POWER) && !self.long_press_done && reached(now, self.held_since.wrapping_add(POWER_LONG_PRESS_MS)) {
+            self.long_press_done = true;
+            if !suppressed {
+                crate::log_info!("input: power held, opening the power menu");
+                power::notify_activity();
+                if let Some(f) = hooks().power_menu {
+                    f();
+                }
+            }
+        }
+    }
+
+    /// A key event (already logged by the caller).
+    fn on_key(&mut self, code: u16, value: i32) {
+        // Locked: the case buttons do nothing in the dark, but volume down
+        // still counts towards the combination that unlocks them.
+        if !self.headset && button_for_code(code).is_some() && keys_locked() && (value != 0 || Some(code) != self.held) {
+            if code == KEY_VOLUMEDOWN {
+                if value == 1 {
+                    combo_press(code);
+                } else if value == 0 {
+                    combo_release(code);
+                }
+            }
+            return;
+        }
+        if value == 1 {
+            self.press(code);
+        } else if value == 0 {
+            self.release(code);
+        }
+    }
+
+    fn press(&mut self, code: u16) {
+        power::notify_activity();
+        let is_combo = !self.headset && combo_press(code);
+        if self.seeked {
+            crate::playback::device_state::scrub_commit();
+        }
+        let mut second_click = false;
+        if let Some(c) = self.dbl_code.take() {
+            if code == c && !is_combo {
+                second_click = true;
+            } else {
+                self.run_mapped(button_for_code(c));
+            }
+        }
+        self.override_button = None;
+        if second_click {
+            self.override_button = button_for_code(code);
+            self.override_action = KEYMAP.double_action();
+        }
+        self.held = Some(code);
+        self.held_since = now_ms();
+        let seeks = self.seeks_held(self.held);
+        self.next_repeat = self.held_since.wrapping_add(if seeks { SEEK_HOLD_MS } else { VOLUME_REPEAT_DELAY_MS });
+        self.long_press_done = false;
+        self.deferred = false;
+        self.seeked = false;
+        self.held_repeated = false;
+        self.dbl_first = !second_click && !is_combo && self.is_double_button(code);
+        if is_combo {
+            self.held = None;
+            return;
+        }
+        if self.dbl_first || seeks || (!self.headset && code == KEY_VOLUMEDOWN && key_lock_gesture_armed()) {
+            self.deferred = true;
+        } else if code != KEY_POWER {
+            self.handle_press(code);
+        }
+    }
+
+    fn release(&mut self, code: u16) {
+        let is_combo = !self.headset && combo_release(code);
+        if code == KEY_POWER && !self.long_press_done && !is_combo {
+            power::notify_power_button();
+        }
+        if Some(code) != self.held {
+            return;
+        }
+        if self.dbl_first {
+            if !self.held_repeated && !is_combo {
+                self.dbl_code = Some(code);
+                self.dbl_until = now_ms().wrapping_add(DOUBLE_CLICK_MS);
+            }
+        } else if self.deferred && !self.seeked && !self.held_repeated && !is_combo {
+            self.run_mapped(button_for_code(code));
+        }
+        if self.seeked {
+            crate::playback::device_state::scrub_commit();
+        }
+        self.forget_held();
     }
 }
 
@@ -365,381 +556,9 @@ fn log_key_event(node: &str, ev: &InputEvent) {
     );
 }
 
-fn poll_in(fd: RawFd, timeout: i32) -> i32 {
-    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    unsafe { libc::poll(&mut p, 1, timeout) }
-}
-
-fn read_event(fd: RawFd) -> Option<InputEvent> {
-    let mut ev = InputEvent::default();
-    let size = std::mem::size_of::<InputEvent>();
-    (unsafe { libc::read(fd, (&mut ev as *mut InputEvent).cast(), size) } == size as isize).then_some(ev)
-}
-
-fn open_node(path: &str, nonblock: bool) -> Option<OwnedFd> {
-    let c = std::ffi::CString::new(path).ok()?;
-    let flags = libc::O_RDONLY | libc::O_CLOEXEC | if nonblock { libc::O_NONBLOCK } else { 0 };
-    let fd = unsafe { libc::open(c.as_ptr(), flags) };
-    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-/// The cable remote's centre button held: a step back, play a while, again.
-#[derive(Default)]
-struct Rewind {
-    active: bool,
-    next_step: u32,
-}
-
-impl Rewind {
-    fn step(&mut self, now: u32) {
-        key(Key::StepBack);
-        self.next_step = now.wrapping_add(HEADSET_REWIND_PLAY_MS);
-    }
-
-    fn start(&mut self, node: &str, now: u32) {
-        if !self.active {
-            crate::log_info!("input: {node} centre button held, rewinding");
-            self.active = true;
-        }
-        self.step(now);
-    }
-
-    fn timeout(&self, now: u32) -> Option<i32> {
-        self.active.then(|| left(now, self.next_step))
-    }
-
-    fn tick(&mut self, now: u32) {
-        if self.active && reached(now, self.next_step) {
-            self.step(now);
-        }
-    }
-
-    fn stop(&mut self, node: &str) {
-        if std::mem::replace(&mut self.active, false) {
-            crate::log_info!("input: {node} rewind ends");
-            key(Key::StepBackEnd);
-        }
-    }
-}
-
-fn min_timeout(a: i32, b: Option<i32>) -> i32 {
-    match b {
-        Some(b) if a < 0 || b < a => b,
-        _ => a,
-    }
-}
-
-fn scrub_commit() {
-    crate::playback::device_state::scrub_commit();
-}
-
-fn input_thread(node: String, headset: bool, fd: OwnedFd) {
-    let raw = fd.as_raw_fd();
-    let mut n = Node { name: node.clone(), headset, override_button: None, override_action: Action::None };
-    let mut held: Option<u16> = None;
-    let mut held_since = 0u32;
-    let mut next_repeat = 0u32;
-    let mut long_press_done = false;
-    // Next/previous act on release, so a hold can be a seek instead.
-    let mut deferred = false;
-    let mut seeked = false;
-    let mut hook = HookClicks::default();
-    let mut rewind = Rewind::default();
-    let mut dbl_first = false;
-    let mut dbl_code: Option<u16> = None;
-    let mut dbl_until = 0u32;
-    let mut held_repeated = false;
-
-    loop {
-        let now = now_ms();
-        let mut timeout = -1;
-        if n.repeats_held(held) {
-            timeout = left(now, next_repeat);
-        } else if held == Some(KEY_POWER) && !long_press_done {
-            timeout = left(now, held_since.wrapping_add(POWER_LONG_PRESS_MS));
-        }
-        timeout = min_timeout(timeout, hook.timeout(now).map(|t| t as i32));
-        timeout = min_timeout(timeout, dbl_code.map(|_| left(now, dbl_until)));
-        timeout = min_timeout(timeout, rewind.timeout(now));
-
-        let ready = poll_in(raw, timeout);
-        if ready < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            break;
-        }
-        if ready == 0 {
-            let now = now_ms();
-            if hook.expired(now) {
-                run_hook_gesture(&mut hook);
-            }
-            rewind.tick(now);
-            if let Some(code) = dbl_code.filter(|_| reached(now, dbl_until)) {
-                dbl_code = None;
-                n.run_mapped(button_for_code(code));
-            }
-            // A combination completed later on the other node's thread.
-            let suppressed = combo_active();
-            if n.repeats_held(held) {
-                if !reached(now, next_repeat) {
-                    continue;
-                }
-                let seeking = n.seeks_held(held);
-                if !suppressed {
-                    n.repeat_held(held.unwrap());
-                }
-                if seeking {
-                    seeked = true;
-                }
-                held_repeated = true;
-                next_repeat = now.wrapping_add(if seeking { SEEK_REPEAT_MS } else { VOLUME_REPEAT_PERIOD_MS });
-            } else if held == Some(KEY_POWER) && !long_press_done && reached(now, held_since.wrapping_add(POWER_LONG_PRESS_MS)) {
-                long_press_done = true;
-                if !suppressed {
-                    crate::log_info!("input: power held, opening the power menu");
-                    power::notify_activity();
-                    if let Some(f) = hooks().power_menu {
-                        f();
-                    }
-                }
-            }
-            continue;
-        }
-
-        let Some(ev) = read_event(raw) else { break };
-        if ev.type_ != EV_KEY {
-            continue;
-        }
-        log_key_event(&node, &ev);
-
-        // A press with no release as the device wakes from `mem`.
-        if headset && power::headset_keys_settling() {
-            if ev.value == 1 {
-                crate::log_info!("input: {node} key {} ignored, the device is waking", ev.code);
-            }
-            continue;
-        }
-        if headset && ev.code == HEADSET_REWIND_KEY {
-            if ev.value == 1 {
-                power::notify_activity();
-                hook.cancel();
-                rewind.start(&node, now_ms());
-            } else if ev.value == 0 {
-                rewind.stop(&node);
-            }
-            continue;
-        }
-        // Locked: the case buttons do nothing in the dark, but volume down
-        // still counts towards the combination that unlocks them.
-        if !headset && button_for_code(ev.code).is_some() && keys_locked() && (ev.value != 0 || Some(ev.code) != held) {
-            if ev.code == KEY_VOLUMEDOWN {
-                if ev.value == 1 {
-                    combo_press(ev.code);
-                } else if ev.value == 0 {
-                    combo_release(ev.code);
-                }
-            }
-            continue;
-        }
-
-        if ev.value == 1 {
-            power::notify_activity();
-            rewind.stop(&node);
-            let is_combo = !headset && combo_press(ev.code);
-            if seeked {
-                scrub_commit();
-            }
-            let mut second_click = false;
-            if let Some(code) = dbl_code.take() {
-                if ev.code == code && !is_combo {
-                    second_click = true;
-                } else {
-                    n.run_mapped(button_for_code(code));
-                }
-            }
-            n.override_button = None;
-            if second_click {
-                n.override_button = button_for_code(ev.code);
-                n.override_action = KEYMAP.double_action();
-            }
-            held = Some(ev.code);
-            held_since = now_ms();
-            let seeks = n.seeks_held(held);
-            next_repeat = held_since.wrapping_add(if seeks { SEEK_HOLD_MS } else { VOLUME_REPEAT_DELAY_MS });
-            long_press_done = false;
-            deferred = false;
-            seeked = false;
-            held_repeated = false;
-            dbl_first = !second_click && !is_combo && n.is_double_button(ev.code);
-            if is_combo {
-                held = None;
-                continue;
-            }
-            if dbl_first || seeks || (!headset && ev.code == KEY_VOLUMEDOWN && key_lock_gesture_armed()) {
-                deferred = true;
-            } else if headset && ev.code == KEY_PLAYPAUSE {
-                hook.press(held_since);
-            } else if ev.code != KEY_POWER {
-                if ev.code == KEY_NEXTSONG || ev.code == KEY_PREVIOUSSONG {
-                    hook.cancel(); // the driver counted this one
-                } else {
-                    run_hook_gesture(&mut hook);
-                }
-                n.handle_press(ev.code);
-            }
-            continue;
-        }
-
-        if ev.value == 0 {
-            let is_combo = !headset && combo_release(ev.code);
-            if ev.code == KEY_POWER && !long_press_done && !is_combo {
-                power::notify_power_button();
-            }
-            if Some(ev.code) == held {
-                if dbl_first {
-                    if !held_repeated && !is_combo {
-                        dbl_code = Some(ev.code);
-                        dbl_until = now_ms().wrapping_add(DOUBLE_CLICK_MS);
-                    }
-                } else if deferred && !seeked && !held_repeated && !is_combo {
-                    n.run_mapped(button_for_code(ev.code));
-                }
-                if seeked {
-                    scrub_commit();
-                }
-                held = None;
-                long_press_done = false;
-                deferred = false;
-                seeked = false;
-                held_repeated = false;
-                dbl_first = false;
-                n.override_button = None;
-            }
-        }
-    }
-}
-
-fn spawn_input(node: &str, headset: bool, fd: Option<OwnedFd>) {
-    let fd = match fd.or_else(|| open_node(node, false)) {
-        Some(fd) => fd,
-        None => {
-            crate::log_err!("input: cannot open {node}: {}", std::io::Error::last_os_error());
-            return;
-        }
-    };
-    let node = node.to_string();
-    let _ = std::thread::Builder::new().name("input".into()).spawn(move || input_thread(node, headset, fd));
-}
-
-fn event_nodes() -> Vec<String> {
-    std::fs::read_dir("/dev/input")
-        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("event")).map(|n| format!("/dev/input/{n}")).collect())
-        .unwrap_or_default()
-}
-
-fn node_name(node: &str) -> Option<String> {
-    let fd = open_node(node, false)?;
-    let mut name = [0u8; 128];
-    (linuxio::ioctl_ptr(fd.as_raw_fd(), linuxio::eviocgname(127), name.as_mut_ptr()) >= 0).then(|| {
-        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-        String::from_utf8_lossy(&name[..end]).into_owned()
-    })
-}
-
-/// The button devices by their drivers' names, and the touch panel.
-fn start_builtin() {
-    const NAMES: [&str; 2] = ["md-gpio-keys", "jz adc keyboard"];
-    let touch = hooks().touch_device.and_then(|f| f());
-    let mut found = 0;
-    for node in event_nodes() {
-        let Some(name) = node_name(&node) else { continue };
-        if touch.as_deref() == Some(node.as_str()) {
-            continue;
-        }
-        if NAMES.contains(&name.as_str()) {
-            crate::log_info!("input: {node} is a built-in button device ({name})");
-            spawn_input(&node, false, None);
-            found += 1;
-        }
-    }
-    if found == 0 {
-        crate::log_err!("input: no button device by name; watching event0 and event2");
-        for n in ["/dev/input/event0", "/dev/input/event2"] {
-            if touch.as_deref() != Some(n) {
-                spawn_input(n, false, None);
-            }
-        }
-    }
-    spawn_input(touch.as_deref().unwrap_or("/dev/input/event1"), false, None);
-}
-
-/// sa_earpods_adc, matched by name prefix as the stock binary does.
-fn start_headset() {
-    for node in event_nodes() {
-        if let Some(name) = node_name(&node).filter(|n| n.starts_with("earpods_")) {
-            crate::log_info!("input: {node} is the headset remote ({name})");
-            spawn_input(&node, true, None);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // media remotes: Bluetooth (AVRCP, built by bluez) and USB (usbhid)
 // ---------------------------------------------------------------------------
-
-static CLAIMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-fn claim(node: &str) -> bool {
-    let mut c = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
-    if c.iter().any(|n| n == node) || c.len() >= BT_INPUT_MAX {
-        return false;
-    }
-    c.push(node.to_string());
-    true
-}
-
-fn release(node: &str) {
-    CLAIMED.lock().unwrap_or_else(|e| e.into_inner()).retain(|n| n != node);
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct InputId {
-    bustype: u16,
-    vendor: u16,
-    product: u16,
-    version: u16,
-}
-
-fn key_bits(fd: RawFd) -> Option<Vec<u8>> {
-    let mut bits = vec![0u8; linuxio::KEY_MAX / 8 + 1];
-    (linuxio::ioctl_ptr(fd, linuxio::eviocgbit(EV_KEY, bits.len() as u32), bits.as_mut_ptr()) >= 0).then_some(bits)
-}
-
-fn has_key(bits: &[u8], code: u16) -> bool {
-    bits.get(code as usize / 8).is_some_and(|b| b >> (code % 8) & 1 != 0)
-}
-
-/// The bus of a media remote (Bluetooth, uinput or USB), 0 otherwise.
-fn remote_bus(node: &str, usb_only: bool) -> u16 {
-    let Some(fd) = open_node(node, true) else { return 0 };
-    let mut id = InputId::default();
-    if linuxio::ioctl_ptr(fd.as_raw_fd(), linuxio::eviocgid(), &mut id) != 0 {
-        return 0;
-    }
-    let usb = id.bustype == BUS_USB;
-    if !(usb || (!usb_only && (id.bustype == BUS_BLUETOOTH || id.bustype == BUS_VIRTUAL))) {
-        return 0;
-    }
-    let Some(bits) = key_bits(fd.as_raw_fd()) else { return 0 };
-    let extra: &[u16] = if usb { &[KEY_VOLUMEUP, KEY_VOLUMEDOWN] } else { &[] };
-    if BT_REMOTE_KEYS.iter().chain(extra).any(|&k| has_key(&bits, k)) {
-        id.bustype
-    } else {
-        0
-    }
-}
 
 /// PLAY is a tap (the headphones never learn the state); PAUSE and STOP
 /// are orders. `usb`: bluez's registered player never hears these.
@@ -782,106 +601,586 @@ fn handle_remote_key(node: &str, code: u16, usb: bool) {
     }
 }
 
-fn run_remote_clicks(node: &str, h: &mut HookClicks, usb: bool) {
-    match h.take() {
-        Some(HookGesture::PlayPause) => handle_remote_key(node, KEY_PLAYPAUSE, usb),
-        Some(HookGesture::Next) => handle_remote_key(node, KEY_NEXTSONG, usb),
-        Some(HookGesture::Prev) => handle_remote_key(node, KEY_PREVIOUSSONG, usb),
-        None => {}
+/// A media remote's node: a USB volume key held repeats at the device keys'
+/// pace; everything else acts at once, except USB play/pause (gestures).
+struct Remote {
+    name: String,
+    usb: bool,
+    held: Option<u16>,
+    next_repeat: u32,
+}
+
+impl Remote {
+    fn timeout(&self, now: u32) -> Option<u32> {
+        self.held.map(|_| left(now, self.next_repeat))
+    }
+
+    fn tick(&mut self, now: u32) {
+        if let Some(code) = self.held.filter(|_| reached(now, self.next_repeat)) {
+            handle_remote_key(&self.name, code, self.usb);
+            self.next_repeat = now.wrapping_add(VOLUME_REPEAT_PERIOD_MS);
+        }
     }
 }
 
-fn remote_thread(node: String, usb: bool) {
-    let Some(fd) = open_node(&node, false) else {
-        release(&node);
-        return;
-    };
-    let raw = fd.as_raw_fd();
-    let name = node_name(&node).unwrap_or_else(|| "?".into());
-    let declared: Vec<String> = key_bits(raw).map(|b| BT_REMOTE_KEYS.iter().filter(|&&k| has_key(&b, k)).map(|k| k.to_string()).collect()).unwrap_or_default();
-    crate::log_info!("input: {node} is a {} remote ({name}), declared keys: {}", if usb { "USB" } else { "Bluetooth" }, if declared.is_empty() { "none".into() } else { declared.join(",") });
-    // A USB volume key held repeats at the device keys' pace.
-    let mut held: Option<u16> = None;
-    let mut next_repeat = 0u32;
-    let mut clicks = HookClicks::default();
+// ---------------------------------------------------------------------------
+// the handler thread
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// The case buttons and the touch panel.
+    Builtin,
+    Headset,
+    Usb,
+    Bluetooth,
+}
+
+impl Kind {
+    fn source(self) -> InputEventSource {
+        match self {
+            Kind::Builtin => InputEventSource::Gpio,
+            Kind::Headset => InputEventSource::Headset,
+            Kind::Usb => InputEventSource::UsbC,
+            Kind::Bluetooth => InputEventSource::Bluetooth,
+        }
+    }
+}
+
+enum Msg {
+    /// The node is open (again): its state starts fresh.
+    Open { node: u32, kind: Kind, name: String },
+    Event { node: u32, ev: InputEvent },
+    /// The node is lost; what it held is let go.
+    Gone { node: u32 },
+}
+
+enum State {
+    Keys(Node),
+    Remote(Remote),
+}
+
+struct Entry {
+    id: u32,
+    kind: Kind,
+    state: State,
+}
+
+/// Everything the handler thread owns.
+#[derive(Default)]
+struct Handler {
+    nodes: Vec<Entry>,
+    /// One engine for every remote: its queue keeps only the latest source.
+    gestures: Gestures,
+    out: Vec<Gesture>,
+}
+
+fn run_gesture(g: Gesture) {
+    power::notify_activity();
+    match g {
+        Gesture::PlayPause { was_playing } => {
+            crate::log_info!("input: 1 click -> play/pause (was {})", if was_playing { "playing" } else { "not playing" });
+            key(Key::PlayPause);
+        }
+        Gesture::Next => {
+            crate::log_info!("input: 2 clicks -> next chapter/track");
+            key(Key::ChapterNext);
+        }
+        Gesture::Prev => {
+            crate::log_info!("input: 3 clicks -> chapter/track start or previous");
+            key(Key::ChapterPrev);
+        }
+        Gesture::HoldStep { forward, was_playing } => key(Key::Seek { forward, was_playing }),
+        Gesture::HoldEnd { .. } => {
+            crate::log_info!("input: play/pause released, the hold ends");
+            key(Key::SeekEnd);
+        }
+    }
+}
+
+impl Handler {
+    fn on_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::Open { node, kind, name } => {
+                self.gone(node);
+                let state = match kind {
+                    Kind::Builtin => State::Keys(Node::new(name, false)),
+                    Kind::Headset => State::Keys(Node::new(name, true)),
+                    Kind::Usb | Kind::Bluetooth => State::Remote(Remote { name, usb: kind == Kind::Usb, held: None, next_repeat: 0 }),
+                };
+                self.nodes.push(Entry { id: node, kind, state });
+            }
+            Msg::Gone { node } => self.gone(node),
+            Msg::Event { node, ev } => self.event(node, ev),
+        }
+        self.run_out();
+    }
+
+    fn gone(&mut self, node: u32) {
+        let Some(i) = self.nodes.iter().position(|e| e.id == node) else { return };
+        let e = self.nodes.remove(i);
+        if let State::Keys(n) = &e.state {
+            if n.seeked {
+                crate::playback::device_state::scrub_commit();
+            }
+        }
+        if self.gestures.active_source() == Some(e.kind.source()) {
+            self.gestures.cancel(&mut self.out);
+        }
+    }
+
+    fn event(&mut self, node: u32, ev: InputEvent) {
+        let Handler { nodes, gestures, out } = self;
+        let Some(e) = nodes.iter_mut().find(|e| e.id == node) else { return };
+        if ev.type_ != EV_KEY {
+            return;
+        }
+        let at = ev.time_ms();
+        match (&mut e.state, e.kind) {
+            (State::Keys(n), Kind::Headset) => {
+                log_key_event(&n.name, &ev);
+                // A press with no release as the device wakes from `mem`.
+                if power::headset_keys_settling() {
+                    if ev.value == 1 {
+                        crate::log_info!("input: {} key {} ignored, the device is waking", n.name, ev.code);
+                    }
+                    return;
+                }
+                match ev.code {
+                    KEY_PLAYPAUSE | HEADSET_HOLD_KEY => {
+                        if ev.value == 2 {
+                            return;
+                        }
+                        let down = ev.value == 1;
+                        if down {
+                            power::notify_activity();
+                            n.forget_held();
+                            if ev.code == HEADSET_HOLD_KEY {
+                                crate::log_info!("input: {} centre button held", n.name);
+                            }
+                        }
+                        gestures.key(InputEventSource::Headset, down, ev.code == HEADSET_HOLD_KEY, at, &was_playing, out);
+                    }
+                    _ => {
+                        if ev.value == 1 && gestures.active_source() == Some(InputEventSource::Headset) {
+                            if ev.code == KEY_NEXTSONG || ev.code == KEY_PREVIOUSSONG {
+                                gestures.cancel(out); // the driver counted this one
+                            } else {
+                                gestures.other_key(at, &was_playing, out);
+                            }
+                        }
+                        n.on_key(ev.code, ev.value);
+                    }
+                }
+            }
+            (State::Keys(n), _) => {
+                log_key_event(&n.name, &ev);
+                n.on_key(ev.code, ev.value);
+            }
+            (State::Remote(r), _) => {
+                let gesture_key = r.usb && matches!(ev.code, KEY_PLAYPAUSE | KEY_PLAY | KEY_PLAYCD);
+                if ev.value == 0 {
+                    if Some(ev.code) == r.held {
+                        r.held = None;
+                    }
+                    if gesture_key {
+                        gestures.key(InputEventSource::UsbC, false, false, at, &was_playing, out);
+                    }
+                    return;
+                }
+                if ev.value != 1 {
+                    return; // the kernel's autorepeat: ours is above
+                }
+                log_key_event(&r.name, &ev);
+                if gesture_key {
+                    power::notify_activity();
+                    r.held = None;
+                    gestures.key(InputEventSource::UsbC, true, false, at, &was_playing, out);
+                    return;
+                }
+                if r.usb && gestures.active_source() == Some(InputEventSource::UsbC) {
+                    if ev.code == KEY_NEXTSONG || ev.code == KEY_PREVIOUSSONG {
+                        gestures.cancel(out);
+                    } else {
+                        gestures.other_key(at, &was_playing, out);
+                    }
+                }
+                handle_remote_key(&r.name, ev.code, r.usb);
+                r.held = None;
+                if r.usb && (ev.code == KEY_VOLUMEUP || ev.code == KEY_VOLUMEDOWN) {
+                    r.held = Some(ev.code);
+                    r.next_repeat = now_ms().wrapping_add(VOLUME_REPEAT_DELAY_MS);
+                }
+            }
+        }
+    }
+
+    /// Milliseconds until the next deadline anywhere, `None`: wait for input.
+    fn timeout(&self, now: u32) -> Option<u32> {
+        let mut t = self.gestures.deadline().map(|d| left(now, d));
+        for e in &self.nodes {
+            t = min_timeout(
+                t,
+                match &e.state {
+                    State::Keys(n) => n.timeout(now),
+                    State::Remote(r) => r.timeout(now),
+                },
+            );
+        }
+        t
+    }
+
+    fn tick(&mut self, now: u32) {
+        for e in &mut self.nodes {
+            match &mut e.state {
+                State::Keys(n) => n.tick(now),
+                State::Remote(r) => r.tick(now),
+            }
+        }
+        self.gestures.tick(now, &was_playing, &mut self.out);
+        self.run_out();
+    }
+
+    fn run_out(&mut self) {
+        for g in std::mem::take(&mut self.out) {
+            run_gesture(g);
+        }
+    }
+}
+
+fn handler_thread(rx: Receiver<Msg>) {
+    let mut h = Handler::default();
     loop {
-        let now = now_ms();
-        let timeout = min_timeout(held.map_or(-1, |_| left(now, next_repeat)), clicks.timeout(now).map(|t| t as i32));
-        let ready = poll_in(raw, timeout);
-        if ready < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+        let msg = match h.timeout(now_ms()) {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(t) => rx.recv_timeout(Duration::from_millis(t as u64)),
+        };
+        match msg {
+            Ok(m) => h.on_msg(m),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        h.tick(now_ms());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the reader threads
+// ---------------------------------------------------------------------------
+
+static NEXT_NODE_ID: AtomicU32 = AtomicU32::new(1);
+
+/// How a reader finds its node again after losing it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Reopen {
+    /// The same path (the touch panel, the fallback nodes).
+    Path,
+    /// The node whose driver has this name, wherever it is now.
+    Named(String),
+    /// Not at all: the thread ends, the claim is released, and the scanner
+    /// finds the node again (the cable remote, the media remotes).
+    Never,
+}
+
+struct Reader {
+    id: u32,
+    kind: Kind,
+    path: String,
+    reopen: Reopen,
+    tx: Sender<Msg>,
+}
+
+fn open_node(path: &str, nonblock: bool) -> Option<OwnedFd> {
+    let c = std::ffi::CString::new(path).ok()?;
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | if nonblock { libc::O_NONBLOCK } else { 0 };
+    let fd = unsafe { libc::open(c.as_ptr(), flags) };
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Events stamped by CLOCK_MONOTONIC from now on; false where the kernel
+/// will not (the reader then stamps them itself).
+fn set_monotonic(fd: RawFd) -> bool {
+    let mut clk: libc::c_int = libc::CLOCK_MONOTONIC;
+    linuxio::ioctl_ptr(fd, linuxio::eviocsclockid(), &mut clk) == 0
+}
+
+fn poll_in(fd: RawFd, timeout: i32) -> i32 {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    unsafe { libc::poll(&mut p, 1, timeout) }
+}
+
+/// The next whole event. An interrupted read is retried, never an end.
+fn read_event(fd: RawFd) -> std::io::Result<RawEvent> {
+    let size = std::mem::size_of::<RawEvent>();
+    loop {
+        let mut ev = RawEvent::default();
+        let n = unsafe { libc::read(fd, (&mut ev as *mut RawEvent).cast(), size) };
+        if n == size as isize {
+            return Ok(ev);
+        }
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) => {
+                    poll_in(fd, -1);
+                    continue;
+                }
+                _ => return Err(e),
+            }
+        }
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("read {n} of {size} bytes")));
+    }
+}
+
+fn node_by_name(name: &str) -> Option<String> {
+    event_nodes().into_iter().find(|n| node_name(n).as_deref() == Some(name))
+}
+
+fn reopen(r: &mut Reader) -> Option<OwnedFd> {
+    let mut tries = 0u32;
+    loop {
+        let path = match &r.reopen {
+            Reopen::Never => return None,
+            Reopen::Path => Some(r.path.clone()),
+            Reopen::Named(n) => node_by_name(n),
+        };
+        if let Some(fd) = path.as_deref().and_then(|p| open_node(p, false)) {
+            r.path = path.unwrap();
+            return Some(fd);
+        }
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(if tries < REOPEN_FAST_TRIES { REOPEN_FAST_MS } else { REOPEN_SLOW_MS }));
+    }
+}
+
+fn reader_thread(mut r: Reader, mut fd: OwnedFd) {
+    loop {
+        let monotonic = set_monotonic(fd.as_raw_fd());
+        if !monotonic {
+            crate::log_info!("input: {} keeps its own clock; events stamped on arrival", r.path);
+        }
+        if r.tx.send(Msg::Open { node: r.id, kind: r.kind, name: r.path.clone() }).is_err() {
+            return;
+        }
+        let err = loop {
+            match read_event(fd.as_raw_fd()) {
+                Ok(raw) => {
+                    let time = if monotonic { raw.time } else { timeval_from_ms(now_ms()) };
+                    let ev = InputEvent { source: r.kind.source(), time, type_: raw.type_, code: raw.code, value: raw.value };
+                    if r.tx.send(Msg::Event { node: r.id, ev }).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => break e,
+            }
+        };
+        let _ = r.tx.send(Msg::Gone { node: r.id });
+        drop(fd);
+        if r.reopen == Reopen::Never {
+            crate::log_info!("input: {} is gone ({err})", r.path);
+            return;
+        }
+        crate::log_err!("input: {} lost ({err}); opening it again", r.path);
+        match reopen(&mut r) {
+            Some(f) => {
+                crate::log_info!("input: {} open again", r.path);
+                fd = f;
+            }
+            None => return,
+        }
+    }
+}
+
+/// A reader for `path`; false when it does not open (logged).
+fn spawn_reader(path: &str, kind: Kind, reopen: Reopen, fd: Option<OwnedFd>, tx: &Sender<Msg>, on_exit: Option<fn(&str)>) -> bool {
+    let fd = match fd.or_else(|| open_node(path, false)) {
+        Some(fd) => fd,
+        None => {
+            crate::log_err!("input: cannot open {path}: {}", std::io::Error::last_os_error());
+            return false;
+        }
+    };
+    let r = Reader { id: NEXT_NODE_ID.fetch_add(1, Relaxed), kind, path: path.to_string(), reopen, tx: tx.clone() };
+    let name = match kind {
+        Kind::Usb | Kind::Bluetooth => "remote input",
+        _ => "input read",
+    };
+    let p = path.to_string();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            reader_thread(r, fd);
+            if let Some(f) = on_exit {
+                f(&p);
+            }
+        })
+        .is_ok()
+}
+
+fn event_nodes() -> Vec<String> {
+    std::fs::read_dir("/dev/input")
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("event")).map(|n| format!("/dev/input/{n}")).collect())
+        .unwrap_or_default()
+}
+
+fn node_name(node: &str) -> Option<String> {
+    let fd = open_node(node, false)?;
+    let mut name = [0u8; 128];
+    (linuxio::ioctl_ptr(fd.as_raw_fd(), linuxio::eviocgname(127), name.as_mut_ptr()) >= 0).then(|| {
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        String::from_utf8_lossy(&name[..end]).into_owned()
+    })
+}
+
+/// The button devices by their drivers' names, and the touch panel.
+fn start_builtin(tx: &Sender<Msg>) {
+    const NAMES: [&str; 2] = ["md-gpio-keys", "jz adc keyboard"];
+    let touch = hooks().touch_device.and_then(|f| f());
+    let mut found = 0;
+    for node in event_nodes() {
+        let Some(name) = node_name(&node) else { continue };
+        if touch.as_deref() == Some(node.as_str()) {
+            continue;
+        }
+        if NAMES.contains(&name.as_str()) {
+            crate::log_info!("input: {node} is a built-in button device ({name})");
+            spawn_reader(&node, Kind::Builtin, Reopen::Named(name), None, tx, None);
+            found += 1;
+        }
+    }
+    if found == 0 {
+        crate::log_err!("input: no button device by name; watching event0 and event2");
+        for n in ["/dev/input/event0", "/dev/input/event2"] {
+            if touch.as_deref() != Some(n) {
+                spawn_reader(n, Kind::Builtin, Reopen::Path, None, tx, None);
+            }
+        }
+    }
+    spawn_reader(touch.as_deref().unwrap_or("/dev/input/event1"), Kind::Builtin, Reopen::Path, None, tx, None);
+}
+
+// ---------------------------------------------------------------------------
+// discovery of the cable remote and the media remotes
+// ---------------------------------------------------------------------------
+
+static CLAIMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static HEADSET_CLAIMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn claim_in(list: &Mutex<Vec<String>>, node: &str, max: usize) -> bool {
+    let mut c = list.lock().unwrap_or_else(|e| e.into_inner());
+    if c.iter().any(|n| n == node) || c.len() >= max {
+        return false;
+    }
+    c.push(node.to_string());
+    true
+}
+
+fn release(node: &str) {
+    CLAIMED.lock().unwrap_or_else(|e| e.into_inner()).retain(|n| n != node);
+}
+
+fn release_headset(node: &str) {
+    HEADSET_CLAIMED.lock().unwrap_or_else(|e| e.into_inner()).retain(|n| n != node);
+}
+
+fn headset_claimed_any() -> bool {
+    !HEADSET_CLAIMED.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// sa_earpods_adc, matched by name prefix as the stock binary does. At
+/// start, and from the scanner whenever no cable remote is open (it comes
+/// back as a new node after a suspend that switched it off).
+fn find_headset(tx: &Sender<Msg>) {
+    for node in event_nodes() {
+        if let Some(name) = node_name(&node).filter(|n| n.starts_with("earpods_")) {
+            if !claim_in(&HEADSET_CLAIMED, &node, usize::MAX) {
                 continue;
             }
-            break;
-        }
-        if ready == 0 {
-            let now = now_ms();
-            if clicks.expired(now) {
-                run_remote_clicks(&node, &mut clicks, usb);
+            crate::log_info!("input: {node} is the headset remote ({name})");
+            if !spawn_reader(&node, Kind::Headset, Reopen::Never, None, tx, Some(release_headset)) {
+                release_headset(&node);
             }
-            if let Some(code) = held.filter(|_| reached(now, next_repeat)) {
-                handle_remote_key(&node, code, usb);
-                next_repeat = now.wrapping_add(VOLUME_REPEAT_PERIOD_MS);
-            }
-            continue;
-        }
-        // The node dies with the disconnection.
-        let Some(ev) = read_event(raw) else { break };
-        if ev.type_ != EV_KEY {
-            continue;
-        }
-        if ev.value == 0 {
-            if Some(ev.code) == held {
-                held = None;
-            }
-            continue;
-        }
-        if ev.value != 1 {
-            continue; // the kernel's autorepeat: ours is above
-        }
-        log_key_event(&node, &ev);
-        if usb && matches!(ev.code, KEY_PLAYPAUSE | KEY_PLAY | KEY_PLAYCD) {
-            clicks.press(now_ms());
-            held = None;
-            continue;
-        }
-        if ev.code == KEY_NEXTSONG || ev.code == KEY_PREVIOUSSONG {
-            clicks.cancel();
-        } else {
-            run_remote_clicks(&node, &mut clicks, usb);
-        }
-        handle_remote_key(&node, ev.code, usb);
-        held = None;
-        if usb && (ev.code == KEY_VOLUMEUP || ev.code == KEY_VOLUMEDOWN) {
-            held = Some(ev.code);
-            next_repeat = now_ms().wrapping_add(VOLUME_REPEAT_DELAY_MS);
         }
     }
-    drop(fd);
-    crate::log_info!("input: {node} is gone ({} remote disconnected)", if usb { "USB" } else { "Bluetooth" });
-    release(&node);
 }
 
-fn remote_scanner() {
+#[repr(C)]
+#[derive(Default)]
+struct InputId {
+    bustype: u16,
+    vendor: u16,
+    product: u16,
+    version: u16,
+}
+
+fn key_bits(fd: RawFd) -> Option<Vec<u8>> {
+    let mut bits = vec![0u8; linuxio::KEY_MAX / 8 + 1];
+    (linuxio::ioctl_ptr(fd, linuxio::eviocgbit(EV_KEY, bits.len() as u32), bits.as_mut_ptr()) >= 0).then_some(bits)
+}
+
+fn has_key(bits: &[u8], code: u16) -> bool {
+    bits.get(code as usize / 8).is_some_and(|b| b >> (code % 8) & 1 != 0)
+}
+
+/// The bus of a media remote (Bluetooth, uinput or USB), 0 otherwise.
+fn remote_bus(node: &str, usb_only: bool) -> u16 {
+    let Some(fd) = open_node(node, true) else { return 0 };
+    let mut id = InputId::default();
+    if linuxio::ioctl_ptr(fd.as_raw_fd(), linuxio::eviocgid(), &mut id) != 0 {
+        return 0;
+    }
+    let usb = id.bustype == BUS_USB;
+    if !(usb || (!usb_only && (id.bustype == BUS_BLUETOOTH || id.bustype == BUS_VIRTUAL))) {
+        return 0;
+    }
+    let Some(bits) = key_bits(fd.as_raw_fd()) else { return 0 };
+    let extra: &[u16] = if usb { &[KEY_VOLUMEUP, KEY_VOLUMEDOWN] } else { &[] };
+    if BT_REMOTE_KEYS.iter().chain(extra).any(|&k| has_key(&bits, k)) {
+        id.bustype
+    } else {
+        0
+    }
+}
+
+fn remote_gone(node: &str) {
+    crate::log_info!("input: {node} remote disconnected");
+    release(node);
+}
+
+fn start_remote(node: &str, usb: bool, tx: &Sender<Msg>) {
+    let Some(fd) = open_node(node, false) else {
+        release(node);
+        return;
+    };
+    let name = node_name(node).unwrap_or_else(|| "?".into());
+    let declared: Vec<String> = key_bits(fd.as_raw_fd()).map(|b| BT_REMOTE_KEYS.iter().filter(|&&k| has_key(&b, k)).map(|k| k.to_string()).collect()).unwrap_or_default();
+    crate::log_info!("input: {node} is a {} remote ({name}), declared keys: {}", if usb { "USB" } else { "Bluetooth" }, if declared.is_empty() { "none".into() } else { declared.join(",") });
+    let kind = if usb { Kind::Usb } else { Kind::Bluetooth };
+    if !spawn_reader(node, kind, Reopen::Never, Some(fd), tx, Some(remote_gone)) {
+        release(node);
+    }
+}
+
+fn remote_scanner(tx: Sender<Msg>) {
     let mut last_count = event_nodes().len();
     loop {
         let usb_only = !crate::bluetooth::bluetooth::enabled();
-        std::thread::sleep(std::time::Duration::from_millis(if usb_only { USB_INPUT_SCAN_MS } else { BT_INPUT_SCAN_MS }));
+        std::thread::sleep(Duration::from_millis(if usb_only { USB_INPUT_SCAN_MS } else { BT_INPUT_SCAN_MS }));
         let nodes = event_nodes();
         if nodes.len() != last_count {
             crate::log_info!("input: /dev/input changed ({last_count} nodes -> {})", nodes.len());
             last_count = nodes.len();
         }
+        if !headset_claimed_any() {
+            find_headset(&tx);
+        }
         for node in nodes {
             let bus = remote_bus(&node, usb_only);
-            if bus == 0 || !claim(&node) {
+            if bus == 0 || !claim_in(&CLAIMED, &node, BT_INPUT_MAX) {
                 continue;
             }
-            let usb = bus == BUS_USB;
-            let n = node.clone();
-            if std::thread::Builder::new().name("remote input".into()).spawn(move || remote_thread(n, usb)).is_err() {
-                release(&node);
-            }
+            start_remote(&node, bus == BUS_USB, &tx);
         }
     }
 }
@@ -892,12 +1191,17 @@ fn log_input_devices() {
     }
 }
 
-/// The key threads and the remote scanner.
+/// The handler thread, the readers and the remote scanner.
 pub fn start() {
     log_input_devices();
-    start_builtin();
-    start_headset();
-    let _ = std::thread::Builder::new().name("remote scan".into()).spawn(remote_scanner);
+    let (tx, rx) = mpsc::channel();
+    if std::thread::Builder::new().name("input".into()).spawn(move || handler_thread(rx)).is_err() {
+        crate::log_err!("input: the handler thread will not start");
+        return;
+    }
+    start_builtin(&tx);
+    find_headset(&tx);
+    let _ = std::thread::Builder::new().name("remote scan".into()).spawn(move || remote_scanner(tx));
 }
 
 #[cfg(test)]
@@ -925,16 +1229,142 @@ mod tests {
 
     #[test]
     fn timeouts() {
-        assert_eq!(min_timeout(-1, Some(5)), 5);
-        assert_eq!(min_timeout(3, Some(5)), 3);
-        assert_eq!(min_timeout(9, None), 9);
+        assert_eq!(min_timeout(None, Some(5)), Some(5));
+        assert_eq!(min_timeout(Some(3), Some(5)), Some(3));
+        assert_eq!(min_timeout(Some(9), None), Some(9));
+        assert_eq!(min_timeout(None, None), None);
         assert_eq!(left(10, 5), 0);
-        assert!(reached(u32::MAX, 2) == false && reached(3, u32::MAX));
+        assert!(!reached(u32::MAX, 2) && reached(3, u32::MAX));
     }
 
     #[test]
     fn ioctl_numbers() {
         #[cfg(not(any(target_arch = "mips", target_arch = "mips64")))]
-        assert_eq!((linuxio::eviocgid(), linuxio::eviocgbit(EV_KEY, 96)), (0x80084502, 0x80604521));
+        assert_eq!((linuxio::eviocgid(), linuxio::eviocgbit(EV_KEY, 96), linuxio::eviocsclockid()), (0x80084502, 0x80604521, 0x400445a0));
+    }
+
+    // --- the handler, driven with simulated events and times ---
+
+    static KEYS: Mutex<Vec<Key>> = Mutex::new(Vec::new());
+
+    fn record(k: Key) {
+        KEYS.lock().unwrap().push(k);
+    }
+
+    fn take_keys() -> Vec<Key> {
+        std::mem::take(&mut *KEYS.lock().unwrap())
+    }
+
+    /// The hooks are global: the tests that use them run one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn ev(source: InputEventSource, code: u16, value: i32, at: u32) -> InputEvent {
+        InputEvent { source, time: timeval_from_ms(at), type_: EV_KEY, code, value }
+    }
+
+    fn handler_with(kind: Kind) -> Handler {
+        super::super::set_hooks(super::super::Hooks { key: Some(record), ..Default::default() });
+        take_keys();
+        let mut h = Handler::default();
+        h.on_msg(Msg::Open { node: 1, kind, name: "test".into() });
+        h
+    }
+
+    #[test]
+    fn headset_clicks_through_the_handler() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h = handler_with(Kind::Headset);
+        let src = InputEventSource::Headset;
+        for t in [10_000, 10_200] {
+            h.on_msg(Msg::Event { node: 1, ev: ev(src, KEY_PLAYPAUSE, 1, t) });
+            h.on_msg(Msg::Event { node: 1, ev: ev(src, KEY_PLAYPAUSE, 0, t + 60) });
+        }
+        h.tick(10_260 + 249);
+        assert!(take_keys().is_empty(), "still inside the debounce");
+        assert_eq!(h.timeout(10_260 + 249), Some(1));
+        h.tick(10_260 + 250);
+        assert_eq!(take_keys(), vec![Key::ChapterNext]);
+        assert_eq!(h.timeout(20_000), None, "idle: wait for input");
+    }
+
+    #[test]
+    fn headset_driver_hold_and_release() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h = handler_with(Kind::Headset);
+        let src = InputEventSource::Headset;
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, HEADSET_HOLD_KEY, 1, 5000) });
+        let k = take_keys();
+        assert_eq!(k.len(), 1);
+        assert!(matches!(k[0], Key::Seek { forward: false, .. }), "steps back at once: {k:?}");
+        h.tick(6000);
+        assert!(matches!(take_keys()[..], [Key::Seek { forward: false, .. }]));
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, HEADSET_HOLD_KEY, 0, 6300) });
+        assert_eq!(take_keys(), vec![Key::SeekEnd]);
+        h.tick(9000);
+        assert!(take_keys().is_empty());
+    }
+
+    #[test]
+    fn usb_gestures_and_node_loss() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h = handler_with(Kind::Usb);
+        let src = InputEventSource::UsbC;
+        // One click, then held: forward.
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, KEY_PLAYPAUSE, 1, 1000) });
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, KEY_PLAYPAUSE, 0, 1080) });
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, KEY_PLAYPAUSE, 1, 1200) });
+        h.tick(1450);
+        assert!(matches!(take_keys()[..], [Key::Seek { forward: true, .. }]));
+        // The remote unplugged mid-hold: the hold ends.
+        h.on_msg(Msg::Gone { node: 1 });
+        assert_eq!(take_keys(), vec![Key::SeekEnd]);
+        assert_eq!(h.timeout(2000), None);
+        // Events of a node no longer known are dropped.
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, KEY_PLAYPAUSE, 1, 3000) });
+        h.tick(4000);
+        assert!(take_keys().is_empty());
+    }
+
+    #[test]
+    fn mixed_remotes_count_the_latest_only() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h = handler_with(Kind::Headset);
+        h.on_msg(Msg::Open { node: 2, kind: Kind::Usb, name: "usb".into() });
+        let (hs, usb) = (InputEventSource::Headset, InputEventSource::UsbC);
+        h.on_msg(Msg::Event { node: 1, ev: ev(hs, KEY_PLAYPAUSE, 1, 1000) });
+        h.on_msg(Msg::Event { node: 1, ev: ev(hs, KEY_PLAYPAUSE, 0, 1050) });
+        h.on_msg(Msg::Event { node: 2, ev: ev(usb, KEY_PLAY, 1, 1100) });
+        h.on_msg(Msg::Event { node: 2, ev: ev(usb, KEY_PLAY, 0, 1150) });
+        h.on_msg(Msg::Event { node: 1, ev: ev(hs, KEY_PLAYPAUSE, 1, 1200) });
+        h.on_msg(Msg::Event { node: 1, ev: ev(hs, KEY_PLAYPAUSE, 0, 1250) });
+        h.tick(1500);
+        assert_eq!(take_keys(), vec![Key::ChapterNext], "two headset clicks; the USB click is not mixed in");
+    }
+
+    #[test]
+    fn reader_reports_loss_instead_of_dying_silently() {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let (tx, rx) = mpsc::channel();
+        let r = Reader { id: 7, kind: Kind::Usb, path: "pipe".into(), reopen: Reopen::Never, tx };
+        let t = std::thread::spawn(move || reader_thread(r, rd));
+        let raw = RawEvent { time: timeval_from_ms(1), type_: EV_KEY, code: KEY_PLAYPAUSE, value: 1 };
+        let n = unsafe { libc::write(wr.as_raw_fd(), (&raw as *const RawEvent).cast(), std::mem::size_of::<RawEvent>()) };
+        assert_eq!(n as usize, std::mem::size_of::<RawEvent>());
+        drop(wr); // the node goes away
+        let msgs: Vec<Msg> = rx.iter().collect(); // ends when the reader drops its sender
+        t.join().unwrap();
+        assert!(matches!(msgs[0], Msg::Open { node: 7, kind: Kind::Usb, .. }));
+        match &msgs[1] {
+            Msg::Event { node: 7, ev } => {
+                assert_eq!((ev.source, ev.code, ev.value), (InputEventSource::UsbC, KEY_PLAYPAUSE, 1));
+                // A pipe has no event clock: stamped on arrival, near now.
+                assert!(left(ev.time_ms(), now_ms()) < 5000);
+            }
+            _ => panic!("expected the event"),
+        }
+        assert!(matches!(msgs[2], Msg::Gone { node: 7 }));
+        assert_eq!(msgs.len(), 3);
     }
 }

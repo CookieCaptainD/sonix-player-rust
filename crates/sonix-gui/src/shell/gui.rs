@@ -383,11 +383,11 @@ fn key_on_ui(key: Key) {
     // headphones now.
     let sent = match key {
         Key::PlayPause => btreceiver::key(btreceiver::Key::PlayPause),
-        Key::Next => btreceiver::key(btreceiver::Key::Next),
-        Key::Prev => btreceiver::key(btreceiver::Key::Prev),
+        Key::Next | Key::ChapterNext => btreceiver::key(btreceiver::Key::Next),
+        Key::Prev | Key::ChapterPrev => btreceiver::key(btreceiver::Key::Prev),
         // AVRCP has no "seek by": in receiver mode a held key does nothing
         // rather than rewind a local track underneath.
-        Key::StepBack | Key::StepBackEnd => btreceiver::is_active(),
+        Key::Seek { .. } | Key::SeekEnd => btreceiver::is_active(),
     };
     if sent {
         return;
@@ -397,8 +397,10 @@ fn key_on_ui(key: Key) {
         Key::PlayPause => player::key_play_pause(),
         Key::Next => player::key_next(),
         Key::Prev => player::key_prev(),
-        Key::StepBack => player::key_step_back(),
-        Key::StepBackEnd => player::key_step_back_end(),
+        Key::ChapterNext => player::key_chapter_next(),
+        Key::ChapterPrev => player::key_chapter_prev(),
+        Key::Seek { forward, was_playing } => player::key_seek(forward, was_playing),
+        Key::SeekEnd => player::key_seek_end(),
     }
 }
 
