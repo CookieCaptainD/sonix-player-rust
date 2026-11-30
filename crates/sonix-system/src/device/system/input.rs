@@ -57,6 +57,8 @@ const SEEK_STEP_SECONDS: f64 = 5.0;
 /// The centre button held: what sa_earpods_adc reports instead of
 /// play/pause (press and release; no KEY_PLAYPAUSE for it).
 const HEADSET_HOLD_KEY: u16 = KEY_FASTFORWARD;
+/// A click, then held: KEY_REWIND (the custom kernel's sa_earpods_adc).
+const HEADSET_CLICK_HOLD_KEY: u16 = KEY_REWIND;
 const BT_INPUT_SCAN_MS: u64 = 2000;
 const USB_INPUT_SCAN_MS: u64 = 3000;
 const BT_INPUT_MAX: usize = 4;
@@ -260,6 +262,9 @@ struct Node {
     dbl_code: Option<u16>,
     dbl_until: u32,
     held_repeated: bool,
+    /// The cable remote's driver reported its centre button held (by this
+    /// code); its repeats are ignored until the release.
+    driver_hold: Option<u16>,
 }
 
 impl Node {
@@ -279,6 +284,7 @@ impl Node {
             dbl_code: None,
             dbl_until: 0,
             held_repeated: false,
+            driver_hold: None,
         }
     }
 
@@ -746,8 +752,9 @@ impl Handler {
                     }
                     return;
                 }
+                let hs = InputEventSource::Headset;
                 match ev.code {
-                    KEY_PLAYPAUSE | HEADSET_HOLD_KEY => {
+                    KEY_PLAYPAUSE => {
                         if ev.value == 2 {
                             return;
                         }
@@ -755,19 +762,48 @@ impl Handler {
                         if down {
                             power::notify_activity();
                             n.forget_held();
-                            if ev.code == HEADSET_HOLD_KEY {
-                                crate::log_info!("input: {} centre button held", n.name);
-                            }
                         }
-                        gestures.key(InputEventSource::Headset, down, ev.code == HEADSET_HOLD_KEY, at, &was_playing, out);
+                        gestures.key(hs, down, false, at, &was_playing, out);
+                    }
+                    // sa_earpods_adc counts clicks itself and reports a hold
+                    // as KEY_FASTFORWARD (held from the first press) or
+                    // KEY_REWIND (a click, then held), some versions with
+                    // value 1 again every ~200 ms while held. The first
+                    // report is the key held; the rest wait for the release.
+                    HEADSET_HOLD_KEY | HEADSET_CLICK_HOLD_KEY => {
+                        if ev.value == 0 {
+                            if n.driver_hold.take().is_some() {
+                                gestures.key(hs, false, false, at, &was_playing, out);
+                            }
+                            return;
+                        }
+                        if n.driver_hold.is_some() {
+                            return;
+                        }
+                        n.driver_hold = Some(ev.code);
+                        power::notify_activity();
+                        n.forget_held();
+                        crate::log_info!("input: {} centre button held{}", n.name, if ev.code == HEADSET_CLICK_HOLD_KEY { " after a click" } else { "" });
+                        if ev.code == HEADSET_CLICK_HOLD_KEY {
+                            // The click the driver counted, as the engine counts it.
+                            gestures.key(hs, true, false, at.wrapping_sub(2), &was_playing, out);
+                            gestures.key(hs, false, false, at.wrapping_sub(1), &was_playing, out);
+                        }
+                        gestures.key(hs, true, true, at, &was_playing, out);
+                    }
+                    // The driver's own two and three clicks: the same
+                    // gestures as the engine's, acted on at the press.
+                    KEY_NEXTSONG | KEY_PREVIOUSSONG => {
+                        if ev.value == 1 {
+                            power::notify_activity();
+                            n.forget_held();
+                            gestures.cancel(out);
+                            out.push(if ev.code == KEY_NEXTSONG { Gesture::Next } else { Gesture::Prev });
+                        }
                     }
                     _ => {
-                        if ev.value == 1 && gestures.active_source() == Some(InputEventSource::Headset) {
-                            if ev.code == KEY_NEXTSONG || ev.code == KEY_PREVIOUSSONG {
-                                gestures.cancel(out); // the driver counted this one
-                            } else {
-                                gestures.other_key(at, &was_playing, out);
-                            }
+                        if ev.value == 1 && gestures.active_source() == Some(hs) {
+                            gestures.other_key(at, &was_playing, out);
                         }
                         n.on_key(ev.code, ev.value);
                     }
@@ -1296,12 +1332,43 @@ mod tests {
         let k = take_keys();
         assert_eq!(k.len(), 1);
         assert!(matches!(k[0], Key::Seek { forward: false, .. }), "steps back at once: {k:?}");
+        // The custom driver repeats value 1 every 200 ms: not a new hold.
+        for t in [5200, 5400, 5600, 5800] {
+            h.on_msg(Msg::Event { node: 1, ev: ev(src, HEADSET_HOLD_KEY, 1, t) });
+        }
+        h.tick(5999);
+        assert!(take_keys().is_empty(), "repeats neither step nor end the hold");
         h.tick(6000);
         assert!(matches!(take_keys()[..], [Key::Seek { forward: false, .. }]));
         h.on_msg(Msg::Event { node: 1, ev: ev(src, HEADSET_HOLD_KEY, 0, 6300) });
         assert_eq!(take_keys(), vec![Key::SeekEnd]);
         h.tick(9000);
         assert!(take_keys().is_empty());
+    }
+
+    #[test]
+    fn headset_driver_gestures() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h = handler_with(Kind::Headset);
+        let src = InputEventSource::Headset;
+        // A click, then held (KEY_REWIND from the driver): forward.
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, HEADSET_CLICK_HOLD_KEY, 1, 1000) });
+        assert!(matches!(take_keys()[..], [Key::Seek { forward: true, .. }]));
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, HEADSET_CLICK_HOLD_KEY, 1, 1200) });
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, HEADSET_CLICK_HOLD_KEY, 0, 1500) });
+        assert_eq!(take_keys(), vec![Key::SeekEnd]);
+        // The driver's own two and three clicks: chapter jumps, at the press.
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, KEY_NEXTSONG, 1, 3000) });
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, KEY_NEXTSONG, 0, 3001) });
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, KEY_PREVIOUSSONG, 1, 4000) });
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, KEY_PREVIOUSSONG, 0, 4001) });
+        h.tick(9000);
+        assert_eq!(take_keys(), vec![Key::ChapterNext, Key::ChapterPrev]);
+        // The driver's single click (press and release at once): play/pause.
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, KEY_PLAYPAUSE, 1, 10_000) });
+        h.on_msg(Msg::Event { node: 1, ev: ev(src, KEY_PLAYPAUSE, 0, 10_000) });
+        h.tick(10_250);
+        assert_eq!(take_keys(), vec![Key::PlayPause]);
     }
 
     #[test]
