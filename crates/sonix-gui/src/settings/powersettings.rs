@@ -27,10 +27,20 @@ const AUTO_OFF: [(i32, &str); 6] = [
     (360, "power_6_hours"),
 ];
 
-/// How long the screen stays dark before standby. Saved in seconds under
-/// [power] standby_mem_seconds, which power reads at startup.
-const STANDBY_AFTER: [(i32, &str); 4] =
-    [(60, "power_1_minute"), (180, "power_3_minutes"), (300, "power_5_minutes"), (600, "power_10_minutes")];
+/// How long standby waits after the last activity. Saved in seconds under
+/// [power] standby_mem_seconds, which power reads at startup. Up to two
+/// hours: in standby a headphone remote cannot wake the device, so a long
+/// pause made with it needs the device awake to be resumed with it.
+const STANDBY_AFTER: [(i32, &str); 8] = [
+    (60, "power_1_minute"),
+    (180, "power_3_minutes"),
+    (300, "power_5_minutes"),
+    (600, "power_10_minutes"),
+    (900, "power_15_minutes"),
+    (1800, "power_30_minutes"),
+    (3600, "power_1_hour"),
+    (7200, "power_2_hours"),
+];
 
 /// The standby card while standby is off: as low as a toggle with pills under
 /// it when they are folded away, the switch and the card's padding and
@@ -109,7 +119,7 @@ fn auto_off_index() -> usize {
     auto_off_index_of(get_int("auto_off_minutes", 30))
 }
 
-/// A wait saved by hand that is not one of the four lands on the next one up,
+/// A wait saved by hand that is not one of the stops lands on the next one up,
 /// or on the longest.
 fn standby_after_index_of(seconds: i64) -> usize {
     STANDBY_AFTER.iter().position(|s| seconds <= s.0 as i64).unwrap_or(STANDBY_AFTER.len() - 1)
@@ -356,6 +366,9 @@ mod tests {
         assert_eq!(auto_off_index_of(7), 1);
         assert_eq!(standby_after_index_of(60), 0);
         assert_eq!(standby_after_index_of(200), 2);
-        assert_eq!(standby_after_index_of(9999), 3);
+        assert_eq!(standby_after_index_of(600), 3);
+        assert_eq!(standby_after_index_of(1000), 5);
+        assert_eq!(standby_after_index_of(7200), 7);
+        assert_eq!(standby_after_index_of(99999), 7);
     }
 }
