@@ -206,9 +206,6 @@ struct Power {
     mem_enabled: bool,
     mem_blocked_this_dark: bool,
     mem_after: u32,
-    /// With a cable remote able to resume playback, `mem` waits this long
-    /// since the last activity instead of `mem_after` (0: no grace).
-    mem_headset_grace: u32,
     mem_instant_wakes: i32,
     mem_instant_wakes_max: i32,
     mem_last_attempt: u32,
@@ -254,7 +251,6 @@ static P: Mutex<Power> = Mutex::new(Power {
     mem_enabled: false,
     mem_blocked_this_dark: false,
     mem_after: 60000,
-    mem_headset_grace: 0,
     mem_instant_wakes: 0,
     mem_instant_wakes_max: 2,
     mem_last_attempt: 0,
@@ -700,27 +696,6 @@ pub fn set_standby_after(seconds: u32) {
     p().mem_after = seconds.max(STANDBY_MEM_MIN_SECONDS) * 1000;
 }
 
-/// How long standby waits after the last activity while headphones with an
-/// active cable remote are plugged in; 0 switches the grace off. In `mem` the
-/// remote cannot wake the device (its buttons are polled, not an
-/// interrupt), so a pause made with it could not be resumed with it.
-pub fn set_headset_standby_grace(minutes: u32) {
-    p().mem_headset_grace = minutes.saturating_mul(60_000);
-}
-
-/// The cable remote could resume playback: its module is there and switched
-/// on, and headphones are in the 3.5 mm jack (the balanced one has no remote).
-fn headset_remote_ready() -> bool {
-    use crate::audio::{alsa_controls, headset};
-    headset::controls_enabled() && headset::supported() && alsa_controls::headphone_jack_state() == alsa_controls::JACK_HEADSET
-}
-
-/// Whether the headset grace still holds standby back; `remote_ready` is
-/// asked only when the time alone would.
-fn headset_grace_holds(grace_ms: u32, idle_ms: u32, remote_ready: impl FnOnce() -> bool) -> bool {
-    grace_ms > 0 && idle_ms < grace_ms && remote_ready()
-}
-
 /// The kernel's account of the last suspend, from debugfs.
 fn log_suspend_stats() {
     for path in ["/sys/kernel/debug/suspend_stats", "/d/suspend_stats"] {
@@ -838,11 +813,6 @@ fn suspend_if_idle(s: &mut Power, now: u32, playing: bool) -> Option<String> {
     }
     if playing {
         s.mem_skip("music is playing");
-        return None;
-    }
-    if headset_grace_holds(s.mem_headset_grace, since(s.mem_active, now), headset_remote_ready) {
-        let minutes = s.mem_headset_grace / 60_000;
-        s.mem_skip(&format!("headset remote plugged in: waiting {minutes} min after the last activity"));
         return None;
     }
     if wifi_in_use() {
@@ -1243,23 +1213,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn headset_grace() {
-        let min = 60_000;
-        // Off: never holds, and the jack is not even looked at.
-        assert!(!headset_grace_holds(0, 0, || panic!("asked with the grace off")));
-        // Inside the grace with a remote ready: standby waits.
-        assert!(headset_grace_holds(30 * min, 5 * min, || true));
-        // No remote (no headphones, controls off): the normal standby.
-        assert!(!headset_grace_holds(30 * min, 5 * min, || false));
-        // The grace has run out: the remote is not asked.
-        assert!(!headset_grace_holds(30 * min, 30 * min, || panic!("asked after the grace")));
-        set_headset_standby_grace(15);
-        assert_eq!(p().mem_headset_grace, 15 * min);
-        set_headset_standby_grace(0);
-        assert_eq!(p().mem_headset_grace, 0);
-    }
-
-    #[test]
     fn since_clamps_and_wraps() {
         assert_eq!(since(100, 350), 250);
         assert_eq!(since(351, 350), 0);
@@ -1311,7 +1264,6 @@ mod tests {
             mem_enabled: false,
             mem_blocked_this_dark: false,
             mem_after: 60000,
-            mem_headset_grace: 0,
             mem_instant_wakes: 0,
             mem_instant_wakes_max: 2,
             mem_last_attempt: 0,
