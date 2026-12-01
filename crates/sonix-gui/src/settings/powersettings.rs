@@ -10,6 +10,7 @@ use crate::shell::theme::STYLE_TEXT_DIM;
 use sonix_system::core::config;
 use sonix_system::core::lang::tr;
 use sonix_system::device::system::set_key_lock;
+use sonix_system::audio::headset;
 use sonix_system::device::{axpcharge, led, power};
 
 /// 80 to 100 in fives. Stopping short of full is what keeps a lithium cell
@@ -32,6 +33,13 @@ const AUTO_OFF: [(i32, &str); 6] = [
 const STANDBY_AFTER: [(i32, &str); 4] =
     [(60, "power_1_minute"), (180, "power_3_minutes"), (300, "power_5_minutes"), (600, "power_10_minutes")];
 
+/// How long standby waits with headphones and their cable remote plugged in,
+/// so a pause made on the remote can be resumed on it ([power]
+/// headset_grace_minutes; headset_grace switches it off).
+const HEADSET_GRACE: [(i32, &str); 4] =
+    [(5, "power_5_minutes"), (15, "power_15_minutes"), (30, "power_30_minutes"), (60, "power_1_hour")];
+const HEADSET_GRACE_DEFAULT_MINUTES: i64 = 30;
+
 /// The standby card while standby is off: as low as a toggle with pills under
 /// it when they are folded away, the switch and the card's padding and
 /// nothing else.
@@ -50,6 +58,9 @@ struct W {
     standby_switch: Option<Obj>,
     standby_value: Option<Obj>,
     standby_card: Option<Obj>,
+    grace_switch: Option<Obj>,
+    grace_value: Option<Obj>,
+    grace_card: Option<Obj>,
     /// The R1's two, instead of the slider.
     axp_limit_switch: Option<Obj>,
     axp_current_switch: Option<Obj>,
@@ -67,6 +78,9 @@ static W: Ui<W> = Ui::new(W {
     standby_switch: None,
     standby_value: None,
     standby_card: None,
+    grace_switch: None,
+    grace_value: None,
+    grace_card: None,
     axp_limit_switch: None,
     axp_current_switch: None,
 });
@@ -119,6 +133,24 @@ fn standby_after_index() -> usize {
     standby_after_index_of(get_int("standby_mem_seconds", STANDBY_AFTER[0].0 as i64))
 }
 
+/// Like the standby wait: a value saved by hand lands on the next stop up.
+fn headset_grace_index_of(minutes: i64) -> usize {
+    HEADSET_GRACE.iter().position(|g| minutes <= g.0 as i64).unwrap_or(HEADSET_GRACE.len() - 1)
+}
+
+fn headset_grace_index() -> usize {
+    headset_grace_index_of(get_int("headset_grace_minutes", HEADSET_GRACE_DEFAULT_MINUTES))
+}
+
+/// The minutes power is given: 0 while the option is off.
+fn headset_grace_minutes() -> u32 {
+    if get_bool("headset_grace", true) {
+        HEADSET_GRACE[headset_grace_index()].0 as u32
+    } else {
+        0
+    }
+}
+
 // --- applying them ---
 
 /// Pushes the saved values into the power manager. Called at startup so the
@@ -145,6 +177,7 @@ pub fn apply() {
     // player shortly after the screen goes off.
     power::set_standby_enabled(get_bool("standby_mem", true));
     power::set_standby_after(STANDBY_AFTER[standby_after_index()].0 as u32);
+    power::set_headset_standby_grace(headset_grace_minutes());
 
     // The LED master switch comes first: with it off there is nothing for the
     // standby option to turn off, and led keeps the charge indicator alive on
@@ -198,6 +231,23 @@ fn refresh_labels() {
     settingsrow::toggle_slider_expanded(w.standby_card, standby);
     if let (false, Some(c)) = (standby, w.standby_card) {
         c.height(STANDBY_CLOSED_H);
+    }
+
+    // The headset grace: only means something while standby is on.
+    let grace = get_bool("headset_grace", true);
+    checked(w.grace_switch, grace);
+    if let Some(v) = w.grace_value {
+        v.text(&tr(HEADSET_GRACE[headset_grace_index()].1));
+    }
+    settingsrow::toggle_slider_expanded(w.grace_card, grace);
+    if let Some(c) = w.grace_card {
+        if !grace {
+            c.height(STANDBY_CLOSED_H);
+        }
+        c.style_opa(if standby { OPA_COVER } else { OPA_40 }, 0);
+    }
+    if let Some(s) = w.grace_switch {
+        s.set_state(LV_STATE_DISABLED, !standby);
     }
 
     // One card: the slider is only on it while the toggle is on.
@@ -257,6 +307,29 @@ pub fn init(cfg: &GuiConfig) {
     slider.slider_value(standby_after_index() as i32, false);
     (w.standby_card, w.standby_switch, w.standby_value) = (Some(card), Some(sw), Some(value));
     note(container, &tr("power_standby_mem_note"));
+
+    // Standby held back while the headphones' cable remote could resume what
+    // it paused: in standby its buttons cannot wake the device. Only where
+    // the remote's module exists.
+    if headset::supported() {
+        let (card, sw, value, slider) = settingsrow::toggle_slider(
+            container,
+            "power_headset_grace",
+            HEADSET_GRACE.len() as i32,
+            |e| {
+                set_bool("headset_grace", e.target().checked());
+                changed();
+            },
+            |e| {
+                let i = (e.target().get_slider_value().max(0) as usize).min(HEADSET_GRACE.len() - 1);
+                set_int("headset_grace_minutes", HEADSET_GRACE[i].0 as i64);
+                changed();
+            },
+        );
+        slider.slider_value(headset_grace_index() as i32, false);
+        (w.grace_card, w.grace_switch, w.grace_value) = (Some(card), Some(sw), Some(value));
+        note(container, &tr("power_headset_grace_note"));
+    }
 
     // The R1 charges through its PMIC, which takes a lower target voltage and
     // a lower current rather than a percentage: two switches there, the
@@ -357,5 +430,9 @@ mod tests {
         assert_eq!(standby_after_index_of(60), 0);
         assert_eq!(standby_after_index_of(200), 2);
         assert_eq!(standby_after_index_of(9999), 3);
+        assert_eq!(headset_grace_index_of(30), 2);
+        assert_eq!(headset_grace_index_of(10), 1);
+        assert_eq!(headset_grace_index_of(1), 0);
+        assert_eq!(headset_grace_index_of(500), 3);
     }
 }
