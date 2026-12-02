@@ -314,9 +314,127 @@ pub fn place_label(seconds: f64) -> String {
     cur().as_ref().and_then(|c| c.part_index.and_then(|i| c.parts.get(i))).map(|p| p.1.clone()).unwrap_or_default()
 }
 
+// ---------------------------------------------------------------------------
+// chapter jumps of the remotes' play/pause gestures
+// ---------------------------------------------------------------------------
+
+/// A chapter jump never goes further than this; a chapter boundary further
+/// away is approached in steps of this size.
+pub const CHAPTER_JUMP_MAX_SECONDS: f64 = 300.0;
+/// Further into a chapter than this, "previous" means its start.
+pub const CHAPTER_RESTART_SECONDS: f64 = 3.0;
+
+/// Where a chapter jump goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ChapterJump {
+    /// A place in the file playing now.
+    Seek(f64),
+    /// The next part of a folder book, from its start.
+    NextPart,
+    /// The previous part of a folder book, from its start.
+    PrevPart,
+}
+
+/// Starts of the loaded book's chapters, in seconds, ascending.
+pub fn chapter_starts() -> Vec<f64> {
+    cur().as_ref().map(|c| c.chapters.iter().map(|ch| ch.start).collect()).unwrap_or_default()
+}
+
+/// Whether the folder book has a part before the one playing.
+pub fn has_prev_part() -> bool {
+    cur().as_ref().is_some_and(|c| c.is_book && c.part_index.is_some_and(|i| i > 0))
+}
+
+/// The next chapter from `pos`: its start, at most
+/// [`CHAPTER_JUMP_MAX_SECONDS`] ahead. Without a further chapter the file's
+/// end is the boundary: the next part when the book has one, else the last
+/// second (as the skip buttons clamp). `None`: nothing to do.
+pub fn chapter_jump_next(pos: f64, starts: &[f64], length: f64, has_next_part: bool) -> Option<ChapterJump> {
+    // Half a second of slack: right after a jump the position sits on the
+    // start it jumped to, and the next jump must not land there again.
+    if let Some(&b) = starts.iter().find(|&&s| s > pos + 0.5) {
+        return Some(ChapterJump::Seek(if b - pos > CHAPTER_JUMP_MAX_SECONDS { pos + CHAPTER_JUMP_MAX_SECONDS } else { b }));
+    }
+    if length > 0.0 && length - pos > CHAPTER_JUMP_MAX_SECONDS {
+        return Some(ChapterJump::Seek(pos + CHAPTER_JUMP_MAX_SECONDS));
+    }
+    if has_next_part {
+        return Some(ChapterJump::NextPart);
+    }
+    (length > 1.0 && length - 1.0 > pos).then_some(ChapterJump::Seek(length - 1.0))
+}
+
+/// The previous chapter from `pos`: the current chapter's start, or within
+/// its first [`CHAPTER_RESTART_SECONDS`] the one before; at most
+/// [`CHAPTER_JUMP_MAX_SECONDS`] back. Before the first chapter (or with
+/// none) the file's start is the chapter; from there the previous part of a
+/// folder book is the one before. Into the previous part it goes to its
+/// start: how long it is is not known before it loads.
+pub fn chapter_jump_prev(pos: f64, starts: &[f64], has_prev_part: bool) -> ChapterJump {
+    let pos = pos.max(0.0);
+    // The file's start counts as a boundary whether or not a chapter says so.
+    let mut bounds: Vec<f64> = std::iter::once(0.0).chain(starts.iter().copied().filter(|&s| s > 0.001)).collect();
+    bounds.dedup_by(|a, b| (*a - *b).abs() < 0.001);
+    let cur_i = bounds.iter().rposition(|&s| s <= pos + 0.001).unwrap_or(0);
+    let target = if pos - bounds[cur_i] > CHAPTER_RESTART_SECONDS {
+        bounds[cur_i]
+    } else if cur_i > 0 {
+        bounds[cur_i - 1]
+    } else if has_prev_part {
+        return ChapterJump::PrevPart;
+    } else {
+        0.0
+    };
+    ChapterJump::Seek(if pos - target > CHAPTER_JUMP_MAX_SECONDS { pos - CHAPTER_JUMP_MAX_SECONDS } else { target })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chapter_jump_next_rules() {
+        use ChapterJump::*;
+        let ch = [0.0, 60.0, 200.0, 1000.0];
+        assert_eq!(chapter_jump_next(10.0, &ch, 2000.0, false), Some(Seek(60.0)));
+        assert_eq!(chapter_jump_next(60.0, &ch, 2000.0, false), Some(Seek(200.0)), "standing on a start: the next one");
+        assert_eq!(chapter_jump_next(60.2, &ch, 2000.0, false), Some(Seek(200.0)));
+        // 800 s to the next chapter: five minutes at a time.
+        assert_eq!(chapter_jump_next(200.0, &ch, 2000.0, false), Some(Seek(500.0)));
+        assert_eq!(chapter_jump_next(500.0, &ch, 2000.0, false), Some(Seek(800.0)));
+        assert_eq!(chapter_jump_next(800.0, &ch, 2000.0, false), Some(Seek(1000.0)));
+        // Last chapter: the end of the file is the boundary.
+        assert_eq!(chapter_jump_next(1000.0, &ch, 2000.0, true), Some(Seek(1300.0)));
+        assert_eq!(chapter_jump_next(1800.0, &ch, 2000.0, true), Some(NextPart));
+        assert_eq!(chapter_jump_next(1800.0, &ch, 2000.0, false), Some(Seek(1999.0)));
+        assert_eq!(chapter_jump_next(1999.5, &ch, 2000.0, false), None);
+        // No chapters (a part of a folder book): the part is the chapter.
+        assert_eq!(chapter_jump_next(30.0, &[], 240.0, true), Some(NextPart));
+        assert_eq!(chapter_jump_next(30.0, &[], 3600.0, true), Some(Seek(330.0)));
+        assert_eq!(chapter_jump_next(30.0, &[], 0.0, false), None, "length unknown, nowhere to go");
+    }
+
+    #[test]
+    fn chapter_jump_prev_rules() {
+        use ChapterJump::*;
+        let ch = [0.0, 60.0, 200.0, 1000.0];
+        assert_eq!(chapter_jump_prev(100.0, &ch, false), Seek(60.0), "into a chapter: its start");
+        assert_eq!(chapter_jump_prev(62.0, &ch, false), Seek(0.0), "in its first 3 s: the one before");
+        assert_eq!(chapter_jump_prev(63.0, &ch, false), Seek(0.0), "exactly 3 s is still the first seconds");
+        assert_eq!(chapter_jump_prev(63.5, &ch, false), Seek(60.0));
+        // 700 s into a chapter: five minutes back, not its start.
+        assert_eq!(chapter_jump_prev(900.0, &ch, false), Seek(600.0));
+        assert_eq!(chapter_jump_prev(1001.0, &ch, false), Seek(701.0), "previous chapter 801 s back: capped");
+        // The first chapter's first seconds: the previous part, or the start.
+        assert_eq!(chapter_jump_prev(1.0, &ch, true), PrevPart);
+        assert_eq!(chapter_jump_prev(1.0, &ch, false), Seek(0.0));
+        // No chapters.
+        assert_eq!(chapter_jump_prev(120.0, &[], true), Seek(0.0));
+        assert_eq!(chapter_jump_prev(2.0, &[], true), PrevPart);
+        assert_eq!(chapter_jump_prev(1200.0, &[], true), Seek(900.0));
+        // Chapters starting late: the stretch before the first is one too.
+        assert_eq!(chapter_jump_prev(51.0, &[50.0, 100.0], false), Seek(0.0));
+    }
 
     #[test]
     fn settings_and_chapters() {

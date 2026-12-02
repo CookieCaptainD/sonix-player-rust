@@ -19,10 +19,17 @@ pub enum Key {
     PlayPause,
     Next,
     Prev,
-    /// The cable remote's centre button held: a step back...
-    StepBack,
-    /// ...and its release.
-    StepBackEnd,
+    /// Two clicks of a cable or USB-C remote's play/pause key: the next
+    /// chapter of a book (at most five minutes on), the next track otherwise.
+    ChapterNext,
+    /// Three clicks: back to the chapter's (track's) start, in its first
+    /// three seconds the previous one; a book at most five minutes back.
+    ChapterPrev,
+    /// The play/pause key held: one step of `input::handler::HOLD_STEP_SECONDS`
+    /// back or forward, then a second of play, repeated...
+    Seek { forward: bool, was_playing: bool },
+    /// ...until its release.
+    SeekEnd,
 }
 
 #[derive(Clone, Copy, Default)]

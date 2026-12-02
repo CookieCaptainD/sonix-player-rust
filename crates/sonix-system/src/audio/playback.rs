@@ -1006,6 +1006,10 @@ fn thread_main() {
 fn register_hooks() {
     let mut a = alsa_controls::hooks();
     a.audio_stopped = Some(|| player::status() == Status::Stopped);
+    // The level on a USB-C device too (alsa-controls.c calls
+    // usbaudio_apply_volume from apply_volume_hw): without it a dongle keeps
+    // the level it had when it was plugged in.
+    a.usb_volume = Some(super::usbaudio::apply_volume);
     alsa_controls::set_hooks(a);
     let mut u = super::usbaudio::hooks();
     u.set_output_device = Some(player::set_output_device);

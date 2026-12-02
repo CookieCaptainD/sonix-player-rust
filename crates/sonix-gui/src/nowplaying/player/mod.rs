@@ -14,7 +14,7 @@ pub use lyrics::reload as lyrics_reload;
 pub use modes::queue_position;
 pub use sheet::*;
 pub use track::{backdrop_image, cover_copy, cover_image, current_podcast_feed};
-pub use transport::{key_next, key_play_pause, key_prev, key_step_back, key_step_back_end, screen_next, screen_prev};
+pub use transport::{key_chapter_next, key_chapter_prev, key_next, key_play_pause, key_prev, key_seek, key_seek_end, screen_next, screen_prev};
 
 use layout::{chrome_accent, playing_local_file};
 use modes::*;
@@ -235,8 +235,9 @@ static WAS_LIVE: Ui<bool> = Ui::new(false);
 static LAST_SERIAL: Ui<u32> = Ui::new(0);
 static BOOK_LAST_STATUS: Ui<audio::Status> = Ui::new(audio::Status::Stopped);
 static EPISODE_LAST_STATUS: Ui<audio::Status> = Ui::new(audio::Status::Stopped);
-static STEP_BACK_ACTIVE: Ui<bool> = Ui::new(false);
-static STEP_BACK_WAS_PAUSED: Ui<bool> = Ui::new(false);
+/// A remote's play/pause key held: stepping, and whether to pause at the end.
+static HOLD_SEEK_ACTIVE: Ui<bool> = Ui::new(false);
+static HOLD_SEEK_WAS_PAUSED: Ui<bool> = Ui::new(false);
 
 // What plays.
 static LIVE_MODE: Ui<bool> = Ui::new(false);
