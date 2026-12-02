@@ -1,6 +1,6 @@
 //! LVGL for the tests: initialised once per test binary with a 480x720
 //! display that draws into memory, the theme built and the real fonts loaded
-//! from the C repo's assets/fonts. LVGL takes no locks, so the tests that use
+//! from the repository's assets/fonts. LVGL takes no locks, so the tests that use
 //! it run one at a time under `with_lvgl`.
 
 use crate::lv::sys::*;
@@ -16,16 +16,11 @@ unsafe extern "C" fn flush(disp: *mut lv_display_t, _area: *const lv_area_t, _px
     lv_display_flush_ready(disp);
 }
 
-fn c_root() -> std::path::PathBuf {
-    match std::env::var_os("SONIX_C_ROOT") {
-        Some(d) => d.into(),
-        None => std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../sonix-player/sonix-player"),
-    }
-}
-
 fn init() {
-    // The fonts' host fallback is assets/fonts under the working directory.
-    std::env::set_current_dir(c_root()).expect("C repo (SONIX_C_ROOT)");
+    // The fonts' host fallback is assets/fonts under the working directory:
+    // the repository root.
+    std::env::set_current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .expect("repository root");
     unsafe {
         lv_init();
         let d = lv_display_create(W, H);

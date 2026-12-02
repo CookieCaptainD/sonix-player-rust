@@ -1,7 +1,9 @@
 # Rust-Port von sonix-player – Machbarkeit und Plan
 
-Stand: Stufe 2 läuft. Eigenes Repo `C:\t\git\sonix-player-rust`; das C-Repo wird daneben unter
-`../sonix-player` erwartet und bleibt unverändert.
+Stand: Stufe 2 läuft. Eigenes Repo `C:\t\git\sonix-player-rust`, eigenständig: der C-Code, der bleibt
+(SQLite, stb, Decoder, Gearboy, `lv_conf.h`, `glibc_compat.h`), liegt unter `third_party/sonix-c`, das
+Toolchain-Skript unter `third_party/rockboxdev`, Fonts und Sprachdateien unter `assets/`
+(Herkunft: `third_party/README.md`). Das C-Repo ist nur noch Referenz für den Port, nicht für den Build.
 
 ## 1. Was der C-Build heute tut (Makefile)
 
@@ -83,7 +85,7 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    aus `jpdict_data.c` erzeugt, byte-identisch, GPL-3-Hinweis übernommen); 50 Tests.
    `kblayout` bekommt die Oberflächensprache als Parameter statt `lang_current()`.
 4. **Toolchain-Meilenstein:** ✅ Toolchain + nightly + `tools/build-r1.sh` + `check-abi`; ⏳ Start auf dem R1
-5. `sonix-ffi`: Fremdcode per `cc`, direkt aus dem C-Repo (`SONIX_C_ROOT`, Standard `../sonix-player/sonix-player`),
+5. `sonix-ffi`: Fremdcode per `cc`, aus `third_party/sonix-c` (aus dem C-Repo kopiert, Pfade wie dort),
    mit den Optionen des Makefiles (R1: `-march=mips32r2 -mno-madd4 -ffunction-sections`, `-include glibc_compat.h`;
    Decoder `-O3`, SQLite `-O2`). Bindings von Hand (kein bindgen → kein libclang nötig). Nur für Unix-Ziele;
    unter Windows bleibt das Crate leer, der C-Code ist Linux-only (z. B. `alac.c`).
@@ -97,7 +99,7 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
      dieselben Versionen/Optionen statt der System-Pakete. Mit allen Libs gelinkt: R1 1,06 MB gestrippt, check-abi ok,
      zusätzlich `libm.so.6`.
    * 5c ✅ LVGL 9.6.0: `build-deps.sh` klont das Tag nach `$SONIX_DEPS/lvgl` (wie der Selbst-Bootstrap im Makefile,
-     Versionsprüfung per `git describe`); gebaut werden alle `src/**/*.c` mit dem `lv_conf.h` des C-Repos,
+     Versionsprüfung per `git describe`); gebaut werden alle `src/**/*.c` mit `third_party/sonix-c/lv_conf.h`,
      `draw/sw` und `misc/lv_color*` mit `-O3`. Ohne `HOST_BUILD` (sonst will `lv_conf.h` SDL2-Header): der Host bekommt
      die Gerätetreiber fbdev/evdev; der SDL-Simulator kommt mit dem GUI-Port. `csrc/lvgl_glue.c` hält den Speicher der
      `font_ui_*` (LVGL selbst verweist über `LV_FONT_DEFAULT` darauf) und die Versionsnummer.
@@ -149,7 +151,7 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    `Hls::abort_handle` statt `hls_abort`), mdns (A-Record-Responder), webcgi (`sonix-list`, von `main`
    vor allem anderen geprüft), wifitransfer (thttpd/udp_server/Bind-Mount/Seite). Die Seite liegt als
    `crates/sonix-system/assets/wifitransfer.html`: aus dem C-String in `webpage.h` dekodiert (Ausgabe von
-   tools/web_to_c.py im C-Repo) -- bei Änderungen an web/index.html neu erzeugen.
+   tools/web_to_c.py im C-Original) -- bei Änderungen an dessen web/index.html neu übernehmen.
    `system/bluetooth` (nur Linux): ✅ dbuslite (eigener D-Bus-Client, gegen einen echten dbus-daemon
    getestet), btstack (bluez/bluealsa-Cache), airpods, btvolume, btlog, btplayer (MPRIS), bluetooth
    (Bring-up UART/bluetoothd/bluealsa ohne Shell, HCI-ioctls mit MIPS-Kodierung, Jobs, Pairing, Reconnect,
@@ -158,7 +160,7 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    `bluetooth::set_hooks` (power: Bildschirm an, sonixlink: Fernbedienungs-Peer), `btplayer::set_hooks`
    (Now-Playing, Tasten). Noch nicht auf dem Gerät gelaufen.
    `system/streaming` (läuft): ✅ `db` (sicherer SQLite-Wrapper, ohne unix gestubbt), streamturn, streamkeys
-   (Schlüssel per build.rs aus `$SONIX_STREAMKEYS_KEY` bzw. streaming-keys.key im C-Baum, wie das Makefile),
+   (Schlüssel per build.rs aus `$SONIX_STREAMKEYS_KEY` bzw. streaming-keys.key im Repo-Wurzelverzeichnis, nicht in git),
    Podcasts (podcast, podcastrss, podcastsubs, podcaststate, podcastcache, podcastdl, opml), Qobuz (qobuz,
    qobuzcache, qobuzsync), Tidal (tidal mit Device-Code-Login und BTS/DASH, tidalcache, tidalsync) und dafür
    `library::mp4flac`. Gemeinsames statt dreifach kopiert: `cachecore::Cache` (Download, Prebuffer, Prune,
@@ -203,7 +205,7 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
    capturende werden mit dem Objekt freigegeben), `Timer`, `Anim`, `Ui`/`UiRef`-Zellen für die Statics des
    UI-Threads (Borrows nie über LVGL-Aufrufe halten). Icons: `assets/icons.bin` + `icons_gen.rs` aus icons.c
    (`tools/gen_icons_rs.py`). Tests laufen gegen echtes LVGL mit Speicher-Display und den Fonts aus
-   `assets/fonts` des C-Repos (`testutil::with_lvgl`). ✅ fonts, theme, gui-Kern (post-Bridge mit eventfd,
+   `assets/fonts` (`testutil::with_lvgl`). ✅ fonts, theme, gui-Kern (post-Bridge mit eventfd,
    Notice, Modal, obj_alive), pagetimer, animpark, spinner, clocklabel, confirm, popover, toast, tabbar,
    corners, lowbattery, scrolltext. Offen: switcher/settingsrow/topbar/quickpanel + Player-Sheet (zyklisch
    verflochten), danach die Seiten (library, nowplaying, settings, audio, bluetooth, wireless, streaming,
@@ -216,7 +218,7 @@ Später ersetzbar durch Rust-Crates, wo es sich lohnt: `rusqlite` (bundled, baut
 cargo test --workspace            # Host, Unit-Tests
 cargo run                         # Host-Binary (Konsole)
 cargo run --features sdl          # Host mit SDL-Fenster (braucht CMake + C-Compiler)
-tools/build-all.sh [--yes] [--test]  # alles auf einem Linux-System: Pakete, nightly, C-Repo, Toolchain, Deps, Binary
+tools/build-all.sh [--yes] [--test]  # alles auf einem Linux-System: Pakete, nightly, Toolchain, Deps, Binary
 tools/build-deps.sh host|r1       # einmalig: freetype + Audio-Libs + LVGL nach $SONIX_DEPS
 tools/test-linux.sh               # Tests in WSL (SONIX_DEPS Standard ~/sonix-deps)
 tools/build-r1.sh                 # R1 (Linux/WSL): cargo +nightly r1, strip, check-abi

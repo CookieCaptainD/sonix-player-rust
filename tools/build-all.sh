@@ -3,10 +3,14 @@
 #
 #   1. system packages (Debian/Ubuntu: apt; elsewhere: checked and listed)
 #   2. Rust nightly with rust-src (rustup)
-#   3. the C repository (sonix-player: lv_conf.h, the third-party C, rockboxdev)
-#   4. the Rockbox cross toolchain (GCC 9, glibc 2.27, alsa, glib, dbus)
-#   5. FreeType, the audio libraries and LVGL (tools/build-deps.sh)
-#   6. the player (tools/build-r1.sh: cargo, strip, check-abi)
+#   3. the Rockbox cross toolchain (GCC 9, glibc 2.27, alsa, glib, dbus) with
+#      third_party/rockboxdev/rockboxdev.sh
+#   4. FreeType, the audio libraries and LVGL (tools/build-deps.sh)
+#   5. the player (tools/build-r1.sh: cargo, strip, check-abi)
+#
+# The C code the player keeps (SQLite, stb, decoders, Gearboy, lv_conf.h) is
+# vendored in third_party/sonix-c; nothing outside this repository is needed
+# except the downloads above.
 #
 # Every step is skipped when its result is already there, so the script can be
 # run again after a failure or after an update and only does what is missing.
@@ -22,12 +26,6 @@
 # Environment (all optional):
 #   SONIX_WORK          working directory for everything below
 #                       (default ~/.cache/sonix-player-rust)
-#   SONIX_C_REPO        checkout of the C repository (default: ../sonix-player
-#                       beside this repository if it exists, else cloned into
-#                       $SONIX_WORK/sonix-player)
-#   SONIX_C_URL         where to clone it from
-#                       (default https://github.com/Jepl4r/sonix-player.git)
-#   SONIX_C_REF         branch/tag/commit to check out after cloning (default: its default branch)
 #   ROCKBOX_TOOLCHAIN   toolchain prefix (default $SONIX_WORK/rockbox-toolchain)
 #   SONIX_DEPS          libraries (default $SONIX_WORK/deps)
 #   CARGO_TARGET_DIR    cargo output (default $SONIX_WORK/target)
@@ -49,18 +47,9 @@ done
 
 work="${SONIX_WORK:-$HOME/.cache/sonix-player-rust}"
 nightly="${RUST_NIGHTLY:-nightly}"
-c_url="${SONIX_C_URL:-https://github.com/Jepl4r/sonix-player.git}"
-if [ -n "${SONIX_C_REPO:-}" ]; then
-    c_repo="$SONIX_C_REPO"
-elif [ -d "$here/../sonix-player/sonix-player/src" ]; then
-    c_repo="$(cd "$here/../sonix-player" && pwd)"
-else
-    c_repo="$work/sonix-player"
-fi
 export ROCKBOX_TOOLCHAIN="${ROCKBOX_TOOLCHAIN:-$work/rockbox-toolchain}"
 export SONIX_DEPS="${SONIX_DEPS:-$work/deps}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$work/target}"
-export SONIX_C_ROOT="$c_repo/sonix-player"
 export RUST_NIGHTLY="$nightly"
 dist="${SONIX_DIST:-$here/dist}"
 cross="$ROCKBOX_TOOLCHAIN/bin/mipsel-rockbox-linux-gnu"
@@ -79,7 +68,7 @@ ask() {
 }
 
 # --------------------------------------------------------------------------
-step "1/6 system packages"
+step "1/5 system packages"
 # What rockboxdev.sh (binutils, GCC, glibc, glib), the configure scripts in
 # build-deps.sh, cc and cargo need.
 tools=(gcc g++ make patch tar gzip bzip2 xz wget curl git bison flex makeinfo
@@ -117,7 +106,7 @@ else
 fi
 
 # --------------------------------------------------------------------------
-step "2/6 Rust ($nightly + rust-src)"
+step "2/5 Rust ($nightly + rust-src)"
 [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
 if ! command -v rustup >/dev/null; then
     if ask "rustup is missing; install it from https://sh.rustup.rs (into ~/.cargo)?"; then
@@ -139,41 +128,20 @@ if command -v rustup >/dev/null; then
 fi
 
 # --------------------------------------------------------------------------
-step "3/6 C repository"
-if [ -f "$SONIX_C_ROOT/lv_conf.h" ]; then
-    echo "$c_repo ($(git -c safe.directory="*" -C "$c_repo" rev-parse --short HEAD 2>/dev/null || echo 'no git'))"
-elif [ "$check" = 0 ]; then
-    # The repository may be private: without a terminal git must fail instead
-    # of waiting for a user name forever.
-    [ -t 0 ] || export GIT_TERMINAL_PROMPT=0
-    if ! git clone "$c_url" "$c_repo"; then
-        rm -rf "$c_repo"
-        echo "cannot clone $c_url -- if it is private, give access (SSH key, credential helper)" >&2
-        echo "or set SONIX_C_URL (e.g. git@github.com:Jepl4r/sonix-player.git) or SONIX_C_REPO to a checkout" >&2
-        exit 1
-    fi
-    [ -z "${SONIX_C_REF:-}" ] || git -C "$c_repo" checkout -q "$SONIX_C_REF"
-else
-    missing+=("C repository at $c_repo (cloned from $c_url)")
-fi
-
-# --------------------------------------------------------------------------
-step "4/6 Rockbox toolchain -> $ROCKBOX_TOOLCHAIN"
+step "3/5 Rockbox toolchain -> $ROCKBOX_TOOLCHAIN"
 # Done when the compiler and the last library rockboxdev.sh installs (dbus) are
 # there.
 if [ -x "$cross-gcc" ] && [ -x "$cross-g++" ] && ls "$sysroot"/usr/lib/libdbus-1.so* >/dev/null 2>&1; then
     echo "present: $("$cross-gcc" -dumpversion)"
 elif [ "$check" = 1 ]; then
     missing+=("Rockbox toolchain at $ROCKBOX_TOOLCHAIN")
-elif [ ! -f "$SONIX_C_ROOT/rockboxdev/rockboxdev.sh" ]; then
-    echo "no rockboxdev.sh in $SONIX_C_ROOT" >&2; exit 1
 else
     # rockboxdev.sh is run from a copy: a Windows checkout carries it with CRLF
     # line ends, and it works in its current directory ($TMP=./tmp).
     rb="$work/rockboxdev"
     rm -rf "$rb/rockboxdev.sh" "$rb/toolchain-patches"
     mkdir -p "$rb"
-    cp -r "$SONIX_C_ROOT/rockboxdev/." "$rb/"
+    cp -r "$here/third_party/rockboxdev/." "$rb/"
     find "$rb" -maxdepth 1 -name '*.sh' -exec sed -i 's/\r$//' {} +
     # glib's configure finds libffi through pkg-config; it has to look in the
     # sysroot, not on the build machine.
@@ -184,7 +152,7 @@ else
 fi
 
 # --------------------------------------------------------------------------
-step "5/6 libraries -> $SONIX_DEPS"
+step "4/5 libraries -> $SONIX_DEPS"
 if [ "$check" = 1 ]; then
     [ -f "$SONIX_DEPS/r1/lib/libwavpack.a" ] && [ -f "$SONIX_DEPS/lvgl/lvgl.h" ] \
         && echo "present" || missing+=("libraries in $SONIX_DEPS (tools/build-deps.sh r1)")
@@ -214,7 +182,7 @@ if [ "$test" = 1 ]; then
     bash "$here/tools/test-linux.sh"
 fi
 
-step "6/6 sonix_player"
+step "5/5 sonix_player"
 bash "$here/tools/build-r1.sh"
 mkdir -p "$dist"
 out="$CARGO_TARGET_DIR/mipsel-unknown-linux-gnu/release/dist"

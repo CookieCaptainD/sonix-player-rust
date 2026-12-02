@@ -1,18 +1,16 @@
 //! The streaming-keys seal key, as the C Makefile writes build_gen/streamkeys_key.h:
-//! 32 bytes of hex from $SONIX_STREAMKEYS_KEY (default: streaming-keys.key in
-//! the C tree). Without it the build reads only a plain streaming-keys.ini.
+//! 32 bytes of hex from $SONIX_STREAMKEYS_KEY (default: streaming-keys.key at
+//! the repository root, not in git). Without it the build reads only a plain
+//! streaming-keys.ini.
 
 use std::{env, fs, path::PathBuf};
 
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let c_root = env::var_os("SONIX_C_ROOT")
+    let key_path = env::var_os("SONIX_STREAMKEYS_KEY")
         .map(PathBuf::from)
-        .unwrap_or_else(|| manifest.join("../../../sonix-player/sonix-player"));
-    let key_path =
-        env::var_os("SONIX_STREAMKEYS_KEY").map(PathBuf::from).unwrap_or_else(|| c_root.join("streaming-keys.key"));
+        .unwrap_or_else(|| manifest.join("../../streaming-keys.key"));
     println!("cargo:rerun-if-env-changed=SONIX_STREAMKEYS_KEY");
-    println!("cargo:rerun-if-env-changed=SONIX_C_ROOT");
     println!("cargo:rerun-if-changed={}", key_path.display());
 
     let key = match fs::read_to_string(&key_path) {

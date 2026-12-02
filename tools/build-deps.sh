@@ -24,7 +24,7 @@ jobs="$(nproc 2>/dev/null || echo 2)"
 
 case "$kind" in
 r1)
-    tc="${ROCKBOX_TOOLCHAIN:-$here/../sonix-player/sonix-player/rockbox-toolchain}"
+    tc="${ROCKBOX_TOOLCHAIN:-$here/rockbox-toolchain}"
     t="$tc/bin/mipsel-rockbox-linux-gnu"
     export PATH="$tc/bin:$PATH" # configure looks for ar/ranlib by triplet name
     # As LIB_CFLAGS in the Makefile; static into the same executable.
@@ -89,7 +89,7 @@ build libwavpack.a wavpack-5.6.0.tar.bz2 https://www.wavpack.com/wavpack-5.6.0.t
     --disable-apps --disable-man --disable-asm --enable-dsd --enable-legacy --without-libiconv-prefix
 
 # LVGL, as the Makefile's self-bootstrap: the v9.6.0 tag, shallow. Shared by
-# both kinds; sonix-ffi compiles it with the C repo's lv_conf.h.
+# both kinds; sonix-ffi compiles it with third_party/sonix-c/lv_conf.h.
 lvgl_ver=9.6.0
 if [ ! -f "$deps/lvgl/lvgl.h" ]; then
     echo "== lvgl $lvgl_ver"

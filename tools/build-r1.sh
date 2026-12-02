@@ -1,18 +1,17 @@
 #!/bin/bash
 # Release build for the HiBy R1, then the ABI check. Run under Linux/WSL from
 # anywhere; needs `rustup toolchain install nightly --component rust-src` and the
-# Rockbox toolchain (sonix-player/rockboxdev/rockboxdev.sh).
+# Rockbox toolchain (third_party/rockboxdev/rockboxdev.sh).
 #
-#   ROCKBOX_TOOLCHAIN   toolchain prefix (default: the C repo beside this one,
-#                       ../sonix-player/sonix-player/rockbox-toolchain,
-#                       as in the Makefile; e.g. /opt/rockbox-toolchain in WSL)
+#   ROCKBOX_TOOLCHAIN   toolchain prefix (default: rockbox-toolchain/ in this
+#                       repository; e.g. /opt/rockbox-toolchain in WSL)
 #   CARGO_TARGET_DIR    worth putting on a Linux filesystem under WSL (speed)
 #   RUST_NIGHTLY        rustup toolchain name (default nightly, e.g. nightly-2026-11-01)
 #
 # tools/build-all.sh does all of it, prerequisites included.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
-tc="${ROCKBOX_TOOLCHAIN:-$here/../sonix-player/sonix-player/rockbox-toolchain}"
+tc="${ROCKBOX_TOOLCHAIN:-$here/rockbox-toolchain}"
 cross="$tc/bin/mipsel-rockbox-linux-gnu"
 export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_GNU_LINKER="$cross-gcc"
 # The C parts (crates/sonix-ffi, cc crate) with the same compiler; their CPU

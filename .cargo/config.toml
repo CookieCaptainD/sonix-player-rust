@@ -1,16 +1,16 @@
 # HiBy R1: Ingenic X1600, MIPS32r2 little endian, o32 hard-float, glibc 2.22.
 #
 # mipsel-unknown-linux-gnu is a tier-3 Rust target: no prebuilt std, so it needs
-# nightly + rust-src and -Zbuild-std. Build (on Linux/WSL, where the Rockbox
-# toolchain from the C repo's sonix-player/rockboxdev lives; the C repo is
-# expected beside this one, at ../sonix-player):
+# nightly + rust-src and -Zbuild-std. Build on Linux/WSL with the Rockbox
+# toolchain (third_party/rockboxdev/rockboxdev.sh); tools/build-r1.sh sets the
+# linker and the C compilers from ROCKBOX_TOOLCHAIN. Directly:
 #
 #   rustup toolchain install nightly --component rust-src
 #   cargo +nightly r1
 #
-# The linker path is relative to this directory's parent (sonix-player-rust/).
+# The linker path is relative to this directory's parent (the repository root).
 [target.mipsel-unknown-linux-gnu]
-linker = "../sonix-player/sonix-player/rockbox-toolchain/bin/mipsel-rockbox-linux-gnu-gcc"
+linker = "rockbox-toolchain/bin/mipsel-rockbox-linux-gnu-gcc"
 rustflags = [
     # -march=mips32r2 in the C build (mul, madd, movn/movz, no load delay slots).
     "-C", "target-cpu=mips32r2",

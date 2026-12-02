@@ -2,3 +2,5 @@
 device_config.ini
 /deps
 /dist
+/rockbox-toolchain
+/streaming-keys.key

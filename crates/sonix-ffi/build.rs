@@ -1,18 +1,16 @@
-//! Compiles the third-party C code the player keeps, straight out of the C
-//! repository (`SONIX_C_ROOT`, default `../sonix-player/sonix-player` beside
-//! this repository), with the options the C Makefile uses.
+//! Compiles the third-party C code the player keeps, vendored in
+//! third_party/sonix-c (see third_party/README.md), with the options the C
+//! Makefile used.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The include root the C sources expect ("src/..."), lv_conf.h beside it.
 fn c_root() -> PathBuf {
-    if let Some(dir) = env::var_os("SONIX_C_ROOT") {
-        return PathBuf::from(dir);
-    }
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    manifest.join("../../../sonix-player/sonix-player")
+    manifest.join("../../third_party/sonix-c")
 }
 
 /// `$SONIX_DEPS/<kind>`, default `deps/<kind>` in this repository (as
@@ -52,9 +50,8 @@ fn main() {
     let root = c_root();
     let src = root.join("src");
     if !src.join("system/db/sqlite3_impl.c").exists() {
-        panic!("C sources not found under {} (set SONIX_C_ROOT)", root.display());
+        panic!("C sources not found under {}", root.display());
     }
-    println!("cargo:rerun-if-env-changed=SONIX_C_ROOT");
     println!("cargo:rerun-if-changed=csrc");
     for dir in ["system/db", "system/image", "system/decode"] {
         println!("cargo:rerun-if-changed={}", src.join(dir).display());
@@ -131,7 +128,7 @@ fn c_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// LVGL 9.6.0 (`$SONIX_DEPS/lvgl`, cloned by tools/build-deps.sh), every `.c`
-/// under src/ as in the Makefile, with the C repo's lv_conf.h. The software
+/// under src/ as in the Makefile, with third_party/sonix-c/lv_conf.h. The software
 /// renderer and the colour mixing at -O3, the rest at the profile's level.
 ///
 /// HOST_BUILD is not set: lv_conf.h would then want SDL2's headers. The host
