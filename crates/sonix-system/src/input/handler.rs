@@ -12,7 +12,10 @@
 //! - clicks (a press with its release) and whether the key is still held make
 //!   the gesture: 1, 2, 3 clicks are play/pause, next, previous; held after 0
 //!   or 2 clicks steps back, after 1 click forward, a step every
-//!   [`HOLD_PLAY_MS`] (the music heard in between) until the release;
+//!   [`HOLD_PLAY_MS`] (the music heard in between) until the release; held
+//!   after 3 clicks turns the volume down, after 4 up, a step at once, the
+//!   next after [`VOLUME_HOLD_DELAY_MS`], then every [`VOLUME_HOLD_PERIOD_MS`]
+//!   until the release;
 //! - a release more than [`DEBOUNCE_MS`] after the press it ends empties the
 //!   queue and does nothing (the hold it ended, if one ran, ends with it).
 //!
@@ -25,6 +28,11 @@ pub const DEBOUNCE_MS: u32 = 250;
 pub const HOLD_STEP_SECONDS: f64 = 10.0;
 /// What is heard between two steps.
 pub const HOLD_PLAY_MS: u32 = 1000;
+/// A held volume gesture: the first step at once, the second after this...
+pub const VOLUME_HOLD_DELAY_MS: u32 = 400;
+/// ...and the rest this far apart (5 steps a second: from a cable remote,
+/// with no screen in sight, every step should be heard before the next).
+pub const VOLUME_HOLD_PERIOD_MS: u32 = 200;
 
 /// Where an event came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,8 +113,11 @@ pub enum Gesture {
     /// One step of a hold ([`HOLD_STEP_SECONDS`]), repeated every
     /// [`HOLD_PLAY_MS`] while the key stays down.
     HoldStep { forward: bool, was_playing: bool },
-    /// The hold is over (released, or interrupted).
+    /// The seek hold is over (released, or interrupted).
     HoldEnd { was_playing: bool },
+    /// One volume step of a hold after 3 (down) or 4 (up) clicks; a volume
+    /// hold just stops, it has no end to act on.
+    VolumeStep { up: bool },
 }
 
 /// How a queue adds up.
@@ -127,11 +138,43 @@ struct Press {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldKind {
+    Seek { forward: bool },
+    Volume { up: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Hold {
     source: InputEventSource,
-    forward: bool,
+    kind: HoldKind,
     was_playing: bool,
     next_step: u32,
+}
+
+impl Hold {
+    fn step(&self) -> Gesture {
+        match self.kind {
+            HoldKind::Seek { forward } => Gesture::HoldStep { forward, was_playing: self.was_playing },
+            HoldKind::Volume { up } => Gesture::VolumeStep { up },
+        }
+    }
+
+    /// The pause between this step and the next; `first`: after the step
+    /// that started the hold.
+    fn period(&self, first: bool) -> u32 {
+        match self.kind {
+            HoldKind::Seek { .. } => HOLD_PLAY_MS,
+            HoldKind::Volume { .. } if first => VOLUME_HOLD_DELAY_MS,
+            HoldKind::Volume { .. } => VOLUME_HOLD_PERIOD_MS,
+        }
+    }
+
+    /// What ending it asks for: a seek hold gives the music back as it was.
+    fn end(&self, out: &mut Vec<Gesture>) {
+        if let HoldKind::Seek { .. } = self.kind {
+            out.push(Gesture::HoldEnd { was_playing: self.was_playing });
+        }
+    }
 }
 
 /// The gesture engine. `Default` is idle.
@@ -194,7 +237,7 @@ impl Gestures {
         self.tick(at, was_playing, out);
         if let Some(h) = self.hold.take() {
             // Any event of the key ends a hold; its release is used up by it.
-            out.push(Gesture::HoldEnd { was_playing: h.was_playing });
+            h.end(out);
             self.clear();
             if !down {
                 return;
@@ -230,8 +273,8 @@ impl Gestures {
             self.evaluate(due, was_playing, out);
         }
         if let Some(h) = self.hold.as_mut().filter(|h| reached(now, h.next_step)) {
-            h.next_step = now.wrapping_add(HOLD_PLAY_MS);
-            out.push(Gesture::HoldStep { forward: h.forward, was_playing: h.was_playing });
+            h.next_step = now.wrapping_add(h.period(false));
+            out.push(h.step());
         }
     }
 
@@ -241,7 +284,7 @@ impl Gestures {
     pub fn other_key(&mut self, now: u32, was_playing: &dyn Fn() -> bool, out: &mut Vec<Gesture>) {
         self.tick(now, was_playing, out);
         if let Some(h) = self.hold.take() {
-            out.push(Gesture::HoldEnd { was_playing: h.was_playing });
+            h.end(out);
             self.clear();
             return;
         }
@@ -255,7 +298,7 @@ impl Gestures {
     /// the node is gone); a running hold still gets its end.
     pub fn cancel(&mut self, out: &mut Vec<Gesture>) {
         if let Some(h) = self.hold.take() {
-            out.push(Gesture::HoldEnd { was_playing: h.was_playing });
+            h.end(out);
         }
         self.clear();
     }
@@ -270,10 +313,16 @@ impl Gestures {
         // Only the latest source's events count; the others are dropped.
         self.queue.retain(|p| p.source == s.source);
         if s.is_held {
-            let wp = was_playing();
-            let forward = s.clicks == 1;
-            self.hold = Some(Hold { source: s.source, forward, was_playing: wp, next_step: now.wrapping_add(HOLD_PLAY_MS) });
-            out.push(Gesture::HoldStep { forward, was_playing: wp });
+            let kind = match s.clicks {
+                1 => HoldKind::Seek { forward: true },
+                3 => HoldKind::Volume { up: false },
+                n if n >= 4 => HoldKind::Volume { up: true },
+                _ => HoldKind::Seek { forward: false },
+            };
+            let mut h = Hold { source: s.source, kind, was_playing: was_playing(), next_step: now };
+            h.next_step = now.wrapping_add(h.period(true));
+            out.push(h.step());
+            self.hold = Some(h);
             return;
         }
         self.queue.clear();
@@ -454,6 +503,66 @@ mod tests {
         assert_eq!(s.gestures(), vec![Gesture::HoldStep { forward: false, was_playing: false }]);
         s.ev(Headset, false, 1900);
         assert_eq!(s.gestures().last(), Some(&Gesture::HoldEnd { was_playing: false }));
+    }
+
+    #[test]
+    fn three_clicks_then_held_turns_the_volume_down_until_released() {
+        let mut s = Sim::new();
+        for t in [1000, 1200, 1400] {
+            s.click(Headset, t);
+        }
+        s.ev(Headset, true, 1600);
+        let start = 1600 + DEBOUNCE_MS;
+        s.run_to(start);
+        assert_eq!(s.log, vec![(start, Gesture::VolumeStep { up: false })], "a step at once");
+        s.run_to(start + VOLUME_HOLD_DELAY_MS + 2 * VOLUME_HOLD_PERIOD_MS);
+        assert_eq!(
+            s.log.iter().map(|l| l.0).collect::<Vec<_>>(),
+            vec![start, start + VOLUME_HOLD_DELAY_MS, start + VOLUME_HOLD_DELAY_MS + VOLUME_HOLD_PERIOD_MS, start + VOLUME_HOLD_DELAY_MS + 2 * VOLUME_HOLD_PERIOD_MS]
+        );
+        assert!(s.gestures().iter().all(|g| *g == Gesture::VolumeStep { up: false }));
+        let n = s.log.len();
+        s.ev(Headset, false, start + VOLUME_HOLD_DELAY_MS + 2 * VOLUME_HOLD_PERIOD_MS + 50);
+        s.run_to(9000);
+        assert_eq!(s.log.len(), n, "the release stops it, with no seek end");
+        assert!(!s.g.holding() && s.g.summary().is_none());
+    }
+
+    #[test]
+    fn four_clicks_then_held_turns_the_volume_up() {
+        let mut s = Sim::new();
+        for t in [1000, 1200, 1400, 1600] {
+            s.click(UsbC, t);
+        }
+        s.ev(UsbC, true, 1800);
+        s.run_to(1800 + DEBOUNCE_MS + VOLUME_HOLD_DELAY_MS);
+        assert_eq!(s.gestures(), vec![Gesture::VolumeStep { up: true }; 2]);
+        s.ev(UsbC, false, 2600);
+        assert_eq!(s.gestures().len(), 2);
+
+        // Four clicks without the hold are still the previous chapter.
+        let mut s = Sim::new();
+        for t in [1000, 1200, 1400, 1600] {
+            s.click(UsbC, t);
+        }
+        s.run_to(3000);
+        assert_eq!(s.gestures(), vec![Gesture::Prev]);
+    }
+
+    #[test]
+    fn a_volume_hold_ends_quietly_on_another_key_or_cancel() {
+        let mut g = Gestures::default();
+        let mut out = Vec::new();
+        for t in [0, 100, 200] {
+            g.key(Headset, true, false, t, &|| true, &mut out);
+            g.key(Headset, false, false, t + 50, &|| true, &mut out);
+        }
+        g.key(Headset, true, false, 300, &|| true, &mut out);
+        g.tick(300 + DEBOUNCE_MS, &|| true, &mut out);
+        assert_eq!(out, vec![Gesture::VolumeStep { up: false }]);
+        g.other_key(700, &|| true, &mut out);
+        assert!(!g.holding());
+        assert_eq!(out.len(), 1, "no HoldEnd for a volume hold");
     }
 
     #[test]

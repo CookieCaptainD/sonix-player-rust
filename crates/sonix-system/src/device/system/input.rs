@@ -701,6 +701,10 @@ fn run_gesture(g: Gesture) {
             crate::log_info!("input: play/pause released, the hold ends");
             key(Key::SeekEnd);
         }
+        Gesture::VolumeStep { up } => {
+            crate::log_info!("input: {} clicks + hold -> volume {}", if up { 4 } else { 3 }, if up { "up" } else { "down" });
+            apply_volume_step(if up { KEY_VOLUMEUP } else { KEY_VOLUMEDOWN });
+        }
     }
 }
 
