@@ -7,6 +7,7 @@ pub mod clocklabel;
 pub mod confirm;
 pub mod corners;
 pub mod display;
+pub mod filterbar;
 pub mod gridpage;
 pub mod gui;
 pub mod icons;

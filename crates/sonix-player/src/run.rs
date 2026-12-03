@@ -53,7 +53,7 @@ fn restore_saved_track() -> bool {
     let query = state::queue_load_query();
     if let Some((spec, spec_pos)) = &query {
         let value = (!spec.value.is_empty()).then_some(spec.value.as_str());
-        if let Some(ix) = Index::open(spec.kind, spec.filter, value, spec.order, spec.desc).filter(|ix| ix.count() > 0) {
+        if let Some(ix) = Index::open_matching(spec.kind, spec.filter, value, spec.order, spec.desc, &spec.query).map(|(ix, _)| ix).filter(|ix| ix.count() > 0) {
             // What was added to that queue by hand, each at the slot it sat at.
             let extra = state::queue_load_extra();
             player::restore_index(ix, (*spec_pos).max(0) as usize, &extra, &track, pos);

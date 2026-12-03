@@ -10,8 +10,10 @@ use crate::nowplaying::player;
 use crate::screens;
 use crate::shell::gui::{self, GuiConfig};
 use crate::shell::icons::*;
+use crate::shell::filterbar::{self, FilterBar};
 use crate::shell::keyboard::{self, Accept, Keyboard};
 use crate::shell::popover::{self, Item};
+use sonix_system::library::textmatch::{self, Query};
 use crate::shell::theme::{self, STYLE_CARD, STYLE_CARD_PRESSED, STYLE_ICON, STYLE_SCREEN, STYLE_TEXT, STYLE_TEXT_DIM};
 use crate::shell::{confirm, settingsrow, switcher, toast};
 use sonix_system::core::lang::{tr, trf};
@@ -431,9 +433,13 @@ fn rebuild_rows() {
     nl.style_text_color(accent, 0);
 
     let (picking, q, t) = pending(|p| (p.picking, p.qobuz_id, p.tidal_id));
+    // The filter narrows the playlists by name; "New playlist" always stays.
+    let query = Query::new(&QUERY.with(|q| q.clone()));
     let mut count = 0;
     if picking && q > 0 {
-        for p in qobuzsync::SYNC.playlists() {
+        let all = qobuzsync::SYNC.playlists();
+        for k in textmatch::filter_staged(&all, &query, |p| p.name.as_str()).0 {
+            let p = &all[k];
             add_row(list, &p.name, &tracks_subtitle(p.track_count as i64), RowKind::Qobuz(p.id));
             count += 1;
         }
@@ -442,7 +448,9 @@ fn rebuild_rows() {
             qobuzsync::SYNC.playlists_refresh(Some(qobuz_playlists_changed));
         }
     } else if picking && t > 0 {
-        for p in tidalsync::SYNC.playlists() {
+        let all = tidalsync::SYNC.playlists();
+        for k in textmatch::filter_staged(&all, &query, |p| p.name.as_str()).0 {
+            let p = &all[k];
             add_row(list, &p.name, &tracks_subtitle(p.track_count as i64), RowKind::Tidal(p.id.clone()));
             count += 1;
         }
@@ -450,12 +458,36 @@ fn rebuild_rows() {
             tidalsync::SYNC.playlists_refresh(Some(tidal_playlists_changed));
         }
     } else {
-        for name in playlists::names() {
-            add_row(list, &name, &tracks_subtitle(playlists::count_tracks(&name)), RowKind::Local);
+        let all = playlists::names();
+        for k in textmatch::filter_staged(&all, &query, |n| n.as_str()).0 {
+            let name = &all[k];
+            add_row(list, name, &tracks_subtitle(playlists::count_tracks(name)), RowKind::Local);
             count += 1;
         }
     }
-    EMPTY.obj().hidden(count > 0);
+    let empty = EMPTY.obj();
+    empty.text(&tr(if query.is_empty() { "playlist_empty_note" } else { "no_results" }));
+    empty.hidden(count > 0);
+}
+
+// ---------------------------------------------------------------------------
+// The filter
+// ---------------------------------------------------------------------------
+
+static QUERY: UiRef<String> = UiRef::new(String::new());
+static FILTER: Ui<Option<FilterBar>> = Ui::new(None);
+
+fn filter_changed(_: usize, query: &str) {
+    QUERY.with(|q| *q = query.to_owned());
+    rebuild_rows();
+}
+
+fn filter_layout(_: usize) {
+    let (Some(fb), Some(cfg)) = (FILTER.get(), CFG.with(|c| c.clone())) else { return };
+    let (y, h) = filterbar::list_area(fb, settingsrow::content_top(&cfg), cfg.screen_height);
+    let list = LIST.obj();
+    list.y(y);
+    list.height(h);
 }
 
 // ---------------------------------------------------------------------------
@@ -813,6 +845,8 @@ fn name_layer_show(initial: &str) {
     field.send_event(LV_EVENT_FOCUSED, std::ptr::null_mut());
     let l = NAME_LAYER.obj();
     l.hidden(false);
+    // Over the filter's field and keys, which were made after it.
+    l.move_foreground();
     l.move_foreground();
 }
 
@@ -894,6 +928,12 @@ fn show(title_key: &str, import_hidden: bool) {
     import_layer_hide();
     // Choosing where a track goes is not somewhere to import from.
     IMPORT_BTN.obj().hidden(import_hidden);
+    // Every opening starts with all of them.
+    QUERY.with(|q| q.clear());
+    if let Some(fb) = FILTER.get() {
+        filterbar::reset(fb);
+        filter_layout(0);
+    }
     rebuild_rows();
     if let Some(s) = screen() {
         switcher::switch_screen(s);
@@ -1031,6 +1071,16 @@ pub fn init(cfg: &GuiConfig) {
     let ib = corner_icon_button(screen, cfg, &ICON_IMPORT, import_open);
     ib.child(0).inspect(|g| g.style_image_recolor_opa(OPA_COVER, 0));
     IMPORT_BTN.set(Some(ib));
+    // The filter to its left.
+    let funnel = corner_icon_button(screen, cfg, filterbar::icon_funnel(), || {
+        if let Some(fb) = FILTER.get() {
+            filterbar::toggle(fb);
+        }
+    });
+    funnel.x(-cfg.padding - (56 + 6));
+    funnel.child(0).inspect(|g| g.style_image_recolor_opa(OPA_COVER, 0));
+    FILTER.set(Some(filterbar::create(screen, cfg, Some(funnel), 0, filter_changed, filter_layout)));
+    settingsrow::title_corner_slots(TITLE.get(), cfg, 2);
 
     // The import dialog. No chevron while it is up: the heading starts at the
     // margin and stops short of the close button.

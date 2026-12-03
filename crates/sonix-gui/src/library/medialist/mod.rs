@@ -27,6 +27,7 @@ use crate::lv::{self, sys::*, Obj, Style, Timer, Ui, UiRef};
 use crate::nowplaying::cover::CoverImage;
 use crate::nowplaying::{coverloader, player};
 use crate::screens;
+use crate::shell::filterbar::{self, FilterBar};
 use crate::shell::gui::{self, GuiConfig};
 use crate::shell::icons::*;
 use crate::shell::theme::{self, STYLE_SCREEN};
@@ -186,6 +187,7 @@ struct PanelW {
     body: Obj,  // fixed-height canvas the rows are placed on
     empty: Obj, // "nothing here" message
     corner: Obj,
+    funnel_btn: Obj,          // the filter, on every list but a playlist's
     reverse_btn: Option<Obj>, // Favourites: the list reversed (newest first)
     play_btn: Obj,            // circle-play
     sort_btn: Obj,            // A-Z / Z-A, by date, by year
@@ -293,6 +295,7 @@ const PANEL_C: PanelC = PanelC {
 };
 
 /// One entry of a list handed in as paths.
+#[derive(Clone)]
 struct Entry {
     name: String,
     path: Option<String>,
@@ -337,6 +340,10 @@ struct PanelD {
     ix: Option<Index>,
     window: Vec<Row>,
     entries: Vec<Entry>,
+    // Paths handed in, all of them: `entries` are the ones the filter keeps.
+    entries_all: Vec<Entry>,
+    // What the filter holds; "" for the whole list.
+    query: String,
     // Enough to reload the very same list under a different order.
     filter_value: String,
     // Inside one album: the artist it is credited to, so a track is only
@@ -372,6 +379,8 @@ impl PanelD {
             ix: None,
             window: Vec::new(),
             entries: Vec::new(),
+            entries_all: Vec::new(),
+            query: String::new(),
             filter_value: String::new(),
             album_artist: String::new(),
             title: String::new(),
@@ -967,6 +976,14 @@ pub fn open(title: &str, kind: List, filter: Filter, value: Option<&str>) {
     menus::reorder_stop(p);
     select::selection_stop(p);
 
+    // The same list in another order keeps what the filter holds; any other
+    // list starts whole.
+    let want_filter = filter_allowed(kind, if kind == List::Playlist { value_s } else { "" });
+    if !(REOPENING_RESORTED.get() && same_list && want_filter) {
+        filter_reset(p, want_filter);
+    }
+    let query = pd(p, |d| d.query.clone());
+
     show_if(w.reorder_btn, want_reorder);
     show_if(w.album_btn, want_album);
     show_if(Some(w.play_btn), want_play);
@@ -975,7 +992,8 @@ pub fn open(title: &str, kind: List, filter: Filter, value: Option<&str>) {
 
     // The heading stops where the corner shelf starts, and the shelf is a
     // different width on every one of these lists.
-    let corner_buttons = want_album as i32 + want_play as i32 + want_sort as i32 + want_reverse as i32 + want_reorder as i32;
+    let corner_buttons =
+        want_filter as i32 + want_album as i32 + want_play as i32 + want_sort as i32 + want_reverse as i32 + want_reorder as i32;
     pc_mut(p, |c| c.corner_slots = corner_buttons);
     settingsrow::title_corner_slots(Some(w.title_label), &cfg(), corner_buttons);
 
@@ -1010,8 +1028,11 @@ pub fn open(title: &str, kind: List, filter: Filter, value: Option<&str>) {
     w.empty.text(&tr(if most_played { "medialist_most_played_empty" } else { "library_empty_note" }));
     w.empty.width(if most_played { lv::pct(90) } else { lv::SIZE_CONTENT });
 
-    let ix = Index::open(kind, filter, value, order, desc);
+    let ix = Index::open_matching(kind, filter, value, order, desc, &query).map(|(ix, _)| ix);
     let count = ix.as_ref().map_or(0, |i| i.count() as i32);
+    if !query.is_empty() {
+        w.empty.text(&tr("no_results"));
+    }
     pd(p, |d| d.ix = ix);
     pc_mut(p, |c| {
         c.from_paths = false;
@@ -1112,8 +1133,11 @@ pub fn open_paths(title: &str, paths: &[String], names: Option<&[String]>, artis
     show_if(Some(w.sort_btn), false);
     show_if(w.album_btn, false);
     show_if(w.reverse_btn, false);
-    pc_mut(p, |c| c.corner_slots = 1);
-    settingsrow::title_corner_slots(Some(w.title_label), &cfg(), 1);
+    let want_filter = filter_allowed(List::Tracks, playlist.unwrap_or(""));
+    filter_reset(p, want_filter);
+    let slots = 1 + want_filter as i32;
+    pc_mut(p, |c| c.corner_slots = slots);
+    settingsrow::title_corner_slots(Some(w.title_label), &cfg(), slots);
 
     for i in 0..ROW_POOL {
         rows::row_drop_thumb(p, i);
@@ -1133,7 +1157,10 @@ pub fn open_paths(title: &str, paths: &[String], names: Option<&[String]>, artis
         })
         .collect();
     let count = entries.len() as i32;
-    pd(p, |d| d.entries = entries);
+    pd(p, |d| {
+        d.entries_all = entries.clone();
+        d.entries = entries;
+    });
     pc_mut(p, |c| c.count = count);
 
     w.body.height(model::body_height(p));
@@ -1250,6 +1277,56 @@ fn sel_blur_round(e: lv::Event) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The filter: the funnel narrows the list on screen as it is typed into
+// ---------------------------------------------------------------------------
+
+static FILTERS: Ui<[Option<FilterBar>; 3]> = Ui::new([None; 3]);
+
+fn filter_bar(p: usize) -> Option<FilterBar> {
+    FILTERS.get()[p]
+}
+
+fn filter_clicked(p: usize) {
+    if let Some(fb) = filter_bar(p) {
+        filterbar::toggle(fb);
+    }
+}
+
+fn filter_changed(p: usize, query: &str) {
+    pd(p, |d| d.query = query.to_owned());
+    model::panel_apply_filter(p);
+}
+
+/// The list gives the bar and the keys their room.
+fn filter_layout(p: usize) {
+    let (Some(fb), Some(w)) = (filter_bar(p), pw(p)) else { return };
+    let c = cfg();
+    let (y, h) = filterbar::list_area(fb, settingsrow::content_top(&c), c.screen_height);
+    w.list.y(y);
+    w.list.height(h);
+    rows::window_update(p);
+}
+
+/// A list that positions are kept by (a playlist's) is never filtered: a
+/// narrowed list would hand its own positions to a removal or a move.
+fn filter_allowed(kind: List, playlist: &str) -> bool {
+    kind != List::Playlist && playlist.is_empty()
+}
+
+/// The filter closed and forgotten, the funnel there or not, before another
+/// list fills the panel.
+fn filter_reset(p: usize, allowed: bool) {
+    pd(p, |d| d.query.clear());
+    if let Some(fb) = filter_bar(p) {
+        filterbar::reset(fb);
+        filter_layout(p);
+    }
+    if let Some(w) = pw(p) {
+        show_if(Some(w.funnel_btn), allowed);
+    }
+}
+
 fn build_panel(p: usize, screen: Obj, cfg: &GuiConfig, is_tracks: bool, slot_base: usize) {
     pc_mut(p, |c| {
         *c = PANEL_C;
@@ -1353,8 +1430,9 @@ fn build_panel(p: usize, screen: Obj, cfg: &GuiConfig, is_tracks: bool, slot_bas
     corner.style_pad_column(CORNER_GAP, 0);
 
     // The flex row lays the buttons out in the order they are made, left to
-    // right: the album grouping, hand-ordering, circle-play, the Favourites
-    // reverse, the sort.
+    // right: the filter, the album grouping, hand-ordering, circle-play, the
+    // Favourites reverse, the sort.
+    let funnel_btn = menus::corner_button(corner, filterbar::icon_funnel(), p, filter_clicked);
     let album_btn = is_tracks.then(|| menus::corner_button(corner, &ICON_ALBUM_CORNER, p, menus::album_order_clicked));
     let reorder_btn = is_tracks.then(|| menus::corner_button(corner, &ICON_REORDER, p, menus::reorder_clicked));
     let play_btn = menus::corner_button(corner, &ICON_CIRCLE_PLAY, p, menus::play_menu_clicked);
@@ -1416,6 +1494,11 @@ fn build_panel(p: usize, screen: Obj, cfg: &GuiConfig, is_tracks: bool, slot_bas
     // Last, so both sit above the rows they cover.
     let (index_bar, index_hint, index_hint_label) = index::index_build(p, screen, cfg);
 
+    // The filter's field and keys, over everything else on the page.
+    let mut f = FILTERS.get();
+    f[p] = Some(filterbar::create(screen, cfg, Some(funnel_btn), p, filter_changed, filter_layout));
+    FILTERS.set(f);
+
     PW[p].set(Some(PanelW {
         screen,
         title_label,
@@ -1423,6 +1506,7 @@ fn build_panel(p: usize, screen: Obj, cfg: &GuiConfig, is_tracks: bool, slot_bas
         body,
         empty,
         corner,
+        funnel_btn,
         reverse_btn,
         play_btn,
         sort_btn,

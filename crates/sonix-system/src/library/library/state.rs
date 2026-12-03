@@ -122,7 +122,7 @@ pub fn queue_save_query(spec: Option<&IndexSpec>, position: i32, extra: &[(Strin
     l.exec("DELETE FROM PLAYBACK_QUEUE_QUERY");
     if let Some(spec) = spec {
         if let Some(mut s) = l.prepare("INSERT INTO PLAYBACK_QUEUE_QUERY(id,kind,filter,ord,desc,value,pos,updated_at) VALUES(0,?,?,?,?,?,?,strftime('%s','now'))") {
-            s.bind_int(1, spec.kind as i32).bind_int(2, spec.filter as i32).bind_int(3, spec.order as i32).bind_int(4, spec.desc as i32).bind_text(5, &spec.value).bind_int(6, position);
+            s.bind_int(1, spec.kind as i32).bind_int(2, spec.filter as i32).bind_int(3, spec.order as i32).bind_int(4, spec.desc as i32).bind_text(5, &spec_value_stored(spec)).bind_int(6, position);
             s.step();
         }
     }
@@ -147,14 +147,32 @@ pub fn queue_load_query() -> Option<(IndexSpec, i32)> {
     if s.step() != Step::Row {
         return None;
     }
+    let stored = s.text_or_empty(4);
+    let (value, query) = match stored.split_once(QUERY_SEP) {
+        Some((v, q)) => (v.to_string(), q.to_string()),
+        None => (stored, String::new()),
+    };
     let spec = IndexSpec {
         kind: List::from_i32(s.int(0)).unwrap_or(List::Tracks),
         filter: Filter::from_i32(s.int(1)).unwrap_or(Filter::None),
         order: Order::from_i32(s.int(2)).unwrap_or(Order::Default),
         desc: s.int(3) != 0,
-        value: s.text_or_empty(4),
+        value,
+        query,
     };
     Some((spec, s.int(5)))
+}
+
+/// A filtered list's query rides in the value column behind this, so the
+/// table keeps its shape.
+const QUERY_SEP: char = '\u{1e}';
+
+fn spec_value_stored(spec: &IndexSpec) -> String {
+    if spec.query.is_empty() {
+        spec.value.clone()
+    } else {
+        format!("{}{QUERY_SEP}{}", spec.value, spec.query)
+    }
 }
 
 /// A full rewrite in one transaction.
