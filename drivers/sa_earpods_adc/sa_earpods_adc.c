@@ -49,7 +49,8 @@
  *  - sysfs earpods_adc_mv (read-only): the last ADC reading in mV, to find
  *    the windows for sea_volume_* on a given player and remote.
  *    sysfs earpods_adc_handshake (write 1): run the handshake again now.
- *    sysfs earpods_adc_capture (write 1): log 400 back-to-back readings.
+ *    sysfs earpods_adc_capture (write 1 or ms): read the line back to back
+ *    for 3 s and log the short pulses on it.
  *
  *  - resume no longer restarts polling while the switch is off, and the work
  *    does nothing while switched off or suspended.
@@ -84,6 +85,7 @@
 #include <linux/pm_wakeup.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/workqueue.h>
@@ -795,66 +797,117 @@ static ssize_t set_earpods_adc_handshake(struct device *dev, struct device_attri
 }
 
 /*
- * earpods_adc_capture: write 1 (or a sample interval in us, 100-5000,
- * default 250) to read the line back to back for EARPODS_CAPTURE_N samples
- * and log the trace -- to see what a button does between two 10 ms polls
- * (a pulse train, a tone, a short dip). Hold the button, then write. Polling
- * waits meanwhile (~100-300 ms); the bias is not touched.
+ * earpods_adc_capture: write 1 (3 s) or a duration in ms (200-5000) to read
+ * the line back to back (~300 us apart) for that long, and log only what
+ * stands out: every stretch more than EARPODS_CAPTURE_DEV_MV off the
+ * average, with its time, length and readings -- to see the short pulses a
+ * button press and release make between two 10 ms polls. Write, then press
+ * and release the button within the time. Polling waits meanwhile; the bias
+ * is not touched.
  */
-#define EARPODS_CAPTURE_N 400
-#define EARPODS_CAPTURE_PER_LINE 20
+#define EARPODS_CAPTURE_DEV_MV 25
+#define EARPODS_CAPTURE_GAP 4		/* quiet samples that still join two stretches */
+#define EARPODS_CAPTURE_CONTEXT 2	/* samples shown before and after a stretch */
+#define EARPODS_CAPTURE_SHOW 40		/* readings shown per stretch at most */
+#define EARPODS_CAPTURE_EVENTS 30	/* stretches logged at most */
 
 static ssize_t set_earpods_adc_capture(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
 {
 	struct earpods_adc *ea = dev_get_drvdata(dev);
-	unsigned long us = 0;
+	unsigned long ms = 0;
 	short *s;
+	u32 *t;
 	ktime_t t0;
-	s64 took;
-	int i, j, min = INT_MAX, max = INT_MIN, n = 0;
+	int i, j, n, cap, base, events = 0, min = INT_MAX, max = INT_MIN, valid = 0;
 	long sum = 0;
-	char line[EARPODS_CAPTURE_PER_LINE * 6 + 1];
+	char line[EARPODS_CAPTURE_SHOW * 6 + 1];
 
-	if (kstrtoul(buf, 0, &us))
+	if (kstrtoul(buf, 0, &ms))
 		return -EINVAL;
-	us = us <= 1 ? 250 : clamp_t(unsigned long, us, 100, 5000);
-	s = kmalloc(EARPODS_CAPTURE_N * sizeof(*s), GFP_KERNEL);
-	if (!s)
+	ms = ms <= 1 ? 3000 : clamp_t(unsigned long, ms, 200, 5000);
+	cap = ms * 10; /* a reading takes over 100 us; never more than this */
+	s = vmalloc(cap * sizeof(*s));
+	t = vmalloc(cap * sizeof(*t));
+	if (!s || !t) {
+		vfree(s);
+		vfree(t);
 		return -ENOMEM;
+	}
 
 	mutex_lock(&ea->lock);
 	if (ea->suspended || !ea->reg_on) {
 		mutex_unlock(&ea->lock);
-		kfree(s);
+		vfree(s);
+		vfree(t);
 		return -EAGAIN;
 	}
+	pr_info("earpods_adc: capture: %lu ms from now -- press and release the button\n", ms);
 	t0 = ktime_get();
-	for (i = 0; i < EARPODS_CAPTURE_N; i++) {
-		int mv = adc_read_channel_voltage(ea->channel);
+	for (n = 0; n < cap; n++) {
+		s64 us = ktime_to_us(ktime_sub(ktime_get(), t0));
+		int mv;
 
-		s[i] = mv < 0 ? -1 : mv;
+		if (us >= ms * 1000)
+			break;
+		mv = adc_read_channel_voltage(ea->channel);
+		s[n] = mv < 0 ? -1 : mv;
+		t[n] = (u32)us;
 		if (mv >= 0) {
 			min = min(min, mv);
 			max = max(max, mv);
 			sum += mv;
-			n++;
+			valid++;
 		}
-		usleep_range(us, us + us / 10);
+		usleep_range(100, 120);
 	}
-	took = ktime_to_us(ktime_sub(ktime_get(), t0));
 	mutex_unlock(&ea->lock);
 
-	pr_info("earpods_adc: capture: %d samples in %lld us (%lld us each), min %d max %d avg %ld mV\n",
-		EARPODS_CAPTURE_N, took, div_s64(took, EARPODS_CAPTURE_N),
-		n ? min : -1, n ? max : -1, n ? sum / n : -1L);
-	for (i = 0; i < EARPODS_CAPTURE_N; i += EARPODS_CAPTURE_PER_LINE) {
-		int len = 0;
-
-		for (j = i; j < i + EARPODS_CAPTURE_PER_LINE && j < EARPODS_CAPTURE_N; j++)
-			len += scnprintf(line + len, sizeof(line) - len, " %d", s[j]);
-		pr_info("earpods_adc: capture %03d:%s\n", i, line);
+	if (!valid) {
+		pr_info("earpods_adc: capture: no reading\n");
+		goto out;
 	}
-	kfree(s);
+	base = sum / valid;
+	pr_info("earpods_adc: capture: %d readings in %lu ms (~%d us apart), avg %d, min %d, max %d mV\n",
+		n, ms, n > 1 ? (int)(t[n - 1] / (n - 1)) : 0, base, min, max);
+
+	for (i = 0; i < n; i++) {
+		int start, end, quiet, lo = INT_MAX, hi = INT_MIN, from, to, len = 0;
+
+		if (s[i] < 0 || abs(s[i] - base) <= EARPODS_CAPTURE_DEV_MV)
+			continue;
+		start = end = i;
+		for (quiet = 0, j = i + 1; j < n && quiet <= EARPODS_CAPTURE_GAP; j++) {
+			if (s[j] >= 0 && abs(s[j] - base) > EARPODS_CAPTURE_DEV_MV) {
+				end = j;
+				quiet = 0;
+			} else {
+				quiet++;
+			}
+		}
+		for (j = start; j <= end; j++) {
+			if (s[j] < 0)
+				continue;
+			lo = min(lo, (int)s[j]);
+			hi = max(hi, (int)s[j]);
+		}
+		if (++events <= EARPODS_CAPTURE_EVENTS) {
+			from = max(0, start - EARPODS_CAPTURE_CONTEXT);
+			to = min(n - 1, end + EARPODS_CAPTURE_CONTEXT);
+			to = min(to, from + EARPODS_CAPTURE_SHOW - 1);
+			for (j = from; j <= to; j++)
+				len += scnprintf(line + len, sizeof(line) - len, " %d", s[j]);
+			pr_info("earpods_adc: capture: at %u.%03u ms, %u us long, %d..%d mV:%s%s\n",
+				t[start] / 1000, t[start] % 1000, t[end] - t[start], lo, hi, line,
+				to < min(n - 1, end + EARPODS_CAPTURE_CONTEXT) ? " ..." : "");
+		}
+		i = end;
+	}
+	pr_info("earpods_adc: capture: %d stretch(es) more than %d mV off %d mV%s\n",
+		events, EARPODS_CAPTURE_DEV_MV, base,
+		events > EARPODS_CAPTURE_EVENTS ? " (only the first ones logged)" : "");
+out:
+	vfree(s);
+	vfree(t);
 	return count;
 }
 
