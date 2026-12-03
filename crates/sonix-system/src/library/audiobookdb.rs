@@ -1244,7 +1244,7 @@ mod tests {
         assert_eq!(ix.window(0, 5).iter().map(|r| r.1.clone()).collect::<Vec<_>>(), vec![hobbit.clone()]);
         // Filtered: case folded, the stages in turn, nothing typed is all.
         let (f, st) = Index::open_matching(ListKind::All, "", ListOrder::Name, false, "HOB");
-        assert_eq!((f.count(), st), (1, Some(Stage::Ordered)));
+        assert_eq!((f.count(), st), (1, Some(Stage::All)));
         let (f, st) = Index::open_matching(ListKind::All, "", ListOrder::Name, false, "obbi");
         assert_eq!((f.count(), st), (1, Some(Stage::All)));
         let (f, st) = Index::open_matching(ListKind::All, "", ListOrder::Name, false, "hobbit loose");

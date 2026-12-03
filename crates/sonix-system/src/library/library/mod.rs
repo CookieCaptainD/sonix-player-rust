@@ -1692,7 +1692,7 @@ mod tests {
             let (y, _) = Index::open_matching(List::Years, Filter::None, None, Order::Default, false, "2003").unwrap();
             assert_eq!(y.count(), 1);
             let (artists, st) = Index::open_matching(List::Artists, Filter::None, None, Order::Default, false, "bo").unwrap();
-            assert_eq!((artists.count(), st), (1, Some(Stage::Ordered)));
+            assert_eq!((artists.count(), st), (1, Some(Stage::All)));
             assert!(Index::open(List::Tracks, Filter::Search, Some("zoo"), Order::Default, false).unwrap().count() == 1);
             assert_eq!(album_info("Hits").map(|a| a.year), Some(2003));
             assert_eq!(track_quality("/m/0.flac").0, Quality::Hifi);

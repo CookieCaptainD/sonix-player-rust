@@ -3,8 +3,8 @@
 //! not count) and tried in three stages, each only when the one before it
 //! found nothing:
 //!
-//!   1. `Ordered`: the name begins with the first word and the others follow
-//!      in order: "Harry Potter" is `harry%potter%`;
+//!   1. `Ordered`: every word, in the order typed, anywhere in the name:
+//!      "Harry Potter" is `%harry%potter%`;
 //!   2. `All`: every word anywhere: `%harry%` AND `%potter%`;
 //!   3. `Any`: one word is enough: `%harry%` OR `%potter%`.
 //!
@@ -52,12 +52,12 @@ impl Query {
         &self.words
     }
 
-    /// The stages worth trying, in order: one word makes `Any` the same as
-    /// `All`, so it is left out.
+    /// The stages worth trying, in order: one word makes all three the same,
+    /// so it is tried once, as `All`.
     pub fn stages(&self) -> &'static [Stage] {
         match self.words.len() {
             0 => &[],
-            1 => &Stage::ALL_STAGES[..2],
+            1 => &Stage::ALL_STAGES[1..2],
             _ => &Stage::ALL_STAGES,
         }
     }
@@ -67,7 +67,7 @@ impl Query {
     pub fn like_patterns(&self, stage: Stage) -> Vec<String> {
         match stage {
             Stage::Ordered => {
-                let mut p = String::new();
+                let mut p = String::from("%");
                 for w in &self.words {
                     escape_into(w, &mut p);
                     p.push('%');
@@ -94,9 +94,8 @@ impl Query {
         }
         match stage {
             Stage::Ordered => {
-                let Some(rest) = folded.strip_prefix(self.words[0].as_str()) else { return false };
-                let mut rest = rest;
-                for w in &self.words[1..] {
+                let mut rest = folded;
+                for w in &self.words {
                     match rest.find(w.as_str()) {
                         Some(at) => rest = &rest[at + w.len()..],
                         None => return false,
@@ -185,9 +184,12 @@ mod tests {
 
     #[test]
     fn first_stage_wins() {
-        // Begins with harry, potter after it: only the first.
+        // Harry, potter after it: only the first.
         assert_eq!(hits("Harry Potter"), (vec![NAMES[0]], Some(Stage::Ordered)));
         assert_eq!(hits("harry stein weisen"), (vec![NAMES[0]], Some(Stage::Ordered)));
+        // Not at the start either: "der ... weisen" sits inside the first.
+        assert_eq!(hits("der weisen"), (vec![NAMES[0]], Some(Stage::Ordered)));
+        assert_eq!(hits("rry pot"), (vec![NAMES[0]], Some(Stage::Ordered)));
     }
 
     #[test]
@@ -218,7 +220,7 @@ mod tests {
     #[test]
     fn like_patterns_escape() {
         let q = Query::new("100% a_b");
-        assert_eq!(q.like_patterns(Stage::Ordered), vec!["100\\%%a\\_b%".to_string()]);
+        assert_eq!(q.like_patterns(Stage::Ordered), vec!["%100\\%%a\\_b%".to_string()]);
         assert_eq!(q.like_patterns(Stage::All), vec!["%100\\%%".to_string(), "%a\\_b%".to_string()]);
         assert_eq!(sql_condition(Stage::Any, 2, "name", 2), "(foldcase(name) LIKE ?2 ESCAPE '\\' OR foldcase(name) LIKE ?3 ESCAPE '\\')");
         assert_eq!(sql_condition(Stage::Ordered, 1, "n", 1), "(foldcase(n) LIKE ?1 ESCAPE '\\')");
@@ -229,7 +231,8 @@ mod tests {
         let q = Query::new("a b");
         assert!(q.matches(Stage::Ordered, "a x b"));
         assert!(!q.matches(Stage::Ordered, "b a"));
-        assert!(!q.matches(Stage::Ordered, "xa b"));
+        assert!(q.matches(Stage::Ordered, "xa b"));
+        assert_eq!(Query::new("one").stages(), &[Stage::All]);
         // The same word twice needs two places.
         let q = Query::new("ab ab");
         assert!(!q.matches(Stage::Ordered, "ab"));
