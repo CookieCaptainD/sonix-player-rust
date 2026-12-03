@@ -131,6 +131,10 @@ run_one() {
 	ack=$(echo "$klog" | grep 'earpods_adc: apple:' | tail -n 1)
 	taken=0
 	echo "$ack" | grep -q 'took the ack' && taken=1
+	# Whether ALDO4 really is lowered now (low_ldo=1 lowers only for an
+	# accepted ack): the no-load level differs with it.
+	low=0
+	echo "$ack" | grep -q 'lowered until unplug' && low=1
 	after=$(echo "$ack" | sed -n 's/.* \([0-9][0-9]*\) mV now.*/\1/p')
 	{
 		echo "--- run $n: hold $hold ms, delay $delay ms, low_ldo $ldo"
@@ -138,7 +142,7 @@ run_one() {
 		echo "  idle after the ack: avg $avg mV, min $min, max $max (readings 1.5-2.5 s after switching on)"
 		[ "$CAPTURE" = 1 ] && echo "$klog" | grep 'hscap' | sed 's/^.*earpods_adc: /  /'
 	} >>"$LOG"
-	echo "$taken ${after:-0} $avg $min $max"
+	echo "$taken ${after:-0} $avg $min $max $low"
 }
 
 # --- the sweep --------------------------------------------------------------
@@ -162,36 +166,41 @@ for ldo in $LDOS; do
 			n=$((n + 1))
 			r=$(run_one $n $hold $delay $ldo)
 			set -- $r
-			echo "$n $hold $delay $ldo $1 $2 $3 $4 $5" >>"$RESULTS"
-			echo "run $n/$runs: hold $hold delay $delay low_ldo $ldo -> taken $1, after $2 mV, idle $3 mV"
+			echo "$n $hold $delay $ldo $1 $2 $3 $4 $5 $6" >>"$RESULTS"
+			echo "run $n/$runs: hold $hold delay $delay low_ldo $ldo -> taken $1, after $2 mV, idle $3 mV, ALDO4 lowered $6"
 		done
 	done
 done
 
 # --- the summary ------------------------------------------------------------
-# The no-load level per low_ldo: the highest idle of a run whose ack was
-# taken (the pulldown gone, nothing drawn). A taken run well below it has the
-# remote drawing current -- what we are looking for.
+# The no-load level per supply actually in force (ALDO4 at 3.3 V, or lowered
+# after an accepted ack): the highest idle of a run whose ack was taken (the
+# pulldown gone, nothing drawn). A taken run well below the level of its own
+# supply has the remote drawing current -- what we are looking for.
 {
 	echo
 	echo "=== summary ==="
-	echo "run hold delay low_ldo taken after_mV idle_avg idle_min idle_max"
+	echo "run hold delay low_ldo taken after_mV idle_avg idle_min idle_max lowered"
 	cat "$RESULTS"
 } >>"$LOG"
+taken_at=""
+while read -r n hold delay l taken after avg min max low; do
+	[ "$taken" = 1 ] && taken_at="$taken_at $hold/$delay"
+done <"$RESULTS"
+say "ack taken (hold/delay ms):${taken_at:- none}"
 found=0
-for ldo in $LDOS; do
-	ref=0
-	while read -r n hold delay l taken after avg min max; do
-		[ "$l" = "$ldo" ] && [ "$taken" = 1 ] && [ "$avg" -gt "$ref" ] && ref=$avg
+for supply in 0 1; do
+	ref=0 ok=0
+	while read -r n hold delay l taken after avg min max low; do
+		[ "$low" = "$supply" ] && [ "$taken" = 1 ] || continue
+		ok=$((ok + 1))
+		[ "$avg" -gt "$ref" ] && ref=$avg
 	done <"$RESULTS"
-	ok=0
-	while read -r n hold delay l taken after avg min max; do
-		[ "$l" = "$ldo" ] && [ "$taken" = 1 ] && ok=$((ok + 1))
-	done <"$RESULTS"
-	say "low_ldo $ldo: $ok runs with the ack taken; no-load level $ref mV"
-	[ "$ref" -gt 0 ] || continue
-	while read -r n hold delay l taken after avg min max; do
-		if [ "$l" = "$ldo" ] && [ "$taken" = 1 ] && [ "$avg" -lt $((ref - LOAD_MV)) ]; then
+	[ "$ok" -gt 0 ] || continue
+	if [ "$supply" = 1 ]; then name="ALDO4 lowered"; else name="ALDO4 at 3.3 V"; fi
+	say "$name: $ok runs with the ack taken; no-load level $ref mV"
+	while read -r n hold delay l taken after avg min max low; do
+		if [ "$low" = "$supply" ] && [ "$taken" = 1 ] && [ "$avg" -lt $((ref - LOAD_MV)) ]; then
 			say "  DRAWS CURRENT: run $n, hold $hold ms, delay $delay ms: idle $avg mV ($((ref - avg)) mV below)"
 			found=1
 		fi
