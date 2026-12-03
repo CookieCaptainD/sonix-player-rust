@@ -1,3 +1,2 @@
-# Built and run on Linux: keep LF in every checkout (a CRLF shell script
-# fails on the player).
+# Built on Linux: keep LF in every checkout.
 * text=auto eol=lf
