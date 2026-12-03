@@ -32,6 +32,20 @@
  *    the bias -- the timing measured on an iPod; it grounds the line
  *    actively, whether switching the bias off is accepted is not known.
  *
+ *  - sea_apple_low_ldo=1 (EXPERIMENTAL, default 0, needs sea_apple_handshake):
+ *    on the iPod the line drops to 2.08 V right at the end of the ack; the
+ *    remote may want that drop. The R1's bias comes from the AXP2101's ALDO4
+ *    (3.3 V, divided to ~2.5 V on the line), which the kernel pins to 3.3 V,
+ *    so it is lowered by writing the PMIC directly (i2c bus 0, 0x34, register
+ *    0x95, 100 mV steps from 500 mV) while the bias is off for the ack, to
+ *    sea_apple_low_ldo_mv (2600-3200, default 2800: ~2.1 V on the line).
+ *    Only for an Apple remote: the line before the ack must sit in the window
+ *    of the remote's pulldown (sea_apple_detect_min_mv..max_mv, default
+ *    1600-2100; 1829 measured on an R1), and after the ack the pulldown must
+ *    be gone, else 3.3 V is restored at once. Any other headset never sees a
+ *    changed voltage, and an Apple one gets 3.3 V back on every unplug, bias
+ *    off, switch off and unload.
+ *
  *  - sysfs earpods_adc_mv (read-only): the last ADC reading in mV, to find
  *    the windows for sea_volume_* on a given player and remote.
  *    sysfs earpods_adc_handshake (write 1): run the handshake again now.
@@ -39,9 +53,12 @@
  *  - resume no longer restarts polling while the switch is off, and the work
  *    does nothing while switched off or suspended.
  *
- * Hardware safety. This driver never drives the line, generates no signal
- * and changes no voltage: it only reads the ADC and switches the mic-bias
- * regulator the original driver already switches on every unplug. The
+ * Hardware safety. This driver never drives the line and generates no
+ * signal: it reads the ADC and switches the mic-bias regulator the original
+ * driver already switches on every unplug. The only voltage it changes is
+ * ALDO4 with sea_apple_low_ldo, and only downwards: it writes register 0x95
+ * only after reading it back as exactly 3.3 V (0x1c), writes only the
+ * voltage bits, never a value above 0x1c, and nothing else on the PMIC. The
  * handshake's off phase is bounded by constants to at most 30 ms (the
  * remote treats > 100 ms as an unplug) and runs at most once per bias
  * power-on and never more often than once a second. If the line does not
@@ -53,6 +70,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
+#include <linux/i2c.h>
 #include <linux/input.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
@@ -93,6 +111,20 @@ extern int get_switch_status(const char *name);
 #define EARPODS_HS_MIN_INTERVAL_MS 1000
 #define EARPODS_DEBOUNCE_MAX 5
 
+/*
+ * ALDO4 of the AXP2101 (R1: mic bias, 3.3 V, the kernel's only allowed
+ * value). Voltage register: bits 4:0 = (mV - 500) / 100, bits 7:5 left as
+ * they are. Read back as 0x1c on an R1, matching the regulator's 3300000 uV.
+ */
+#define EARPODS_PMIC_BUS 0
+#define EARPODS_PMIC_ADDR 0x34
+#define EARPODS_ALDO4_REG 0x95
+#define EARPODS_ALDO_MASK 0x1f
+#define EARPODS_ALDO_NORMAL 0x1c	/* 3.3 V */
+#define EARPODS_LOW_MV_MIN 2600
+#define EARPODS_LOW_MV_MAX 3200
+#define EARPODS_ALDO_CODE(mv) (((mv) - 500) / 100)
+
 enum earpods_state {
 	EARPODS_SETTLING = 1, /* just plugged in */
 	EARPODS_READY = 2,
@@ -120,6 +152,10 @@ struct earpods_adc_platform_data {
 	int apple_ack_mv;
 	int apple_ack_timeout_ms;
 	int apple_ack_hold_ms;
+	int apple_low_ldo;
+	int apple_low_ldo_mv;
+	int apple_detect_min_mv;
+	int apple_detect_max_mv;
 	int debug;
 };
 
@@ -142,6 +178,10 @@ static struct earpods_adc_platform_data earpods_adc_pdata = {
 	.apple_ack_mv = 1000,
 	.apple_ack_timeout_ms = 10,
 	.apple_ack_hold_ms = 8,
+	.apple_low_ldo = 0,
+	.apple_low_ldo_mv = 2800,
+	.apple_detect_min_mv = 1600,
+	.apple_detect_max_mv = 2100,
 	.debug = 0,
 };
 
@@ -172,7 +212,15 @@ module_param_named(sea_apple_ack_timeout_ms, earpods_adc_pdata.apple_ack_timeout
 MODULE_PARM_DESC(sea_apple_ack_timeout_ms, "longest wait for the line to fall (1-20, default 10)");
 module_param_named(sea_apple_ack_hold_ms, earpods_adc_pdata.apple_ack_hold_ms, int, 0644);
 MODULE_PARM_DESC(sea_apple_ack_hold_ms, "how long it stays low once it fell (1-10, default 8 as measured)");
-module_param_named(sea_debug, earpods_adc_pdata.debug, int, 0644);
+module_param_named(sea_apple_low_ldo, earpods_adc_pdata.apple_low_ldo, int, 0644);
+MODULE_PARM_DESC(sea_apple_low_ldo, "EXPERIMENTAL: lower ALDO4 during the ack, Apple remotes only (needs sea_apple_handshake)");
+module_param_named(sea_apple_low_ldo_mv, earpods_adc_pdata.apple_low_ldo_mv, int, 0644);
+MODULE_PARM_DESC(sea_apple_low_ldo_mv, "ALDO4 after the ack (2600-3200, default 2800; line ~0.76 of it)");
+module_param_named(sea_apple_detect_min_mv, earpods_adc_pdata.apple_detect_min_mv, int, 0644);
+MODULE_PARM_DESC(sea_apple_detect_min_mv, "line before the ack counts as an Apple remote's pulldown from (default 1600)");
+module_param_named(sea_apple_detect_max_mv, earpods_adc_pdata.apple_detect_max_mv, int, 0644);
+MODULE_PARM_DESC(sea_apple_detect_max_mv, "... up to (default 2100)");
+module_param_named(sea_debug,earpods_adc_pdata.debug, int, 0644);
 MODULE_PARM_DESC(sea_debug, "1: log ADC readings that change by more than 30 mV");
 
 struct earpods_key {
@@ -214,6 +262,7 @@ struct earpods_adc {
 	bool hs_ran;
 	unsigned long powered_at; /* jiffies of the last bias power-on */
 	unsigned long hs_last;
+	bool ldo_low; /* ALDO4 lowered by us, to be restored */
 	int last_mv;
 	int logged_mv;
 };
@@ -368,6 +417,78 @@ static void earpods_scan(struct earpods_adc *ea, int mv)
 /* mic bias and the Apple handshake                                          */
 /* ------------------------------------------------------------------------ */
 
+/* One register of the PMIC, past the axp20x driver (its regmap does not
+ * know; only the voltage bits of ALDO4 are touched, which nothing else in
+ * the kernel writes while the regulator is pinned to 3.3 V). */
+static int earpods_pmic_read(u8 reg)
+{
+	struct i2c_adapter *adap = i2c_get_adapter(EARPODS_PMIC_BUS);
+	union i2c_smbus_data d;
+	int ret;
+
+	if (!adap)
+		return -ENODEV;
+	ret = i2c_smbus_xfer(adap, EARPODS_PMIC_ADDR, 0, I2C_SMBUS_READ, reg, I2C_SMBUS_BYTE_DATA, &d);
+	i2c_put_adapter(adap);
+	return ret < 0 ? ret : d.byte;
+}
+
+static int earpods_pmic_write(u8 reg, u8 val)
+{
+	struct i2c_adapter *adap = i2c_get_adapter(EARPODS_PMIC_BUS);
+	union i2c_smbus_data d;
+	int ret;
+
+	if (!adap)
+		return -ENODEV;
+	d.byte = val;
+	ret = i2c_smbus_xfer(adap, EARPODS_PMIC_ADDR, 0, I2C_SMBUS_WRITE, reg, I2C_SMBUS_BYTE_DATA, &d);
+	i2c_put_adapter(adap);
+	return ret;
+}
+
+/* ALDO4 from 3.3 V down to sea_apple_low_ldo_mv. Only from exactly 3.3 V,
+ * only downwards; anything unexpected leaves it alone. */
+static bool earpods_ldo_lower(struct earpods_adc *ea)
+{
+	int code = EARPODS_ALDO_CODE(clampi(earpods_adc_pdata.apple_low_ldo_mv,
+					    EARPODS_LOW_MV_MIN, EARPODS_LOW_MV_MAX));
+	int v = earpods_pmic_read(EARPODS_ALDO4_REG);
+
+	if (v < 0) {
+		pr_warn("earpods_adc: apple: ALDO4 unreadable (%d); voltage left alone\n", v);
+		return false;
+	}
+	if ((v & EARPODS_ALDO_MASK) != EARPODS_ALDO_NORMAL) {
+		pr_warn("earpods_adc: apple: ALDO4 reads 0x%02x, not 3.3 V; voltage left alone\n", v);
+		return false;
+	}
+	if (code >= EARPODS_ALDO_NORMAL)
+		return false;
+	if (earpods_pmic_write(EARPODS_ALDO4_REG, (v & ~EARPODS_ALDO_MASK) | code)) {
+		pr_warn("earpods_adc: apple: ALDO4 write failed; voltage left alone\n");
+		return false;
+	}
+	ea->ldo_low = true;
+	return true;
+}
+
+/* Back to 3.3 V if we lowered it; kept pending (and retried at the next
+ * bias off) if the bus fails. */
+static void earpods_ldo_restore(struct earpods_adc *ea)
+{
+	int v;
+
+	if (!ea->ldo_low)
+		return;
+	v = earpods_pmic_read(EARPODS_ALDO4_REG);
+	if (v < 0 || earpods_pmic_write(EARPODS_ALDO4_REG, (v & ~EARPODS_ALDO_MASK) | EARPODS_ALDO_NORMAL)) {
+		pr_err("earpods_adc: apple: ALDO4 could not be set back to 3.3 V (a reboot does)\n");
+		return;
+	}
+	ea->ldo_low = false;
+}
+
 static void earpods_mic_power(struct earpods_adc *ea, bool on)
 {
 	if (!ea->reg || ea->reg_on == on)
@@ -381,6 +502,8 @@ static void earpods_mic_power(struct earpods_adc *ea, bool on)
 		ea->powered_at = jiffies;
 		ea->hs_pending = true;
 	} else {
+		/* The next power-on (and its handshake) starts from 3.3 V. */
+		earpods_ldo_restore(ea);
 		regulator_disable(ea->reg);
 		ea->reg_on = false;
 		ea->hs_pending = false;
@@ -400,6 +523,7 @@ static void earpods_apple_handshake(struct earpods_adc *ea)
 	int hold = clampi(pd->apple_ack_hold_ms, 1, EARPODS_HS_HOLD_MAX_MS);
 	unsigned long due = ea->powered_at + msecs_to_jiffies(delay);
 	int before, mv = -1, waited;
+	bool apple_like, lowered = false;
 
 	ea->hs_pending = false;
 	if (!pd->apple_handshake || !ea->reg || !ea->reg_on)
@@ -416,6 +540,11 @@ static void earpods_apple_handshake(struct earpods_adc *ea)
 	if (time_before(jiffies, due))
 		msleep(jiffies_to_msecs(due - jiffies));
 	before = adc_read_channel_voltage(ea->channel);
+	/* The remote's 17.2 kOhm pulldown puts the line in a narrow window
+	 * (1829 mV on an R1); a plain headset's mic sits elsewhere. Only
+	 * then is the supply ever lowered. */
+	apple_like = pd->apple_low_ldo && before >= pd->apple_detect_min_mv &&
+		     before <= pd->apple_detect_max_mv;
 
 	if (regulator_disable(ea->reg)) {
 		pr_warn("earpods_adc: apple: mic bias will not switch off; no handshake\n");
@@ -427,26 +556,41 @@ static void earpods_apple_handshake(struct earpods_adc *ea)
 		if (mv >= 0 && mv < pd->apple_ack_mv)
 			break;
 	}
-	if (waited < fall_max)
+	if (waited < fall_max) {
+		/* While the line is low: the bias comes back at the lower
+		 * voltage, as the iPod's line goes to 2.08 V at the ack's end. */
+		if (apple_like)
+			lowered = earpods_ldo_lower(ea);
 		usleep_range(hold * 1000, hold * 1000 + 100);
+	}
 	if (regulator_enable(ea->reg)) {
 		/* Leave it off rather than toggling again; the next poll
 		 * tries to switch it on like after an unplug. */
 		ea->reg_on = false;
+		earpods_ldo_restore(ea);
 		pr_err("earpods_adc: apple: mic bias will not switch back on\n");
 	}
 
 	if (waited < fall_max) {
 		int after;
+		bool taken;
 
 		/* An accepted ack takes the remote's pulldown away: the line
 		 * settles higher than before the ack (on the iPod 2.4 V before,
-		 * the full supply after). */
+		 * the full supply after). Still true at the lowered supply:
+		 * ~2.1 V without the pulldown, ~1.5 V with it. */
 		msleep(EARPODS_HS_CHECK_MS);
 		after = adc_read_channel_voltage(ea->channel);
-		pr_info("earpods_adc: apple: ack sent (line %d mV before, below %d mV after %d ms, held %d ms); %d mV now: %s\n",
+		taken = after > before + 100;
+		if (lowered && !taken)
+			earpods_ldo_restore(ea);
+		pr_info("earpods_adc: apple: ack sent (line %d mV before, below %d mV after %d ms, held %d ms); %d mV now: %s; ALDO4 %s\n",
 			before, pd->apple_ack_mv, waited + 1, hold, after,
-			after > before + 100 ? "pulldown gone, the remote took the ack" : "no change, not taken (or no Apple remote)");
+			taken ? "pulldown gone, the remote took the ack" : "no change, not taken (or no Apple remote)",
+			!pd->apple_low_ldo ? "unchanged (sea_apple_low_ldo=0)" :
+			!apple_like ? "unchanged (line before the ack outside sea_apple_detect_*: no Apple remote)" :
+			!lowered ? "unchanged (see above)" :
+			taken ? "lowered until unplug" : "lowered and set back to 3.3 V");
 	} else {
 		pr_info("earpods_adc: apple: the line stayed at %d mV for %d ms (shared or slow regulator?); no ack\n",
 			mv, fall_max);
@@ -688,9 +832,10 @@ static int earpods_adc_probe(struct platform_device *pdev)
 		goto err_input;
 
 	adc_enable();
-	pr_info("earpods_adc: channel %d, %d buttons, raw %d, debounce %d, apple handshake %s\n",
+	pr_info("earpods_adc: channel %d, %d buttons, raw %d, debounce %d, apple handshake %s, low ALDO4 %s\n",
 		ea->channel, ea->nkeys, pd->raw_mode, clampi(pd->debounce_polls, 1, EARPODS_DEBOUNCE_MAX),
-		pd->apple_handshake ? "on (experimental)" : "off");
+		pd->apple_handshake ? "on (experimental)" : "off",
+		pd->apple_low_ldo ? "on (experimental)" : "off");
 	return 0;
 
 err_input:
