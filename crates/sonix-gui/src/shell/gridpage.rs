@@ -134,6 +134,40 @@ pub fn build(screen: Obj, cfg: &GuiConfig, entries: &[Entry], columns: i32, rows
     grid
 }
 
+/// The search field over a section's tiles: it looks like the field it
+/// opens (the search page, where the typing happens) and is the grid's first
+/// child, so it scrolls and hides with the tiles. Again after set_entries.
+pub fn search_field(grid: Obj, placeholder: &str, open: fn()) -> Obj {
+    let f = Obj::button(grid);
+    f.size(lv::pct(100), 62);
+    f.add_style(&STYLE_CARD, 0);
+    f.add_style(&STYLE_CARD_PRESSED, LV_STATE_PRESSED);
+    f.style_radius(12, 0);
+    f.style_border_width(0, 0);
+    f.style_shadow_width(0, 0);
+    f.style_pad_hor(14, 0);
+    f.style_pad_column(10, 0);
+    f.event_bubble(true);
+    f.flex_flow(LV_FLEX_FLOW_ROW);
+    f.flex_align(LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    f.on(LV_EVENT_CLICKED, move |_| {
+        if !swiping() {
+            open()
+        }
+    });
+    let icon = Obj::image(f);
+    icon.src(&*super::icons::ICON_SEARCH);
+    icon.add_style(&STYLE_ICON, 0);
+    let label = Obj::label(f);
+    label.text(&tr(placeholder));
+    label.add_style(&STYLE_TEXT_DIM, 0);
+    label.style_text_font(font::ui24(), 0);
+    label.long_mode(LV_LABEL_LONG_MODE_DOTS);
+    label.flex_grow(1);
+    f.move_to_index(0);
+    f
+}
+
 /// More entries than the grid shows: it scrolls, tiles keeping their size.
 pub fn set_scrolling(grid: Option<Obj>) {
     let Some(g) = grid else { return };

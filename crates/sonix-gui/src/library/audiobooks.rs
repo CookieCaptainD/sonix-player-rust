@@ -2,7 +2,9 @@
 //! authors/series page (windowed pools of rows), the options, the skip
 //! controls and the scan page.
 
-use crate::library::audiobookextras;
+use crate::library::{audiobookextras, search};
+use crate::shell::filterbar::{self, FilterBar};
+use sonix_system::library::textmatch::{self, Query};
 use crate::lv::{self, font, sys::*, Event, Obj, Timer, Ui, UiRef, RADIUS_CIRCLE, SIZE_CONTENT};
 use crate::lv::{OPA_COVER, OPA_TRANSP};
 use crate::nowplaying::cover::CoverImage;
@@ -256,6 +258,8 @@ struct Books {
     value: String,
     /// The book playing now, for the mark.
     np_book: String,
+    /// What the filter holds ("" for the whole list).
+    query: String,
 }
 static BOOKS: UiRef<Books> = UiRef::new(Books {
     index: None,
@@ -265,7 +269,60 @@ static BOOKS: UiRef<Books> = UiRef::new(Books {
     list: ListId::Library,
     value: String::new(),
     np_book: String::new(),
+    query: String::new(),
 });
+
+// The filters, one on each list page.
+const FILTER_BOOKS: usize = 0;
+const FILTER_NAMES: usize = 1;
+static FILTERS: Ui<[Option<FilterBar>; 2]> = Ui::new([None; 2]);
+static CONTENT_TOP: Ui<i32> = Ui::new(0);
+static SCREEN_H: Ui<i32> = Ui::new(0);
+
+fn filter(tag: usize) -> Option<FilterBar> {
+    FILTERS.get()[tag]
+}
+
+/// The list makes room for the bar and the keys.
+fn filter_layout(tag: usize) {
+    let (Some(fb), Some(list)) = (filter(tag), if tag == FILTER_BOOKS { BOOK_LIST.get() } else { NAMES_LIST.get() }) else { return };
+    let (y, h) = filterbar::list_area(fb, CONTENT_TOP.get(), SCREEN_H.get());
+    list.y(y);
+    list.height(h);
+    if tag == FILTER_BOOKS {
+        window_update();
+    } else {
+        names_window_update();
+    }
+}
+
+fn filter_changed(tag: usize, query: &str) {
+    if tag == FILTER_BOOKS {
+        books(|b| b.query = query.to_owned());
+        reload_books();
+    } else {
+        NAMES_QUERY.with(|q| *q = query.to_owned());
+        names_apply_filter();
+    }
+}
+
+/// Another list on the page: the filter of the one before goes.
+fn filter_reset(tag: usize) {
+    if let Some(fb) = filter(tag) {
+        filterbar::reset(fb);
+        filter_layout(tag);
+    }
+}
+
+fn filter_button(screen: Obj, cfg: &GuiConfig, tag: usize) -> Obj {
+    let b = corner_button(screen, cfg, 1, filterbar::icon_funnel(), None);
+    b.on(LV_EVENT_CLICKED, move |_| {
+        if let Some(fb) = filter(tag) {
+            filterbar::toggle(fb);
+        }
+    });
+    b
+}
 
 fn books<R>(f: impl FnOnce(&mut Books) -> R) -> R {
     BOOKS.with(f)
@@ -286,9 +343,9 @@ fn books_kind(list: ListId) -> ListKind {
 }
 
 fn books_index_open() -> Index {
-    let (list, value) = books(|b| (b.list, b.value.clone()));
+    let (list, value, query) = books(|b| (b.list, b.value.clone(), b.query.clone()));
     let (order, desc) = list.sort().order();
-    Index::open(books_kind(list), &value, order, desc)
+    Index::open_matching(books_kind(list), &value, order, desc, &query).0
 }
 
 /// The book's (name, path), read through a band around it. None for a
@@ -363,7 +420,7 @@ fn row_bind(i: usize, index: i32) {
 
 /// A book's own file, or a folder book's first part: its picture, else the
 /// cover beside it.
-fn cover_source(book: &str) -> String {
+pub fn cover_source(book: &str) -> String {
     if !audiobookdb::is_folder_book(book) {
         return book.to_owned();
     }
@@ -473,7 +530,8 @@ fn reload_books() {
     BOOK_BODY.obj().height(if count > 0 { count * ROW_PITCH } else { 1 });
     BOOK_LIST.obj().scroll_to_y(0, false);
     let empty = BOOKS_EMPTY.obj();
-    empty.text(&books_empty_text(list));
+    let filtered = books(|b| !b.query.is_empty());
+    empty.text(&if filtered { tr("no_results") } else { books_empty_text(list) });
     empty.hidden(count != 0);
     BOOKS_SORT_ICON.obj().src(&**list.sort().icon());
     refresh_playmarks();
@@ -485,7 +543,9 @@ fn books_open(list: ListId, value: &str, title: &str) {
     books(|b| {
         b.list = list;
         b.value = value.to_owned();
+        b.query.clear();
     });
+    filter_reset(FILTER_BOOKS);
     BOOKS_TITLE.obj().text(title);
     reload_books();
     if let Some(s) = BOOKS_SCREEN.get() {
@@ -514,8 +574,14 @@ fn play_from(book: &str, file: &str, seconds: f64) {
     device_state::play_list_ordered_at(&list, start.unwrap_or(0), at);
 }
 
+/// An author's or a series' books, as their row on the names page opens them.
+pub fn open_books_of(series: bool, value: &str) {
+    let kind = if series { ListId::SeriesBooks } else { ListId::AuthorBooks };
+    books_open(kind, value, &shown_name(value));
+}
+
 /// From where it was left.
-fn play_book(book: &str) {
+pub fn play_book(book: &str) {
     let Some((file, resume)) = audiobook::resume_point(book) else { return };
     play_from(book, &file, resume);
     audiobookdb::touch(book); // last listened moves it to the top
@@ -539,12 +605,13 @@ fn build_books_page(cfg: &GuiConfig) {
     BOOKS_SCREEN.set(Some(screen));
     screen.add_style(&STYLE_SCREEN, 0);
     let title = settingsrow::title(screen, cfg, "audiobooks");
-    settingsrow::title_corner_slots(Some(title), cfg, 1);
+    settingsrow::title_corner_slots(Some(title), cfg, 2);
     BOOKS_TITLE.set(Some(title));
     let sort = corner_button(screen, cfg, 0, &ICON_SORT_AZ, Some(|e: Event| {
         sort_menu_show(e.current_target(), books(|b| b.list), reload_books)
     }));
     BOOKS_SORT_ICON.set(sort.child(0));
+    let funnel = filter_button(screen, cfg, FILTER_BOOKS);
 
     let width = cfg.screen_width - 2 * cfg.padding;
     let (list, body, empty) = make_viewport(screen, cfg, width, window_update);
@@ -617,6 +684,15 @@ fn build_books_page(cfg: &GuiConfig) {
     t.pause();
     THUMB_TIMER.set(Some(t));
 
+    let mut f = FILTERS.get();
+    f[FILTER_BOOKS] = Some(filterbar::create(screen, cfg, Some(funnel), FILTER_BOOKS, filter_changed, filter_layout));
+    FILTERS.set(f);
+    screen.on(LV_EVENT_SCREEN_UNLOADED, |_| {
+        if let Some(fb) = filter(FILTER_BOOKS) {
+            filterbar::hide_keyboard(fb);
+        }
+    });
+
     player::sheet_attach_drag(screen, true);
     switcher::attach_back_gesture(Some(screen));
     // A scan, or a book reaching its end, may have happened since.
@@ -643,7 +719,10 @@ struct NameRow {
 
 static NAME_W: Ui<[Option<NameRow>; ROW_POOL]> = Ui::new([None; ROW_POOL]);
 static NAME_IX: Ui<[i32; ROW_POOL]> = Ui::new([-1; ROW_POOL]);
+/// The rows shown: all of NAMES_ALL, or the ones the filter lets through.
 static NAMES: UiRef<Vec<(String, i32)>> = UiRef::new(Vec::new());
+static NAMES_ALL: UiRef<Vec<(String, i32)>> = UiRef::new(Vec::new());
+static NAMES_QUERY: UiRef<String> = UiRef::new(String::new());
 static NAMES_KIND: Ui<ListId> = Ui::new(ListId::Authors);
 static NAMES_TITLE: Ui<Option<Obj>> = Ui::new(None);
 static NAMES_SORT_ICON: Ui<Option<Obj>> = Ui::new(None);
@@ -698,19 +777,43 @@ fn reload_names() {
     let by_added = matches!(sort, Sort::New | Sort::Old);
     let desc = matches!(sort, Sort::Za | Sort::New);
     let names = audiobookdb::names(if kind == ListId::Series { Names::Series } else { Names::Authors }, by_added, desc);
-    let count = names.len() as i32;
-    NAMES.with(|v| *v = names);
+    NAMES_ALL.with(|v| *v = names);
+    NAMES_SORT_ICON.obj().src(&**sort.icon());
+    names_apply_filter();
+}
+
+/// NAMES from NAMES_ALL through the filter, matched by the name shown.
+fn names_apply_filter() {
+    for i in 0..ROW_POOL {
+        name_row_bind(i, -1);
+    }
+    NAME_IX.set([-1; ROW_POOL]);
+    let query = Query::new(&NAMES_QUERY.with(|q| q.clone()));
+    let shown: Vec<(String, i32)> = NAMES_ALL.with(|all| {
+        let (keep, _) = textmatch::filter_staged(all, &query, |(n, _)| if n.is_empty() { "" } else { n.as_str() });
+        keep.into_iter().map(|k| all[k].clone()).collect()
+    });
+    let count = shown.len() as i32;
+    NAMES.with(|v| *v = shown);
     NAMES_BODY.obj().height(if count > 0 { count * NAME_ROW_PITCH } else { 1 });
     NAMES_LIST.obj().scroll_to_y(0, false);
     let empty = NAMES_EMPTY.obj();
-    empty.text(&tr(if kind == ListId::Series { "audiobook_series_empty" } else { "audiobook_empty_note" }));
+    let kind = NAMES_KIND.get();
+    empty.text(&tr(if !query.is_empty() {
+        "no_results"
+    } else if kind == ListId::Series {
+        "audiobook_series_empty"
+    } else {
+        "audiobook_empty_note"
+    }));
     empty.hidden(count != 0);
-    NAMES_SORT_ICON.obj().src(&**sort.icon());
     names_window_update();
 }
 
 fn names_open(kind: ListId) {
     NAMES_KIND.set(kind);
+    NAMES_QUERY.with(|q| q.clear());
+    filter_reset(FILTER_NAMES);
     NAMES_TITLE.obj().text(&tr(if kind == ListId::Series { "audiobook_series" } else { "audiobook_authors" }));
     reload_names();
     if let Some(s) = NAMES_SCREEN.get() {
@@ -723,12 +826,13 @@ fn build_names_page(cfg: &GuiConfig) {
     NAMES_SCREEN.set(Some(screen));
     screen.add_style(&STYLE_SCREEN, 0);
     let title = settingsrow::title(screen, cfg, "audiobook_authors");
-    settingsrow::title_corner_slots(Some(title), cfg, 1);
+    settingsrow::title_corner_slots(Some(title), cfg, 2);
     NAMES_TITLE.set(Some(title));
     let sort = corner_button(screen, cfg, 0, &ICON_SORT_AZ, Some(|e: Event| {
         sort_menu_show(e.current_target(), NAMES_KIND.get(), reload_names)
     }));
     NAMES_SORT_ICON.set(sort.child(0));
+    let funnel = filter_button(screen, cfg, FILTER_NAMES);
 
     let width = cfg.screen_width - 2 * cfg.padding;
     let (list, body, empty) = make_viewport(screen, cfg, width, names_window_update);
@@ -755,8 +859,7 @@ fn build_names_page(cfg: &GuiConfig) {
             }
             let index = NAME_IX.get()[i];
             let Some((value, _)) = (index >= 0).then(|| NAMES.with(|v| v.get(index as usize).cloned())).flatten() else { return };
-            let kind = if NAMES_KIND.get() == ListId::Series { ListId::SeriesBooks } else { ListId::AuthorBooks };
-            books_open(kind, &value, &shown_name(&value));
+            open_books_of(NAMES_KIND.get() == ListId::Series, &value);
         });
         button.flex_flow(LV_FLEX_FLOW_ROW);
         button.flex_align(LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -774,6 +877,15 @@ fn build_names_page(cfg: &GuiConfig) {
         *r = Some(NameRow { button, label, count });
     }
     NAME_W.set(rows);
+
+    let mut f = FILTERS.get();
+    f[FILTER_NAMES] = Some(filterbar::create(screen, cfg, Some(funnel), FILTER_NAMES, filter_changed, filter_layout));
+    FILTERS.set(f);
+    screen.on(LV_EVENT_SCREEN_UNLOADED, |_| {
+        if let Some(fb) = filter(FILTER_NAMES) {
+            filterbar::hide_keyboard(fb);
+        }
+    });
 
     player::sheet_attach_drag(screen, true);
     switcher::attach_back_gesture(Some(screen));
@@ -810,7 +922,9 @@ fn build_section_page(cfg: &GuiConfig) {
         Entry { label: "audiobook_continue", icon: &ICON_MENU_AUDIOBOOK_CONTINUE, target: None, action: Some(|| books_open(ListId::Continue, "", &tr("audiobook_continue"))) },
     ];
     // The Music page's grid of two by three: the same tile size.
-    SECTION_GRID.set(Some(gridpage::build(screen, cfg, &entries, 2, 3, true)));
+    let grid = gridpage::build(screen, cfg, &entries, 2, 3, true);
+    gridpage::search_field(grid, "search_audiobooks", || search::open_in(search::Domain::Audiobooks));
+    SECTION_GRID.set(Some(grid));
     SECTION_EMPTY.set(Some(gridpage::empty_panel(screen, cfg, &ICON_BOOK_HEADPHONES, "audiobook_no_database", |_| start_scan())));
 
     // The options, the finished books to their left, the bookmarks left of those.
@@ -1232,6 +1346,8 @@ fn build_scan_page(cfg: &GuiConfig) {
 }
 
 pub fn init(cfg: &GuiConfig) {
+    CONTENT_TOP.set(settingsrow::content_top(cfg));
+    SCREEN_H.set(cfg.screen_height);
     build_section_page(cfg);
     build_books_page(cfg);
     build_names_page(cfg);

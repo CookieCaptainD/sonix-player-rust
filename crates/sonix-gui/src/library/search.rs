@@ -1,9 +1,12 @@
-//! The search page (search.c). The query is typed in full and run by the
-//! keyboard's search key; its hits come back as three lists (tracks, albums,
-//! artists), each whole, with a pill per list. A list holds row ids, not rows,
-//! and a pool of rows follows the scroll, as on the library lists.
+//! The search page (search.c), one for each section with a search field:
+//! Music, Audiobooks, Podcasts. The query is typed in full and run by the
+//! keyboard's search key; its hits come back as up to three lists (in Music
+//! tracks, albums, artists), each whole, with a pill per list. Every list is
+//! matched by textmatch's three stages on its own. A library list holds row
+//! ids, not rows, and a pool of rows follows the scroll, as on the library
+//! lists.
 
-use crate::library::{medialist, playlistpage};
+use crate::library::{audiobooks, medialist, playlistpage};
 use crate::lv::{self, font, sys::*, Obj, Timer, Ui, UiRef, RADIUS_CIRCLE, SIZE_CONTENT};
 use crate::lv::{OPA_60, OPA_70, OPA_COVER, OPA_TRANSP};
 use crate::nowplaying::cover::CoverImage;
@@ -15,10 +18,15 @@ use crate::shell::keyboard::{self, Accept, Keyboard};
 use crate::shell::popover::{self, Item};
 use crate::shell::theme::{self, STYLE_CARD, STYLE_CARD_PRESSED, STYLE_ICON, STYLE_SCREEN, STYLE_TEXT, STYLE_TEXT_DIM};
 use crate::shell::{settingsrow, switcher, toast};
+use crate::streaming::{podcastcard, podcastpage};
 use sonix_system::core::lang::tr;
-use sonix_system::library::library::{self, Filter, Index, List, Order, Row};
+use sonix_system::library::audiobookdb::{self, ListKind, ListOrder, Names};
+use sonix_system::library::library::{self, Filter, Index, List, Order};
 use sonix_system::library::playlists;
+use sonix_system::library::textmatch::{self, Query};
 use sonix_system::playback::{device_state, playlist};
+use sonix_system::streaming::podcast::Feed;
+use sonix_system::streaming::podcastsubs;
 
 const THUMB: i32 = 56;
 const ROW_H: i32 = 76;
@@ -35,27 +43,165 @@ const ART_DROP_DELAY_MS: u32 = 20000;
 /// The popover holds at most six rows.
 const MENU_PLAYLISTS_MAX: usize = 6;
 
+/// Whose search the page is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Cat {
-    Tracks = 0,
-    Albums,
-    Artists,
+pub enum Domain {
+    Music,
+    Audiobooks,
+    Podcasts,
 }
-const CATS: [Cat; 3] = [Cat::Tracks, Cat::Albums, Cat::Artists];
 
-impl Cat {
-    fn kind(self) -> List {
+impl Domain {
+    /// The lists a query fills, one pill each, left to right.
+    fn cats(self) -> &'static [Cat] {
         match self {
-            Cat::Tracks => List::Tracks,
-            Cat::Albums => List::Albums,
-            Cat::Artists => List::Artists,
+            Domain::Music => &[Cat::Tracks, Cat::Albums, Cat::Artists],
+            Domain::Audiobooks => &[Cat::Books, Cat::Authors, Cat::Series],
+            Domain::Podcasts => &[Cat::Followed, Cat::OnCard],
         }
     }
+    fn title(self) -> &'static str {
+        match self {
+            Domain::Music => "search_music",
+            Domain::Audiobooks => "search_audiobooks",
+            Domain::Podcasts => "search_podcasts",
+        }
+    }
+}
+
+/// The most pills a domain has.
+const PILLS_MAX: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cat {
+    Tracks,
+    Albums,
+    Artists,
+    Books,
+    Authors,
+    Series,
+    /// The podcasts followed.
+    Followed,
+    /// The podcasts with episodes on the card.
+    OnCard,
+}
+
+impl Cat {
     fn label(self) -> &'static str {
         match self {
             Cat::Tracks => "search_tracks_2",
             Cat::Albums => "albums",
             Cat::Artists => "artists",
+            Cat::Books => "search_books",
+            Cat::Authors => "audiobook_authors",
+            Cat::Series => "audiobook_series",
+            Cat::Followed => "podcast_pill_followed",
+            Cat::OnCard => "podcast_pill_card",
+        }
+    }
+    fn glyph(self) -> &'static Icon {
+        match self {
+            Cat::Tracks => &ICON_MUSIC2,
+            Cat::Albums => &ICON_ALBUM,
+            Cat::Artists | Cat::Authors => &ICON_ARTIST,
+            Cat::Books => &ICON_FILES_AUDIOBOOK,
+            Cat::Series => &ICON_SORT_SERIES,
+            Cat::Followed | Cat::OnCard => &ICON_PODCAST_EPISODES,
+        }
+    }
+    /// Rows that carry artwork from a file.
+    fn has_art(self) -> bool {
+        matches!(self, Cat::Tracks | Cat::Albums | Cat::Books | Cat::OnCard)
+    }
+    /// Rows that open a list of their own (the chevron).
+    fn opens_list(self) -> bool {
+        !matches!(self, Cat::Tracks | Cat::Books)
+    }
+}
+
+/// One category's hits.
+enum Hits {
+    /// The music library's row ids.
+    Library(Index),
+    Books(audiobookdb::Index),
+    /// Names held whole: authors, series.
+    Names(Vec<String>),
+    Feeds(Vec<Feed>),
+    Shows(Vec<podcastcard::Show>),
+}
+
+/// A hit as a row shows it: the name (an album's value), who it is by, the
+/// file its artwork comes from.
+#[derive(Clone, Default)]
+struct Hit {
+    name: String,
+    by: Option<String>,
+    path: String,
+}
+
+impl Hits {
+    fn count(&self) -> usize {
+        match self {
+            Hits::Library(ix) => ix.count(),
+            Hits::Books(ix) => ix.count(),
+            Hits::Names(v) => v.len(),
+            Hits::Feeds(v) => v.len(),
+            Hits::Shows(v) => v.len(),
+        }
+    }
+    fn stale(&self) -> bool {
+        match self {
+            Hits::Library(ix) => ix.stale(),
+            Hits::Books(ix) => ix.stale(),
+            _ => false,
+        }
+    }
+    /// `count` hits from `first`; fewer on a stale handle.
+    fn window(&self, first: usize, count: usize) -> Vec<Hit> {
+        let end = (first + count).min(self.count());
+        match self {
+            Hits::Library(ix) => ix
+                .window(first, count)
+                .into_iter()
+                .map(|r| Hit { name: r.name, by: r.artist, path: r.path.unwrap_or_default() })
+                .collect(),
+            Hits::Books(ix) => ix.window(first, count).into_iter().map(|(name, path)| Hit { name, by: None, path }).collect(),
+            Hits::Names(v) => v[first.min(end)..end].iter().map(|n| Hit { name: n.clone(), ..Default::default() }).collect(),
+            Hits::Feeds(v) => v[first.min(end)..end].iter().map(|f| Hit { name: f.title.clone(), by: Some(f.author.clone()), path: String::new() }).collect(),
+            Hits::Shows(v) => v[first.min(end)..end].iter().map(|s| Hit { name: podcastcard::show_name(s), by: None, path: s.first.clone() }).collect(),
+        }
+    }
+}
+
+/// The hits of one category for a query: its own first stage that matches.
+fn hits_for(cat: Cat, query: &str) -> Option<Hits> {
+    let q = Query::new(query);
+    let names = |all: Vec<String>| {
+        let (keep, _) = textmatch::filter_staged(&all, &q, |s| s.as_str());
+        keep.into_iter().map(|k| all[k].clone()).collect::<Vec<_>>()
+    };
+    let lib = |kind: List| Index::open(kind, Filter::Search, Some(query), Order::Default, false).map(Hits::Library);
+    match cat {
+        Cat::Tracks => lib(List::Tracks),
+        Cat::Albums => lib(List::Albums),
+        Cat::Artists => lib(List::Artists),
+        Cat::Books => Some(Hits::Books(audiobookdb::Index::open_matching(ListKind::All, "", ListOrder::Name, false, query).0)),
+        Cat::Authors | Cat::Series => {
+            let which = if cat == Cat::Series { Names::Series } else { Names::Authors };
+            // The books without an author are no name to find.
+            let all = audiobookdb::names(which, false, false).into_iter().map(|(n, _)| n).filter(|n| !n.is_empty()).collect();
+            Some(Hits::Names(names(all)))
+        }
+        Cat::Followed => {
+            let all = podcastsubs::list();
+            let (keep, _) = textmatch::filter_staged(&all, &q, |f| f.title.as_str());
+            Some(Hits::Feeds(keep.into_iter().map(|k| all[k].clone()).collect()))
+        }
+        Cat::OnCard => {
+            let all = podcastcard::shows(podcastcard::MAX_SHOWS);
+            let shown: Vec<String> = all.iter().map(podcastcard::show_name).collect();
+            let (keep, _) = textmatch::filter_staged(&shown, &q, |s| s.as_str());
+            Some(Hits::Shows(keep.into_iter().map(|k| all[k].clone()).collect()))
         }
     }
 }
@@ -93,7 +239,8 @@ static FIELD: Ui<Option<Obj>> = Ui::new(None);
 static CLEAR_BTN: Ui<Option<Obj>> = Ui::new(None);
 static KEYBOARD: Ui<Option<Keyboard>> = Ui::new(None);
 static PILLS: Ui<Option<Obj>> = Ui::new(None);
-static PILL: Ui<[Option<(Obj, Obj, Obj)>; 3]> = Ui::new([None; 3]); // button, name, count
+static PILL: Ui<[Option<(Obj, Obj, Obj)>; PILLS_MAX]> = Ui::new([None; PILLS_MAX]); // button, name, count
+static TITLE: Ui<Option<Obj>> = Ui::new(None);
 static RESULTS: Ui<Option<Obj>> = Ui::new(None);
 static BODY: Ui<Option<Obj>> = Ui::new(None);
 static EMPTY: Ui<Option<Obj>> = Ui::new(None);
@@ -102,12 +249,22 @@ static SCREEN_H: Ui<i32> = Ui::new(0);
 static THUMB_TIMER: Ui<Option<Timer>> = Ui::new(None);
 static ART_DROP_TIMER: Ui<Option<Timer>> = Ui::new(None);
 
-/// The query the results answer, and each category's hits.
+/// The query the results answer, and each category's hits, by pill.
 static SEARCHED: UiRef<String> = UiRef::new(String::new());
-static CAT_IX: UiRef<[Option<Index>; 3]> = UiRef::new([None, None, None]);
-static CAT_COUNT: Ui<[i32; 3]> = Ui::new([0; 3]);
-static CAT_SCROLL: Ui<[i32; 3]> = Ui::new([0; 3]);
-static CURRENT: Ui<Cat> = Ui::new(Cat::Tracks);
+static CAT_IX: UiRef<[Option<Hits>; PILLS_MAX]> = UiRef::new([None, None, None]);
+static CAT_COUNT: Ui<[i32; PILLS_MAX]> = Ui::new([0; PILLS_MAX]);
+static CAT_SCROLL: Ui<[i32; PILLS_MAX]> = Ui::new([0; PILLS_MAX]);
+/// The pill showing.
+static CURRENT: Ui<usize> = Ui::new(0);
+static DOMAIN: Ui<Domain> = Ui::new(Domain::Music);
+
+fn cat_at(k: usize) -> Option<Cat> {
+    DOMAIN.get().cats().get(k).copied()
+}
+
+fn current_cat() -> Cat {
+    cat_at(CURRENT.get()).unwrap_or(Cat::Tracks)
+}
 
 fn searched() -> String {
     SEARCHED.with(|s| s.clone())
@@ -129,7 +286,7 @@ fn row_drop_art(i: usize) {
     let had = IMAGES.with(|im| im[i].take().is_some());
     if had {
         if let Some(w) = ROW_W.get()[i] {
-            let glyph = rs(i).glyph.unwrap_or(&ICON_MUSIC2);
+            let glyph = rs(i).glyph.unwrap_or(current_cat().glyph());
             w.icon.src(&**glyph);
             w.icon.style_image_recolor_opa(OPA_COVER, 0);
         }
@@ -144,11 +301,13 @@ fn thumbs_update() {
     let mut pending = false;
     for i in 0..POOL {
         let s = rs(i);
-        if s.index < 0 || s.settled || s.path.is_empty() || CURRENT.get() == Cat::Artists {
+        if s.index < 0 || s.settled || s.path.is_empty() || !current_cat().has_art() {
             continue;
         }
         if !s.requested {
-            coverloader::request(slot(i), &s.path, THUMB);
+            // A folder book's picture is its first part's.
+            let source = if current_cat() == Cat::Books { audiobooks::cover_source(&s.path) } else { s.path.clone() };
+            coverloader::request(slot(i), &source, THUMB);
             ROW_S.with(|r| r[i].requested = true);
         }
         match coverloader::take(slot(i)) {
@@ -219,7 +378,7 @@ fn track_long_pressed(i: usize) {
     }
     let s = rs(i);
     let Some(w) = ROW_W.get()[i] else { return };
-    if CURRENT.get() != Cat::Tracks || s.index < 0 || s.path.is_empty() {
+    if current_cat() != Cat::Tracks || s.index < 0 || s.path.is_empty() {
         return;
     }
     // The lift would otherwise arrive as a click and start the track.
@@ -273,30 +432,27 @@ fn track_long_pressed(i: usize) {
 // The list
 // ---------------------------------------------------------------------------
 
-fn row_bind(i: usize, index: i32, hit: &Row) {
+fn row_bind(i: usize, index: i32, hit: &Hit) {
     row_drop_art(i);
     let Some(w) = ROW_W.get()[i] else { return };
-    let cat = CURRENT.get();
-    // An artist row never carries artwork: the glyph is the final image.
-    let (glyph, path): (&'static Icon, String) = match cat {
-        Cat::Tracks => (&ICON_MUSIC2, hit.path.clone().unwrap_or_default()),
-        Cat::Albums => (&ICON_ALBUM, hit.path.clone().unwrap_or_default()),
-        Cat::Artists => (&ICON_ARTIST, String::new()),
-    };
+    let cat = current_cat();
+    // A row without artwork keeps its glyph as the final image.
+    let glyph = cat.glyph();
+    let path = if cat.has_art() { hit.path.clone() } else { String::new() };
     ROW_S.with(|r| r[i] = RowS { index, name: hit.name.clone(), path, glyph: Some(glyph), requested: false, settled: false });
     w.icon.src(&**glyph);
     w.icon.style_image_recolor_opa(OPA_COVER, 0);
     // An album comes named by its value (name and key).
-    w.title.text(library::album_title(&hit.name));
-    // Who it is by: a track's artist, an album's artist.
-    match hit.artist.as_deref().filter(|a| cat != Cat::Artists && !a.is_empty()) {
+    w.title.text(if cat == Cat::Albums { library::album_title(&hit.name) } else { &hit.name });
+    // Who it is by: a track's artist, an album's artist, a podcast's author.
+    match hit.by.as_deref().filter(|a| cat != Cat::Artists && !a.is_empty()) {
         Some(a) => {
             w.subtitle.text(a);
             w.subtitle.hidden(false);
         }
         None => w.subtitle.hidden(true),
     }
-    w.chevron.hidden(cat == Cat::Tracks);
+    w.chevron.hidden(!cat.opens_list());
     w.button.y(index * PITCH);
     w.button.hidden(false);
 }
@@ -312,7 +468,7 @@ fn row_unbind(i: usize) {
 /// Binds the pool to the hits under the scroll position; a row keeps its hit
 /// while it stays in the window.
 fn window_update() {
-    let cat = CURRENT.get() as usize;
+    let cat = CURRENT.get();
     let count = CAT_COUNT.get()[cat];
     if count <= 0 || CAT_IX.with(|c| c[cat].is_none()) {
         (0..POOL).for_each(row_unbind);
@@ -359,10 +515,14 @@ fn row_clicked(i: usize) {
     if s.index < 0 {
         return;
     }
-    match CURRENT.get() {
+    let k = CURRENT.get();
+    match current_cat() {
         Cat::Tracks => {
             // The queue is the whole list of hits.
-            let ix = CAT_IX.with(|c| c[Cat::Tracks as usize].clone());
+            let ix = CAT_IX.with(|c| match &c[k] {
+                Some(Hits::Library(ix)) => Some(ix.clone()),
+                _ => None,
+            });
             if ix.as_ref().is_some_and(|ix| ix.stale()) {
                 run_search(&searched(), true);
                 return;
@@ -382,6 +542,30 @@ fn row_clicked(i: usize) {
             }
         }
         Cat::Artists => medialist::open_artist(&s.name),
+        Cat::Books => {
+            if !s.path.is_empty() {
+                audiobooks::play_book(&s.path);
+            }
+        }
+        Cat::Authors | Cat::Series => audiobooks::open_books_of(current_cat() == Cat::Series, &s.name),
+        Cat::Followed => {
+            let feed = CAT_IX.with(|c| match &c[k] {
+                Some(Hits::Feeds(v)) => v.get(s.index as usize).cloned(),
+                _ => None,
+            });
+            if let Some(f) = feed {
+                podcastpage::open_feed(f.id, &f.title);
+            }
+        }
+        Cat::OnCard => {
+            let show = CAT_IX.with(|c| match &c[k] {
+                Some(Hits::Shows(v)) => v.get(s.index as usize).cloned(),
+                _ => None,
+            });
+            if let Some(show) = show {
+                podcastcard::open(&show);
+            }
+        }
     }
 }
 
@@ -449,7 +633,7 @@ fn pills_paint() {
     let cur = CURRENT.get();
     for (k, p) in PILL.get().iter().enumerate() {
         let Some((btn, name, count)) = p else { continue };
-        let on = CATS[k] == cur;
+        let on = k == cur;
         btn.style_bg_color(if on { t.accent } else { t.surface_pressed }, 0);
         name.style_text_color(if on { lv::WHITE } else { t.text_primary }, 0);
         count.style_text_color(if on { lv::WHITE } else { t.text_secondary }, 0);
@@ -457,33 +641,44 @@ fn pills_paint() {
 }
 
 /// One category's hits, at the place that list was left.
-fn show_category(cat: Cat) {
-    CURRENT.set(cat);
+fn show_category(k: usize) {
+    CURRENT.set(k);
     pills_paint();
     (0..POOL).for_each(row_unbind);
-    let count = CAT_COUNT.get()[cat as usize];
+    let count = CAT_COUNT.get()[k];
     BODY.obj().height(if count > 0 { count * PITCH - ROW_GAP } else { 0 });
     let r = results();
     r.update_layout();
-    r.scroll_to_y(CAT_SCROLL.get()[cat as usize], false);
+    r.scroll_to_y(CAT_SCROLL.get()[k], false);
     window_update();
 }
 
-fn pill_clicked(cat: Cat) {
+fn pill_clicked(k: usize) {
     if player::sheet_drag_active() || switcher::back_drag_active() {
         return;
     }
     let cur = CURRENT.get();
-    if cat == cur || CAT_COUNT.get()[cat as usize] <= 0 {
+    if k == cur || CAT_COUNT.get()[k] <= 0 {
         return;
     }
     let mut s = CAT_SCROLL.get();
-    s[cur as usize] = results().scroll_y();
+    s[cur] = results().scroll_y();
     CAT_SCROLL.set(s);
-    show_category(cat);
+    show_category(k);
 }
 
-fn pill_create(pills: Obj, cat: Cat) -> (Obj, Obj, Obj) {
+/// The pills named for the domain's lists; a domain with fewer has fewer.
+fn pills_label() {
+    for (k, p) in PILL.get().iter().enumerate() {
+        let Some((btn, name, _)) = p else { continue };
+        match cat_at(k) {
+            Some(c) => name.text(&tr(c.label())),
+            None => btn.hidden(true),
+        }
+    }
+}
+
+fn pill_create(pills: Obj, k: usize) -> (Obj, Obj, Obj) {
     let b = Obj::button(pills);
     b.height(PILLS_H);
     b.flex_grow(1);
@@ -495,10 +690,9 @@ fn pill_create(pills: Obj, cat: Cat) -> (Obj, Obj, Obj) {
     b.style_pad_row(0, 0);
     b.flex_flow(LV_FLEX_FLOW_COLUMN);
     b.flex_align(LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    b.on(LV_EVENT_CLICKED, move |_| pill_clicked(cat));
+    b.on(LV_EVENT_CLICKED, move |_| pill_clicked(k));
     // The name over the count: two short lines fit every language.
     let name = Obj::label(b);
-    name.text(&tr(cat.label()));
     name.long_mode(LV_LABEL_LONG_MODE_DOTS);
     name.style_max_width(lv::pct(100), 0);
     name.style_text_font(font::ui20(), 0);
@@ -514,8 +708,8 @@ fn pill_create(pills: Obj, cat: Cat) -> (Obj, Obj, Obj) {
 fn results_clear() {
     (0..POOL).for_each(row_unbind);
     CAT_IX.with(|c| *c = [None, None, None]);
-    CAT_COUNT.set([0; 3]);
-    CAT_SCROLL.set([0; 3]);
+    CAT_COUNT.set([0; PILLS_MAX]);
+    CAT_SCROLL.set([0; PILLS_MAX]);
     SEARCHED.with(|s| s.clear());
     BODY.obj().height(0);
     PILLS.obj().hidden(true);
@@ -523,26 +717,27 @@ fn results_clear() {
     EMPTY.obj().hidden(true);
 }
 
-/// All three lists. `keep_place`: the same query again because the library
-/// changed under it, the category and scroll positions kept.
+/// Every list of the domain. `keep_place`: the same query again because the
+/// library changed under it, the category and scroll positions kept.
 fn run_search(query: &str, keep_place: bool) {
     let wanted = query.to_owned();
     let scroll = CAT_SCROLL.get();
     let was = CURRENT.get();
     results_clear();
-    if wanted.is_empty() {
+    if Query::new(&wanted).is_empty() {
         return;
     }
-    if !library::is_open() {
+    // Music and audiobooks live on the card; the podcasts followed do not.
+    let domain = DOMAIN.get();
+    if domain != Domain::Podcasts && !library::is_open() {
         gui::notify_no_card();
         return;
     }
     SEARCHED.with(|s| *s = wanted.clone());
-    let mut counts = [0; 3];
-    let mut ixs = [None, None, None];
-    for cat in CATS {
-        let ix = Index::open(cat.kind(), Filter::Search, Some(&wanted), Order::Default, false);
-        let k = cat as usize;
+    let mut counts = [0; PILLS_MAX];
+    let mut ixs: [Option<Hits>; PILLS_MAX] = [None, None, None];
+    for (k, &cat) in domain.cats().iter().enumerate() {
+        let ix = hits_for(cat, &wanted);
         counts[k] = ix.as_ref().map_or(0, |i| i.count() as i32);
         ixs[k] = ix;
         if let Some((btn, _, count)) = PILL.get()[k] {
@@ -561,10 +756,10 @@ fn run_search(query: &str, keep_place: bool) {
         return;
     }
     // The category last looked at, while it has hits; else the first that has.
-    let cat = if counts[was as usize] > 0 { was } else { CATS.into_iter().find(|c| counts[*c as usize] > 0).unwrap_or(Cat::Tracks) };
+    let k = if counts[was] > 0 { was } else { (0..PILLS_MAX).find(|k| counts[*k] > 0).unwrap_or(0) };
     PILLS.obj().hidden(false);
     results().hidden(false);
-    show_category(cat);
+    show_category(k);
 }
 
 fn refresh_clear_button() {
@@ -611,12 +806,31 @@ fn screen_loaded() {
     thumbs_update(); // whatever was dropped is asked for again
 }
 
+/// The Music search.
 pub fn open() {
-    if let Some(s) = screens::SEARCH.get() {
-        switcher::switch_screen(s);
-    }
+    open_in(Domain::Music);
 }
 
+/// The search of a section. Another section's query and hits go: the page
+/// keeps one search, the last.
+pub fn open_in(domain: Domain) {
+    let Some(s) = screens::SEARCH.get() else { return };
+    if DOMAIN.get() != domain {
+        DOMAIN.set(domain);
+        CURRENT.set(0);
+        if let Some(f) = FIELD.get() {
+            f.ta_text("");
+        }
+        results_clear();
+        refresh_clear_button();
+        pills_label();
+        pills_paint();
+        if let Some(t) = TITLE.get() {
+            t.text(&tr(domain.title()));
+        }
+    }
+    switcher::switch_screen(s);
+}
 pub fn init(cfg: &GuiConfig) {
     let screen = screens::SEARCH.get().unwrap_or_else(|| {
         let s = Obj::screen();
@@ -624,7 +838,7 @@ pub fn init(cfg: &GuiConfig) {
         s
     });
     screen.add_style(&STYLE_SCREEN, 0);
-    settingsrow::title(screen, cfg, "search_2");
+    TITLE.set(Some(settingsrow::title(screen, cfg, DOMAIN.get().title())));
 
     let top = settingsrow::content_top(cfg);
     SCREEN_H.set(cfg.screen_height);
@@ -692,9 +906,10 @@ pub fn init(cfg: &GuiConfig) {
     pills.scrollable(false);
     pills.event_bubble(true);
     pills.flex_flow(LV_FLEX_FLOW_ROW);
-    PILL.set(CATS.map(|c| Some(pill_create(pills, c))));
+    PILL.set([0, 1, 2].map(|k| Some(pill_create(pills, k))));
     pills.hidden(true);
     PILLS.set(Some(pills));
+    pills_label();
     pills_paint();
 
     let r = Obj::new_obj(screen);

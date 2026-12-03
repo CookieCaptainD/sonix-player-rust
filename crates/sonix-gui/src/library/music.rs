@@ -1,5 +1,5 @@
 //! The Music page (music.c): a grid of tiles into the library, in the user's
-//! order, with search and music settings in the corner, the scan panel when
+//! order, under the search field, music settings in the corner, the scan panel when
 //! nothing is indexed, and the pull from the bottom edge into Cover Flow.
 
 use crate::library::{libraryscan, medialist, playlistpage, search};
@@ -252,6 +252,7 @@ pub fn rebuild_tiles() {
     let Some(cfg) = CFG.with(|c| c.clone()) else { return };
     let entries: Vec<Entry> = with_tiles(|t| t.in_use.iter().map(|t| t.entry()).collect());
     gridpage::set_entries(Some(grid), &cfg, &entries, 2, 3, true);
+    gridpage::search_field(grid, "search_music", search::open);
     grid.scroll_to_y(0, false);
 }
 
@@ -335,15 +336,14 @@ pub fn init(cfg: &GuiConfig) {
     // The pull into Cover Flow: on the grid, where a tile's press stops.
     coverflow::attach_edge(grid, cfg);
 
-    // Two corner buttons, so the heading clears them.
+    // The settings in the corner; the search is the field over the tiles.
     let title = settingsrow::title(screen, cfg, "music");
-    settingsrow::title_corner_slots(Some(title), cfg, 2);
+    settingsrow::title_corner_slots(Some(title), cfg, 1);
     corner_button(screen, cfg, 0, &ICON_MUSIC_SETTINGS, || {
         if let Some(s) = screens::MUSICSETTINGS.get() {
             switcher::switch_screen(s);
         }
     });
-    corner_button(screen, cfg, 1, &ICON_SEARCH, search::open);
 
     EMPTY_PANEL.set(Some(gridpage::empty_panel(screen, cfg, &ICON_MUSIC_NOTE, "music_no_database", |_| {
         libraryscan::choose_folders()
