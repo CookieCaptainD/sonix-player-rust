@@ -52,6 +52,15 @@
  *    sysfs earpods_adc_capture (write 1 or ms): read the line back to back
  *    for 3 s and log the short pulses on it.
  *
+ *  - sea_capture_handshake=1: record the line from each bias power-on
+ *    through the chirp, the ack and 250 ms after it into the log ("hscap").
+ *    The handshake is timed in microseconds from the power-on (it was in
+ *    10 ms jiffies before, msleep rounding up on top).
+ *
+ *  - earpods_sweep.sh next to this file: tries the handshake's parameters
+ *    one after the other and logs which ones leave the remote drawing
+ *    current (the iPod-like state).
+ *
  *  - resume no longer restarts polling while the switch is off, and the work
  *    does nothing while switched off or suspended.
  *
@@ -162,6 +171,7 @@ struct earpods_adc_platform_data {
 	int apple_detect_min_mv;
 	int apple_detect_max_mv;
 	int log_buttons;
+	int capture_handshake;
 	int debug;
 };
 
@@ -189,6 +199,7 @@ static struct earpods_adc_platform_data earpods_adc_pdata = {
 	.apple_detect_min_mv = 1600,
 	.apple_detect_max_mv = 2100,
 	.log_buttons = 1,
+	.capture_handshake = 0,
 	.debug = 0,
 };
 
@@ -229,6 +240,8 @@ module_param_named(sea_apple_detect_max_mv, earpods_adc_pdata.apple_detect_max_m
 MODULE_PARM_DESC(sea_apple_detect_max_mv, "... up to (default 2100)");
 module_param_named(sea_log_buttons, earpods_adc_pdata.log_buttons, int, 0644);
 MODULE_PARM_DESC(sea_log_buttons, "1 (default): log each press/release (PLAY, VOL+, VOL-, or an unknown drop of the line) with its mV");
+module_param_named(sea_capture_handshake, earpods_adc_pdata.capture_handshake, int, 0644);
+MODULE_PARM_DESC(sea_capture_handshake, "1: record the line from the bias power-on through the ack and 250 ms after, into the log");
 module_param_named(sea_debug, earpods_adc_pdata.debug, int, 0644);
 MODULE_PARM_DESC(sea_debug, "1: log ADC readings that change by more than 30 mV");
 
@@ -275,7 +288,7 @@ struct earpods_adc {
 	/* handshake */
 	bool hs_pending;
 	bool hs_ran;
-	unsigned long powered_at; /* jiffies of the last bias power-on */
+	ktime_t powered_kt; /* the last bias power-on */
 	unsigned long hs_last;
 	bool ldo_low; /* ALDO4 lowered by us, to be restored */
 	int last_mv;
@@ -568,7 +581,7 @@ static void earpods_mic_power(struct earpods_adc *ea, bool on)
 			return;
 		}
 		ea->reg_on = true;
-		ea->powered_at = jiffies;
+		ea->powered_kt = ktime_get();
 		ea->hs_pending = true;
 	} else {
 		/* The next power-on (and its handshake) starts from 3.3 V. */
@@ -580,9 +593,89 @@ static void earpods_mic_power(struct earpods_adc *ea, bool on)
 }
 
 /*
+ * The handshake's own recording (sea_capture_handshake): the line from the
+ * bias power-on through the chirp, the ack and EARPODS_HSCAP_POST_MS after
+ * it, every reading with its time since the power-on.
+ */
+#define EARPODS_HSCAP_N 2048
+#define EARPODS_HSCAP_POST_MS 250
+#define EARPODS_HS_STEP_US 250		/* between readings while waiting */
+#define EARPODS_HSCAP_DEV_MV 25		/* a move the dump shows */
+
+struct earpods_hscap {
+	short *mv;
+	u32 *t;
+	int n;
+};
+
+/* Microseconds since the bias was switched on. */
+static s64 earpods_since_power(struct earpods_adc *ea)
+{
+	return ktime_to_us(ktime_sub(ktime_get(), ea->powered_kt));
+}
+
+static int earpods_hs_read(struct earpods_adc *ea, struct earpods_hscap *c)
+{
+	int mv = adc_read_channel_voltage(ea->channel);
+
+	if (c && c->n < EARPODS_HSCAP_N) {
+		c->mv[c->n] = mv < 0 ? -1 : mv;
+		c->t[c->n] = (u32)earpods_since_power(ea);
+		c->n++;
+	}
+	return mv;
+}
+
+/* Until `until_us` after the power-on, to the tens of microseconds (msleep
+ * would round up to whole jiffies, 10 ms here); recording meanwhile. */
+static void earpods_hs_wait(struct earpods_adc *ea, struct earpods_hscap *c, s64 until_us)
+{
+	s64 left;
+
+	while ((left = until_us - earpods_since_power(ea)) > 0) {
+		if (c) {
+			earpods_hs_read(ea, c);
+			left = min_t(s64, left, EARPODS_HS_STEP_US);
+		} else {
+			left = min_t(s64, left, 5000);
+		}
+		usleep_range((unsigned long)left, (unsigned long)left + 50);
+	}
+}
+
+/* The recording into the log: a reading wherever the line moved by more
+ * than EARPODS_CAPTURE_DEV_MV, else one every 10 ms; "ms:mV", 8 a line. */
+static void earpods_hs_dump(struct earpods_hscap *c, s64 off_us, s64 fell_us, s64 on_us)
+{
+	char line[8 * 16 + 1];
+	int i, k = 0, len = 0, last = 0;
+	u32 last_t = 0;
+
+	pr_info("earpods_adc: hscap: %d readings; bias off at %lld us, line low at %lld us, bias on at %lld us after the power-on (0: did not happen)\n",
+		c->n, off_us, fell_us, on_us);
+	for (i = 0; i < c->n; i++) {
+		int v = c->mv[i];
+
+		if (i && i != c->n - 1 && abs(v - last) <= EARPODS_HSCAP_DEV_MV && c->t[i] - last_t < 10000)
+			continue;
+		len += scnprintf(line + len, sizeof(line) - len, " %u.%u:%d", c->t[i] / 1000, (c->t[i] % 1000) / 100, v);
+		last = v;
+		last_t = c->t[i];
+		if (++k == 8) {
+			pr_info("earpods_adc: hscap:%s\n", line);
+			k = 0;
+			len = 0;
+		}
+	}
+	if (k)
+		pr_info("earpods_adc: hscap:%s\n", line);
+}
+
+/*
  * The host's ack: once the remote's chirp is over, the line is pulled low by
  * taking the bias away for a few milliseconds, then the bias comes back.
- * Called from the work with the lock held and the bias on.
+ * Timed in microseconds from the bias power-on. Called from the work with
+ * the lock held and the bias on.
  */
 static void earpods_apple_handshake(struct earpods_adc *ea)
 {
@@ -590,9 +683,10 @@ static void earpods_apple_handshake(struct earpods_adc *ea)
 	int delay = clampi(pd->apple_ack_delay_ms, EARPODS_HS_DELAY_MIN_MS, EARPODS_HS_DELAY_MAX_MS);
 	int fall_max = clampi(pd->apple_ack_timeout_ms, 1, EARPODS_HS_FALL_MAX_MS);
 	int hold = clampi(pd->apple_ack_hold_ms, 1, EARPODS_HS_HOLD_MAX_MS);
-	unsigned long due = ea->powered_at + msecs_to_jiffies(delay);
-	int before, mv = -1, waited;
-	bool apple_like, lowered = false;
+	struct earpods_hscap cap = { NULL, NULL, 0 }, *c = NULL;
+	s64 off_us = 0, fell_us = 0, on_us = 0;
+	int before, mv = -1;
+	bool fell = false, apple_like, lowered = false;
 
 	ea->hs_pending = false;
 	if (!pd->apple_handshake || !ea->reg || !ea->reg_on)
@@ -603,35 +697,47 @@ static void earpods_apple_handshake(struct earpods_adc *ea)
 	}
 	ea->hs_ran = true;
 	ea->hs_last = jiffies;
+	if (pd->capture_handshake) {
+		cap.mv = vmalloc(EARPODS_HSCAP_N * sizeof(*cap.mv));
+		cap.t = vmalloc(EARPODS_HSCAP_N * sizeof(*cap.t));
+		if (cap.mv && cap.t)
+			c = &cap;
+		else
+			pr_warn("earpods_adc: apple: no memory for the handshake recording\n");
+	}
 
 	/* Not inside the chirp; the iPod acks ~69 ms after power-on (and gives
 	 * up at ~110 ms), so that is the default. */
-	if (time_before(jiffies, due))
-		msleep(jiffies_to_msecs(due - jiffies));
-	before = adc_read_channel_voltage(ea->channel);
+	earpods_hs_wait(ea, c, (s64)delay * 1000);
+	before = earpods_hs_read(ea, c);
 	/* The remote's 17.2 kOhm pulldown puts the line in a narrow window
 	 * (1829 mV on an R1); a plain headset's mic sits elsewhere. Only
 	 * then is the supply ever lowered. */
 	apple_like = pd->apple_low_ldo && before >= pd->apple_detect_min_mv &&
 		     before <= pd->apple_detect_max_mv;
 
+	off_us = earpods_since_power(ea);
 	if (regulator_disable(ea->reg)) {
 		pr_warn("earpods_adc: apple: mic bias will not switch off; no handshake\n");
-		return;
+		goto out;
 	}
-	for (waited = 0; waited < fall_max; waited++) {
-		usleep_range(1000, 1100);
-		mv = adc_read_channel_voltage(ea->channel);
-		if (mv >= 0 && mv < pd->apple_ack_mv)
+	while (earpods_since_power(ea) - off_us < (s64)fall_max * 1000) {
+		usleep_range(EARPODS_HS_STEP_US, EARPODS_HS_STEP_US + 50);
+		mv = earpods_hs_read(ea, c);
+		if (mv >= 0 && mv < pd->apple_ack_mv) {
+			fell = true;
 			break;
+		}
 	}
-	if (waited < fall_max) {
+	if (fell) {
+		fell_us = earpods_since_power(ea);
 		/* While the line is low: the bias comes back at the lower
 		 * voltage, as the iPod's line goes to 2.08 V at the ack's end. */
 		if (apple_like)
 			lowered = earpods_ldo_lower(ea);
-		usleep_range(hold * 1000, hold * 1000 + 100);
+		earpods_hs_wait(ea, c, fell_us + (s64)hold * 1000);
 	}
+	on_us = earpods_since_power(ea);
 	if (regulator_enable(ea->reg)) {
 		/* Leave it off rather than toggling again; the next poll
 		 * tries to switch it on like after an unplug. */
@@ -640,7 +746,7 @@ static void earpods_apple_handshake(struct earpods_adc *ea)
 		pr_err("earpods_adc: apple: mic bias will not switch back on\n");
 	}
 
-	if (waited < fall_max) {
+	if (fell) {
 		int after;
 		bool taken;
 
@@ -652,16 +758,16 @@ static void earpods_apple_handshake(struct earpods_adc *ea)
 		 * ~2000 mV without). */
 		int ref = before;
 
-		msleep(EARPODS_HS_CHECK_MS);
-		after = adc_read_channel_voltage(ea->channel);
+		earpods_hs_wait(ea, c, on_us + EARPODS_HS_CHECK_MS * 1000);
+		after = earpods_hs_read(ea, c);
 		if (lowered)
 			ref = before * (EARPODS_ALDO_CODE(clampi(pd->apple_low_ldo_mv, EARPODS_LOW_MV_MIN,
 								  EARPODS_LOW_MV_MAX)) * 100 + 500) / 3300;
 		taken = after > ref + 100;
 		if (lowered && !taken)
 			earpods_ldo_restore(ea);
-		pr_info("earpods_adc: apple: ack sent (line %d mV before, below %d mV after %d ms, held %d ms); %d mV now (%d with the pulldown): %s; ALDO4 %s\n",
-			before, pd->apple_ack_mv, waited + 1, hold, after, ref,
+		pr_info("earpods_adc: apple: ack sent at %lld us after power-on (line %d mV before, below %d mV after %lld us, off %lld us in all); %d mV now (%d with the pulldown): %s; ALDO4 %s\n",
+			off_us, before, pd->apple_ack_mv, fell_us - off_us, on_us - off_us, after, ref,
 			taken ? "pulldown gone, the remote took the ack" : "no change, not taken (or no Apple remote)",
 			!pd->apple_low_ldo ? "unchanged (sea_apple_low_ldo=0)" :
 			!apple_like ? "unchanged (line before the ack outside sea_apple_detect_*: no Apple remote)" :
@@ -671,7 +777,13 @@ static void earpods_apple_handshake(struct earpods_adc *ea)
 		pr_info("earpods_adc: apple: the line stayed at %d mV for %d ms (shared or slow regulator?); no ack\n",
 			mv, fall_max);
 	}
-
+	if (c) {
+		earpods_hs_wait(ea, c, on_us + EARPODS_HSCAP_POST_MS * 1000);
+		earpods_hs_dump(c, off_us, fell_us, on_us);
+	}
+out:
+	vfree(cap.mv);
+	vfree(cap.t);
 	/* What the bias switching did to the line is not a button. */
 	ea->settle = EARPODS_SETTLE_POLLS;
 	ea->state = EARPODS_SETTLING;
@@ -790,7 +902,7 @@ static ssize_t set_earpods_adc_handshake(struct device *dev, struct device_attri
 	mutex_lock(&ea->lock);
 	if (ea->reg_on) {
 		ea->hs_pending = true;
-		ea->powered_at = jiffies - msecs_to_jiffies(EARPODS_HS_DELAY_MAX_MS);
+		ea->powered_kt = ktime_sub_us(ktime_get(), EARPODS_HS_DELAY_MAX_MS * 1000);
 	}
 	mutex_unlock(&ea->lock);
 	return count;
