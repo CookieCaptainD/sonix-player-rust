@@ -400,6 +400,7 @@ pub fn main(config_path: String) -> i32 {
     sonixlink::init();
     // The sleep timers as left: the pages read their wheels while built.
     sleeptimer::init();
+    sleeptimer::auto_init();
 
     gui::init(&gui_cfg);
 

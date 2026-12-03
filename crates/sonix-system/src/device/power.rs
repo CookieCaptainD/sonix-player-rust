@@ -1067,6 +1067,12 @@ pub fn tick() {
     axpcharge::tick();
 }
 
+/// How long since the last input of any kind: touch, the case buttons, a
+/// headset or USB remote. Any thread.
+pub fn input_idle() -> u32 {
+    input_idle_ms(tick_now())
+}
+
 /// A physical button or explicit activity; any thread.
 pub fn notify_activity() {
     LAST_BUTTON_ACTIVITY.store(tick_now(), SeqCst);

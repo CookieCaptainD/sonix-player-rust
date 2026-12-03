@@ -685,6 +685,30 @@ pub fn toggle_duration(parent: Obj, title: &str, toggle_cb: Option<Box<dyn FnMut
     Duration { card: Some(card), toggle: Some(t), wheels: Some(wheels), hours: Some(hours), minutes: Some(minutes) }
 }
 
+/// A length on two wheels under a title, no switch: always in force.
+pub fn duration(parent: Obj, title: &str, change: Option<fn(Event)>) -> Duration {
+    let (card, wheels) = pills(parent, title);
+    wheels.flex_align(LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    wheels.style_pad_gap(10, 0);
+    let hours = make_roller(wheels, &wheel_numbers(23, false), 76, change);
+    wheel_unit(wheels, "h");
+    let minutes = make_roller(wheels, &wheel_numbers(59, true), 86, change);
+    wheel_unit(wheels, "min");
+    Duration { card: Some(card), toggle: None, wheels: Some(wheels), hours: Some(hours), minutes: Some(minutes) }
+}
+
+/// A time of day, 00:00 to 23:59, on the same two wheels; read and set it
+/// as minutes of the day with duration_minutes / duration_set_minutes.
+pub fn time_of_day(parent: Obj, title: &str, change: Option<fn(Event)>) -> Duration {
+    let (card, wheels) = pills(parent, title);
+    wheels.flex_align(LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    wheels.style_pad_gap(10, 0);
+    let hours = make_roller(wheels, &wheel_numbers(23, true), 86, change);
+    wheel_unit(wheels, ":");
+    let minutes = make_roller(wheels, &wheel_numbers(59, true), 86, change);
+    Duration { card: Some(card), toggle: None, wheels: Some(wheels), hours: Some(hours), minutes: Some(minutes) }
+}
+
 /// Shows or hides the wheels and matches the switch to `on`.
 pub fn duration_expanded(d: &Duration, on: bool) {
     let (Some(t), Some(w)) = (d.toggle, d.wheels) else { return };

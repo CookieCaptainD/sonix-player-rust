@@ -1,6 +1,7 @@
 // The settings pages (src/gui/settings).
 pub mod appearance;
 pub mod artistexceptions;
+pub mod autosleep;
 pub mod bootlogopage;
 pub mod ccsettings;
 pub mod devoptions;
