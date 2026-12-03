@@ -252,7 +252,7 @@ impl Queue {
     fn refresh_stale_source(&mut self) {
         let Some(spec) = self.source.as_ref().filter(|s| s.stale()).map(|s| s.spec.clone()) else { return };
         let playing = if self.order.is_empty() { None } else { self.entry_path(self.order[self.pos]) };
-        let fresh = Index::open(spec.kind, spec.filter, Some(&spec.value), spec.order, spec.desc).filter(|f| f.count() > 0);
+        let fresh = Index::open_matching(spec.kind, spec.filter, Some(&spec.value), spec.order, spec.desc, &spec.query).map(|(f, _)| f).filter(|f| f.count() > 0);
         let Some(fresh) = fresh else {
             // Better an empty queue than one that answers with other tracks.
             self.clear();

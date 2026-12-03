@@ -10,6 +10,7 @@
 //! the folders above: Audiobooks/Author/Series/...
 
 use super::library::collate;
+use super::textmatch::{self, Query, Stage};
 use crate::core::utils::{has_extension, FileIdentity};
 use crate::db::{Db, Step};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst};
@@ -104,6 +105,7 @@ pub fn open(db_path: &str) -> bool {
         }
     };
     db.create_collation("listorder", collate::compare);
+    db.create_function("foldcase", 1, textmatch::sql_foldcase);
     s.db = Some(db);
     s.exec("PRAGMA synchronous=NORMAL");
     s.exec("PRAGMA journal_mode=TRUNCATE");
@@ -221,21 +223,49 @@ pub type BookRow = (String, String);
 
 impl Index {
     pub fn open(kind: ListKind, value: &str, order: ListOrder, desc: bool) -> Index {
-        let sql = match kind {
-            ListKind::Finished => format!("SELECT t.rowid FROM AUDIOBOOK_TABLE t JOIN AUDIOBOOK_FINISHED f ON f.path = t.path ORDER BY {}", order_clause(order, desc, "f.finished_at")),
+        Self::build(kind, value, order, desc, None)
+    }
+
+    /// The list open() builds, holding only the books whose name matches
+    /// `query` at the first stage that matches any (textmatch); with the
+    /// stage, none for an empty query.
+    pub fn open_matching(kind: ListKind, value: &str, order: ListOrder, desc: bool, query: &str) -> (Index, Option<Stage>) {
+        let q = Query::new(query);
+        let mut last = None;
+        for &stage in q.stages() {
+            let ix = Self::build(kind, value, order, desc, Some((&q, stage)));
+            if ix.count() > 0 {
+                return (ix, Some(stage));
+            }
+            last = Some((ix, Some(stage)));
+        }
+        last.unwrap_or_else(|| (Self::open(kind, value, order, desc), None))
+    }
+
+    fn build(kind: ListKind, value: &str, order: ListOrder, desc: bool, matching: Option<(&Query, Stage)>) -> Index {
+        let sel = if matching.is_some() { "t.rowid, t.name AS mname" } else { "t.rowid" };
+        let mut sql = match kind {
+            ListKind::Finished => format!("SELECT {sel} FROM AUDIOBOOK_TABLE t JOIN AUDIOBOOK_FINISHED f ON f.path = t.path ORDER BY {}", order_clause(order, desc, "f.finished_at")),
             ListKind::Continue => format!(
-                "SELECT t.rowid FROM AUDIOBOOK_TABLE t WHERE t.last_played > 0 AND t.resume_file IS NOT NULL AND (t.resume_pos > 1 OR t.resume_file != COALESCE((SELECT p.path FROM AUDIOBOOK_PARTS p WHERE p.book = t.path ORDER BY p.idx LIMIT 1), t.path)) ORDER BY {}",
+                "SELECT {sel} FROM AUDIOBOOK_TABLE t WHERE t.last_played > 0 AND t.resume_file IS NOT NULL AND (t.resume_pos > 1 OR t.resume_file != COALESCE((SELECT p.path FROM AUDIOBOOK_PARTS p WHERE p.book = t.path ORDER BY p.idx LIMIT 1), t.path)) ORDER BY {}",
                 order_clause(order, desc, "t.added")
             ),
-            ListKind::Author => format!("SELECT t.rowid FROM AUDIOBOOK_TABLE t WHERE t.author = ?1 COLLATE NOCASE ORDER BY {}", order_clause(order, desc, "t.added")),
-            ListKind::Series => format!("SELECT t.rowid FROM AUDIOBOOK_TABLE t WHERE t.series = ?1 COLLATE NOCASE ORDER BY {}", order_clause(order, desc, "t.added")),
-            ListKind::All => format!("SELECT t.rowid FROM AUDIOBOOK_TABLE t ORDER BY {}", order_clause(order, desc, "t.added")),
+            ListKind::Author => format!("SELECT {sel} FROM AUDIOBOOK_TABLE t WHERE t.author = ?1 COLLATE NOCASE ORDER BY {}", order_clause(order, desc, "t.added")),
+            ListKind::Series => format!("SELECT {sel} FROM AUDIOBOOK_TABLE t WHERE t.series = ?1 COLLATE NOCASE ORDER BY {}", order_clause(order, desc, "t.added")),
+            ListKind::All => format!("SELECT {sel} FROM AUDIOBOOK_TABLE t ORDER BY {}", order_clause(order, desc, "t.added")),
         };
+        let patterns = matching.map(|(q, stage)| q.like_patterns(stage)).unwrap_or_default();
+        if let Some((_, stage)) = matching {
+            sql = format!("SELECT * FROM ({sql}) WHERE {}", textmatch::sql_condition(stage, patterns.len(), "mname", 2));
+        }
         let s = st();
         let mut rows = Vec::new();
         if let Some(mut q) = s.db.as_ref().and_then(|d| d.prepare(&sql)) {
             if matches!(kind, ListKind::Author | ListKind::Series) {
                 q.bind_text(1, value);
+            }
+            for (k, p) in patterns.iter().enumerate() {
+                q.bind_text(2 + k as i32, p);
             }
             while q.step() == Step::Row {
                 rows.push(q.i64(0));
@@ -1212,6 +1242,14 @@ mod tests {
         touch(&hobbit);
         let ix = Index::open(ListKind::Continue, "", ListOrder::Name, false);
         assert_eq!(ix.window(0, 5).iter().map(|r| r.1.clone()).collect::<Vec<_>>(), vec![hobbit.clone()]);
+        // Filtered: case folded, the stages in turn, nothing typed is all.
+        let (f, st) = Index::open_matching(ListKind::All, "", ListOrder::Name, false, "HOB");
+        assert_eq!((f.count(), st), (1, Some(Stage::Ordered)));
+        let (f, st) = Index::open_matching(ListKind::All, "", ListOrder::Name, false, "obbi");
+        assert_eq!((f.count(), st), (1, Some(Stage::All)));
+        let (f, st) = Index::open_matching(ListKind::All, "", ListOrder::Name, false, "hobbit loose");
+        assert_eq!((f.count(), st), (2, Some(Stage::Any)));
+        assert_eq!(Index::open_matching(ListKind::All, "", ListOrder::Name, false, "").0.count(), 2);
         assert_eq!(names(Names::Authors, false, false), vec![("Tolkien".to_string(), 1), (String::new(), 1)]);
         assert_eq!(bookmark_add(&hobbit, &part2, 5.0, "a"), BookmarkResult::Saved);
         assert_eq!(bookmark_add(&hobbit, &part2, 6.0, "b"), BookmarkResult::Saved);

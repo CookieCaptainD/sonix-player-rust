@@ -492,9 +492,7 @@ fn sql_sortkey(a: &[Option<&[u8]>]) -> String {
     collate::sort_key(&String::from_utf8_lossy(a.first().copied().flatten().unwrap_or(b"")))
 }
 
-fn sql_foldcase(a: &[Option<&[u8]>]) -> String {
-    collate::fold_text(&String::from_utf8_lossy(a.first().copied().flatten().unwrap_or(b"")))
-}
+use crate::library::textmatch::{self, sql_foldcase, Query, Stage};
 
 fn sql_albumkey(a: &[Option<&[u8]>]) -> String {
     let artist = a.first().copied().flatten().map(String::from_utf8_lossy);
@@ -1232,17 +1230,7 @@ fn list_sql(l: &Lib, select: &str, kind: List, filter: Filter, value: Option<&st
     let col = filter_column(filter);
     let keyed = list_uses_sortkey(kind);
     if filter == Filter::Search {
-        let (t, c) = match kind {
-            List::Tracks => ("MEDIA_TABLE", "name"),
-            List::Albums => ("ALBUM_GROUP_TABLE", "album"),
-            List::Artists => ("ARTIST_TABLE", "artist"),
-            _ => return String::new(),
-        };
-        return if keyed {
-            format!("SELECT {select} FROM {t} WHERE {c} <> '' AND foldcase({c}) LIKE ?1 ESCAPE '\\' ORDER BY sortkey")
-        } else {
-            format!("SELECT {select} FROM {t} WHERE {c} <> '' AND foldcase({c}) LIKE ?1 ESCAPE '\\' ORDER BY {c} COLLATE listorder")
-        };
+        return String::new(); // Index::open turns a search into a matching list
     }
     match kind {
         List::Favourites => return format!("SELECT {select} FROM FAVOURITES ORDER BY added_at, rowid"),
@@ -1337,6 +1325,24 @@ pub struct IndexSpec {
     pub order: Order,
     pub desc: bool,
     pub value: String,
+    /// A filter typed over the list ("" for none), matched as textmatch
+    /// matches.
+    pub query: String,
+}
+
+/// The name a row is matched by when a list is filtered.
+fn match_expr(kind: List) -> &'static str {
+    match kind {
+        List::Albums => "album",
+        List::Artists => "artist",
+        List::AlbumArtists => "album_artist",
+        List::Genres => "genre",
+        List::Favourites => FAV_NAME,
+        List::MostPlayed => PLAYS_NAME,
+        List::Playlist => PLAYLIST_TITLE,
+        List::Years => "y",
+        List::Tracks => "name",
+    }
 }
 
 /// A list as row ids: four bytes a row, read back a window at a time.
@@ -1354,22 +1360,72 @@ impl Index {
     /// The same list for_each_ordered would stream; `desc` reads it from the
     /// other end. None when it cannot be built.
     pub fn open(kind: List, filter: Filter, value: Option<&str>, order: Order, desc: bool) -> Option<Index> {
-        let spec = IndexSpec { kind, filter, order, desc, value: value.unwrap_or("").chars().take(255).collect() };
-        let col = filter_column(filter);
-        let mut bound = col.is_some() && value.is_some() && (kind == List::Tracks || (kind == List::Albums && matches!(filter, Filter::Artist | Filter::AlbumArtist | Filter::Genre | Filter::Year)));
-        let mut bind_value = value.map(str::to_string);
         if filter == Filter::Search {
-            bind_value = Some(search_pattern(value.unwrap_or(""))?);
-            bound = true;
+            // The whole list of a kind, narrowed by the query.
+            let text = value.unwrap_or("");
+            let q = Query::new(text);
+            if q.is_empty() {
+                return None;
+            }
+            let (mut ix, _) = Self::open_staged(kind, Filter::None, None, order, desc, &q)?;
+            ix.spec.filter = Filter::Search;
+            ix.spec.value = text.chars().take(textmatch::QUERY_MAX).collect();
+            return Some(ix);
         }
+        Self::build(kind, filter, value, order, desc, None)
+    }
+
+    /// The list open() builds, holding only the rows whose name matches
+    /// `query` at the first stage that matches any; with the stage. An empty
+    /// query is the whole list, and no stage.
+    pub fn open_matching(kind: List, filter: Filter, value: Option<&str>, order: Order, desc: bool, query: &str) -> Option<(Index, Option<Stage>)> {
+        let q = Query::new(query);
+        if q.is_empty() || filter == Filter::Search {
+            return Self::open(kind, filter, value, order, desc).map(|ix| (ix, None));
+        }
+        let (mut ix, stage) = Self::open_staged(kind, filter, value, order, desc, &q)?;
+        ix.spec.query = query.chars().take(textmatch::QUERY_MAX).collect();
+        Some((ix, Some(stage)))
+    }
+
+    /// Stage after stage until one holds a row; the last when none does.
+    fn open_staged(kind: List, filter: Filter, value: Option<&str>, order: Order, desc: bool, q: &Query) -> Option<(Index, Stage)> {
+        let mut last = None;
+        for &stage in q.stages() {
+            let ix = Self::build(kind, filter, value, order, desc, Some((q, stage)))?;
+            if ix.count() > 0 {
+                return Some((ix, stage));
+            }
+            last = Some((ix, stage));
+        }
+        last
+    }
+
+    fn build(kind: List, filter: Filter, value: Option<&str>, order: Order, desc: bool, matching: Option<(&Query, Stage)>) -> Option<Index> {
+        let spec = IndexSpec { kind, filter, order, desc, value: value.unwrap_or("").chars().take(255).collect(), query: String::new() };
+        let col = filter_column(filter);
+        let bound = col.is_some() && value.is_some() && (kind == List::Tracks || (kind == List::Albums && matches!(filter, Filter::Artist | Filter::AlbumArtist | Filter::Genre | Filter::Year)));
+        let bind_value = value.map(str::to_string);
         let keyed = list_uses_sortkey(kind);
         let l = lib();
         l.db.as_ref()?;
         let rows_select = format!("rowid, {}", if keyed { "sortkey" } else { name_column(kind) });
         let mut count_sql = list_sql(&l, "COUNT(*)", kind, filter, value, order);
-        let rows_sql = list_sql(&l, &rows_select, kind, filter, value, order);
+        let mut rows_sql = list_sql(&l, &rows_select, kind, filter, value, order);
         if rows_sql.is_empty() {
             return None;
+        }
+        // A filtered list: the same rows in the same order, the ones whose
+        // name matches; its patterns bound from ?2, after the list's value.
+        let patterns = matching.map(|(q, stage)| q.like_patterns(stage)).unwrap_or_default();
+        if let Some((_, stage)) = matching {
+            let (inner, field) = if kind == List::Years {
+                (rows_sql, "y")
+            } else {
+                (list_sql(&l, &format!("{rows_select}, {} AS mfield", match_expr(kind)), kind, filter, value, order), "mfield")
+            };
+            rows_sql = format!("SELECT * FROM ({inner}) WHERE {}", textmatch::sql_condition(stage, patterns.len(), field, 2));
+            count_sql.clear();
         }
         // COUNT(*) has no business sorting.
         if let Some(o) = count_sql.find(" ORDER BY ") {
@@ -1385,15 +1441,19 @@ impl Index {
                     s.bind_text(1, v);
                 }
             }
+            for (k, p) in patterns.iter().enumerate() {
+                s.bind_text(2 + k as i32, p);
+            }
         };
-        let mut expected = 0;
-        if let Some(mut s) = l.prepare(&count_sql) {
+        // A filtered list is not counted first: it is read to its end.
+        let mut expected = if matching.is_some() { usize::MAX } else { 0 };
+        if let Some(mut s) = (!count_sql.is_empty()).then(|| l.prepare(&count_sql)).flatten() {
             bind(&mut s);
             if s.step() == Step::Row {
                 expected = s.int(0).max(0) as usize;
             }
         };
-        let mut rows = Vec::with_capacity(expected);
+        let mut rows = Vec::with_capacity(if matching.is_some() { 0 } else { expected });
         let mut buckets = [0i32; INDEX_BUCKETS];
         if expected > 0 {
             if let Some(mut s) = l.prepare(&rows_sql) {
@@ -1615,6 +1675,25 @@ mod tests {
             assert_eq!(years.window(0, 5).iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), vec!["2003"]);
             let found = Index::open(List::Tracks, Filter::Search, Some("SONG"), Order::Default, false).unwrap();
             assert_eq!(found.count(), 2);
+            // Filtering: three stages, case folded, nothing typed is the list.
+            let m = |q: &str| {
+                let (ix, st) = Index::open_matching(List::Tracks, Filter::None, None, Order::Default, false, q).unwrap();
+                (ix.window(0, 10).into_iter().map(|r| r.name).collect::<Vec<_>>(), st)
+            };
+            assert_eq!(m("SONG b"), (vec!["Song B".to_string()], Some(Stage::Ordered)));
+            assert_eq!(m("b song"), (vec!["Song B".to_string()], Some(Stage::All)));
+            assert_eq!(m("zoo a"), (vec!["song a".to_string(), "The Zoo".to_string()], Some(Stage::Any)));
+            assert_eq!(m("").0.len(), 3);
+            assert_eq!(m("").1, None);
+            assert_eq!(m("nothing here").0.len(), 0);
+            let (in_album, _) = Index::open_matching(List::Tracks, Filter::Album, Some(&format!("Hits{ALBUM_KEY_SEP}{}", collate::album_key(Some(""), "/m/0.flac"))), Order::Default, false, "b").unwrap();
+            assert_eq!(in_album.count(), 1);
+            assert_eq!(in_album.spec.query, "b");
+            let (y, _) = Index::open_matching(List::Years, Filter::None, None, Order::Default, false, "2003").unwrap();
+            assert_eq!(y.count(), 1);
+            let (artists, st) = Index::open_matching(List::Artists, Filter::None, None, Order::Default, false, "bo").unwrap();
+            assert_eq!((artists.count(), st), (1, Some(Stage::Ordered)));
+            assert!(Index::open(List::Tracks, Filter::Search, Some("zoo"), Order::Default, false).unwrap().count() == 1);
             assert_eq!(album_info("Hits").map(|a| a.year), Some(2003));
             assert_eq!(track_quality("/m/0.flac").0, Quality::Hifi);
             assert!(fav_toggle("/m/1.flac", "x", "y") && fav_contains("/m/1.flac"));
@@ -1702,10 +1781,14 @@ mod tests {
             // queue and state
             state::queue_save(&["/a".into(), "/b".into()], 1, true);
             assert_eq!(state::queue_load(), (vec!["/a".to_string(), "/b".to_string()], 1, true));
-            let spec = IndexSpec { kind: List::Albums, filter: Filter::Artist, order: Order::Year, desc: true, value: "Ann".into() };
+            let spec = IndexSpec { kind: List::Albums, filter: Filter::Artist, order: Order::Year, desc: true, value: "Ann".into(), query: String::new() };
             state::queue_save_query(Some(&spec), 7, &[("/x".into(), 3)]);
-            assert_eq!(state::queue_load_query(), Some((spec, 7)));
+            assert_eq!(state::queue_load_query(), Some((spec.clone(), 7)));
             assert_eq!(state::queue_load_extra(), vec![("/x".to_string(), 3)]);
+            // A filtered list keeps its query.
+            let filtered = IndexSpec { query: "one two".into(), ..spec };
+            state::queue_save_query(Some(&filtered), 2, &[]);
+            assert_eq!(state::queue_load_query(), Some((filtered, 2)));
             state::playback_state_save("/p", 12.5);
             assert_eq!(state::playback_state_load(), Some(("/p".into(), 12.5)));
             state::playlist_count_save("/l.m3u", 1, 2, 9);

@@ -15,4 +15,5 @@ pub mod mp4flac;
 pub mod oggtags;
 pub mod playcount;
 pub mod playlists;
+pub mod textmatch;
 pub mod vorbischap;
