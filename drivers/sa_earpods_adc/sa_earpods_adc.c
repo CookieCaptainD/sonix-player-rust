@@ -166,6 +166,8 @@ struct earpods_adc_platform_data {
 	int apple_ack_mv;
 	int apple_ack_timeout_ms;
 	int apple_ack_hold_ms;
+	int apple_max_acks;
+	int apple_ack2_delay_ms;
 	int apple_low_ldo;
 	int apple_low_ldo_mv;
 	int apple_detect_min_mv;
@@ -194,6 +196,8 @@ static struct earpods_adc_platform_data earpods_adc_pdata = {
 	.apple_ack_mv = 1000,
 	.apple_ack_timeout_ms = 10,
 	.apple_ack_hold_ms = 8,
+	.apple_max_acks = 1,
+	.apple_ack2_delay_ms = 5,
 	.apple_low_ldo = 0,
 	.apple_low_ldo_mv = 2800,
 	.apple_detect_min_mv = 1600,
@@ -230,6 +234,10 @@ module_param_named(sea_apple_ack_timeout_ms, earpods_adc_pdata.apple_ack_timeout
 MODULE_PARM_DESC(sea_apple_ack_timeout_ms, "longest wait for the line to fall (1-20, default 10)");
 module_param_named(sea_apple_ack_hold_ms, earpods_adc_pdata.apple_ack_hold_ms, int, 0644);
 MODULE_PARM_DESC(sea_apple_ack_hold_ms, "how long it stays low once it fell (1-10, default 8 as measured)");
+module_param_named(sea_apple_max_acks, earpods_adc_pdata.apple_max_acks, int, 0644);
+MODULE_PARM_DESC(sea_apple_max_acks, "EXPERIMENTAL: ack further chirps after a taken ack too, up to this many acks (1-4, default 1)");
+module_param_named(sea_apple_ack2_delay_ms, earpods_adc_pdata.apple_ack2_delay_ms, int, 0644);
+MODULE_PARM_DESC(sea_apple_ack2_delay_ms, "a further chirp's onset to its ack (0-30, default 5)");
 module_param_named(sea_apple_low_ldo, earpods_adc_pdata.apple_low_ldo, int, 0644);
 MODULE_PARM_DESC(sea_apple_low_ldo, "EXPERIMENTAL: lower ALDO4 during the ack, Apple remotes only (needs sea_apple_handshake)");
 module_param_named(sea_apple_low_ldo_mv, earpods_adc_pdata.apple_low_ldo_mv, int, 0644);
@@ -672,10 +680,85 @@ static void earpods_hs_dump(struct earpods_hscap *c, s64 off_us, s64 fell_us, s6
 }
 
 /*
+ * A recording on an R1 (round 2): the remote pulls the line down ~75 ms
+ * after the bias power-on (its chirp), takes an ack 1-13 ms after that, and
+ * ~75 ms after the ack pulls it down once more -- then draws nothing any
+ * more. Maybe it waits for a second ack there: with sea_apple_max_acks > 1,
+ * after each taken ack the line is watched for EARPODS_HS_WATCH_MS; a fall
+ * by more than EARPODS_HS_ONSET_MV below its level after the ack is taken
+ * for the next chirp, and acked sea_apple_ack2_delay_ms after its onset.
+ */
+#define EARPODS_HS_ACKS_MAX 4
+#define EARPODS_HS_WATCH_MS 250
+#define EARPODS_HS_ONSET_MV 150
+#define EARPODS_HS_ACK2_MAX_MS 30
+
+struct earpods_ack {
+	s64 off_us, fell_us, on_us;
+	int before, low_mv;
+	bool fell, apple_like;
+};
+
+/*
+ * One ack: the bias off until the line is low, held, the bias on again.
+ * `lower`: ALDO4 may be lowered meanwhile, if the line before it is in the
+ * window of the remote's pulldown. False when the bias would not switch:
+ * nothing more is tried then.
+ */
+static bool earpods_hs_ack(struct earpods_adc *ea, struct earpods_hscap *c, int fall_max, int hold,
+			   bool lower, bool *lowered, struct earpods_ack *a)
+{
+	const struct earpods_adc_platform_data *pd = &earpods_adc_pdata;
+	int mv = -1;
+
+	a->fell = false;
+	a->fell_us = 0;
+	a->on_us = 0;
+	a->before = earpods_hs_read(ea, c);
+	/* The remote's 17.2 kOhm pulldown puts the line in a narrow window
+	 * (1829 mV on an R1); a plain headset's mic sits elsewhere. Only
+	 * then is the supply ever lowered. */
+	a->apple_like = lower && a->before >= pd->apple_detect_min_mv && a->before <= pd->apple_detect_max_mv;
+	a->off_us = earpods_since_power(ea);
+	if (regulator_disable(ea->reg)) {
+		pr_warn("earpods_adc: apple: mic bias will not switch off; no ack\n");
+		return false;
+	}
+	while (earpods_since_power(ea) - a->off_us < (s64)fall_max * 1000) {
+		usleep_range(EARPODS_HS_STEP_US, EARPODS_HS_STEP_US + 50);
+		mv = earpods_hs_read(ea, c);
+		if (mv >= 0 && mv < pd->apple_ack_mv) {
+			a->fell = true;
+			break;
+		}
+	}
+	a->low_mv = mv;
+	if (a->fell) {
+		a->fell_us = earpods_since_power(ea);
+		/* While the line is low: the bias comes back at the lower
+		 * voltage, as the iPod's line goes to 2.08 V at the ack's end. */
+		if (a->apple_like && !*lowered)
+			*lowered = earpods_ldo_lower(ea);
+		earpods_hs_wait(ea, c, a->fell_us + (s64)hold * 1000);
+	}
+	a->on_us = earpods_since_power(ea);
+	if (regulator_enable(ea->reg)) {
+		/* Leave it off rather than toggling again; the next poll
+		 * tries to switch it on like after an unplug. */
+		ea->reg_on = false;
+		earpods_ldo_restore(ea);
+		pr_err("earpods_adc: apple: mic bias will not switch back on\n");
+		return false;
+	}
+	return true;
+}
+
+/*
  * The host's ack: once the remote's chirp is over, the line is pulled low by
- * taking the bias away for a few milliseconds, then the bias comes back.
- * Timed in microseconds from the bias power-on. Called from the work with
- * the lock held and the bias on.
+ * taking the bias away for a few milliseconds, then the bias comes back;
+ * with sea_apple_max_acks > 1 again for each further chirp. Timed in
+ * microseconds from the bias power-on. Called from the work with the lock
+ * held and the bias on.
  */
 static void earpods_apple_handshake(struct earpods_adc *ea)
 {
@@ -683,11 +766,15 @@ static void earpods_apple_handshake(struct earpods_adc *ea)
 	int delay = clampi(pd->apple_ack_delay_ms, EARPODS_HS_DELAY_MIN_MS, EARPODS_HS_DELAY_MAX_MS);
 	int fall_max = clampi(pd->apple_ack_timeout_ms, 1, EARPODS_HS_FALL_MAX_MS);
 	int hold = clampi(pd->apple_ack_hold_ms, 1, EARPODS_HS_HOLD_MAX_MS);
+	int acks = clampi(pd->apple_max_acks, 1, EARPODS_HS_ACKS_MAX);
+	int ack2 = clampi(pd->apple_ack2_delay_ms, 0, EARPODS_HS_ACK2_MAX_MS);
 	struct earpods_hscap cap = { NULL, NULL, 0 }, *c = NULL;
-	s64 off_us = 0, fell_us = 0, on_us = 0;
-	int before, mv = -1;
-	bool fell = false, apple_like, lowered = false;
+	struct earpods_ack a, first;
+	int k, sent = 0, taken_n = 0, after = 0;
+	bool lowered = false, taken = false;
 
+	memset(&a, 0, sizeof(a));
+	memset(&first, 0, sizeof(first));
 	ea->hs_pending = false;
 	if (!pd->apple_handshake || !ea->reg || !ea->reg_on)
 		return;
@@ -709,79 +796,80 @@ static void earpods_apple_handshake(struct earpods_adc *ea)
 	/* Not inside the chirp; the iPod acks ~69 ms after power-on (and gives
 	 * up at ~110 ms), so that is the default. */
 	earpods_hs_wait(ea, c, (s64)delay * 1000);
-	before = earpods_hs_read(ea, c);
-	/* The remote's 17.2 kOhm pulldown puts the line in a narrow window
-	 * (1829 mV on an R1); a plain headset's mic sits elsewhere. Only
-	 * then is the supply ever lowered. */
-	apple_like = pd->apple_low_ldo && before >= pd->apple_detect_min_mv &&
-		     before <= pd->apple_detect_max_mv;
+	for (k = 1; k <= acks; k++) {
+		bool was_lowered = lowered;
+		int ref;
 
-	off_us = earpods_since_power(ea);
-	if (regulator_disable(ea->reg)) {
-		pr_warn("earpods_adc: apple: mic bias will not switch off; no handshake\n");
-		goto out;
-	}
-	while (earpods_since_power(ea) - off_us < (s64)fall_max * 1000) {
-		usleep_range(EARPODS_HS_STEP_US, EARPODS_HS_STEP_US + 50);
-		mv = earpods_hs_read(ea, c);
-		if (mv >= 0 && mv < pd->apple_ack_mv) {
-			fell = true;
+		if (k > 1) {
+			/* A further chirp: the line falling well below where the
+			 * last ack left it. */
+			s64 until = a.on_us + (s64)EARPODS_HS_WATCH_MS * 1000, onset = 0;
+			int mv = 0;
+
+			while (earpods_since_power(ea) < until) {
+				mv = earpods_hs_read(ea, c);
+				if (mv >= 0 && mv < after - EARPODS_HS_ONSET_MV) {
+					onset = earpods_since_power(ea);
+					break;
+				}
+				usleep_range(EARPODS_HS_STEP_US, EARPODS_HS_STEP_US + 50);
+			}
+			if (!onset) {
+				pr_info("earpods_adc: apple: no further chirp within %d ms of ack %d\n",
+					EARPODS_HS_WATCH_MS, k - 1);
+				break;
+			}
+			pr_info("earpods_adc: apple: chirp %d: the line fell to %d mV at %lld us after power-on (%lld us after ack %d); ack %d follows %d ms after it\n",
+				k, mv, onset, onset - a.on_us, k - 1, k, ack2);
+			earpods_hs_wait(ea, c, onset + (s64)ack2 * 1000);
+		}
+		if (!earpods_hs_ack(ea, c, fall_max, hold, k == 1 && pd->apple_low_ldo, &lowered, &a))
+			break;
+		sent++;
+		if (k == 1)
+			first = a;
+		if (!a.fell) {
+			pr_info("earpods_adc: apple: ack %d: the line stayed at %d mV for %d ms (shared or slow regulator?)\n",
+				k, a.low_mv, fall_max);
 			break;
 		}
-	}
-	if (fell) {
-		fell_us = earpods_since_power(ea);
-		/* While the line is low: the bias comes back at the lower
-		 * voltage, as the iPod's line goes to 2.08 V at the ack's end. */
-		if (apple_like)
-			lowered = earpods_ldo_lower(ea);
-		earpods_hs_wait(ea, c, fell_us + (s64)hold * 1000);
-	}
-	on_us = earpods_since_power(ea);
-	if (regulator_enable(ea->reg)) {
-		/* Leave it off rather than toggling again; the next poll
-		 * tries to switch it on like after an unplug. */
-		ea->reg_on = false;
-		earpods_ldo_restore(ea);
-		pr_err("earpods_adc: apple: mic bias will not switch back on\n");
-	}
-
-	if (fell) {
-		int after;
-		bool taken;
-
 		/* An accepted ack takes the remote's pulldown away: the line
 		 * settles higher than before the ack (on the iPod 2.4 V before,
-		 * the full supply after). At the lowered supply the line
+		 * the full supply after). Where this ack lowered ALDO4 the line
 		 * scales with it: "before" is compared as it would read there
 		 * (1778 mV at 3.3 V -> ~1510 mV at 2.8 V with the pulldown,
 		 * ~2000 mV without). */
-		int ref = before;
-
-		earpods_hs_wait(ea, c, on_us + EARPODS_HS_CHECK_MS * 1000);
+		earpods_hs_wait(ea, c, a.on_us + EARPODS_HS_CHECK_MS * 1000);
 		after = earpods_hs_read(ea, c);
-		if (lowered)
-			ref = before * (EARPODS_ALDO_CODE(clampi(pd->apple_low_ldo_mv, EARPODS_LOW_MV_MIN,
-								  EARPODS_LOW_MV_MAX)) * 100 + 500) / 3300;
+		ref = a.before;
+		if (lowered && !was_lowered)
+			ref = a.before * (EARPODS_ALDO_CODE(clampi(pd->apple_low_ldo_mv, EARPODS_LOW_MV_MIN,
+								   EARPODS_LOW_MV_MAX)) * 100 + 500) / 3300;
 		taken = after > ref + 100;
-		if (lowered && !taken)
-			earpods_ldo_restore(ea);
-		pr_info("earpods_adc: apple: ack sent at %lld us after power-on (line %d mV before, below %d mV after %lld us, off %lld us in all); %d mV now (%d with the pulldown): %s; ALDO4 %s\n",
-			off_us, before, pd->apple_ack_mv, fell_us - off_us, on_us - off_us, after, ref,
-			taken ? "pulldown gone, the remote took the ack" : "no change, not taken (or no Apple remote)",
-			!pd->apple_low_ldo ? "unchanged (sea_apple_low_ldo=0)" :
-			!apple_like ? "unchanged (line before the ack outside sea_apple_detect_*: no Apple remote)" :
-			!lowered ? "unchanged (see above)" :
-			taken ? "lowered until unplug" : "lowered and set back to 3.3 V");
-	} else {
-		pr_info("earpods_adc: apple: the line stayed at %d mV for %d ms (shared or slow regulator?); no ack\n",
-			mv, fall_max);
+		if (taken)
+			taken_n++;
+		pr_info("earpods_adc: apple: ack %d at %lld us after power-on (line %d mV before, below %d mV after %lld us, off %lld us in all); %d mV 20 ms later (%d with the pulldown): %s\n",
+			k, a.off_us, a.before, pd->apple_ack_mv, a.fell_us - a.off_us, a.on_us - a.off_us, after, ref,
+			taken ? "pulldown gone" : "pulldown still there");
+		if (!taken)
+			break;
 	}
+	/* The first ack decides; a later one not taken is only logged. */
+	taken = taken_n > 0;
+	if (ea->ldo_low && !taken)
+		earpods_ldo_restore(ea);
+	/* The last line of a handshake, the one earpods_sweep.sh reads. */
+	pr_info("earpods_adc: apple: handshake: %d ack(s) sent, %d taken; %d mV now: %s; ALDO4 %s\n",
+		sent, taken_n, after,
+		taken ? "the remote took the ack" : "not taken (or no Apple remote)",
+		!pd->apple_low_ldo ? "unchanged (sea_apple_low_ldo=0)" :
+		!first.apple_like ? "unchanged (line before the ack outside sea_apple_detect_*: no Apple remote)" :
+		!lowered ? "unchanged (see above)" :
+		ea->ldo_low ? "lowered until unplug" : "lowered and set back to 3.3 V");
 	if (c) {
-		earpods_hs_wait(ea, c, on_us + EARPODS_HSCAP_POST_MS * 1000);
-		earpods_hs_dump(c, off_us, fell_us, on_us);
+		earpods_hs_wait(ea, c, (a.on_us ? a.on_us : earpods_since_power(ea)) + EARPODS_HSCAP_POST_MS * 1000);
+		earpods_hs_dump(c, first.off_us, first.fell_us, first.on_us);
 	}
-out:
 	vfree(cap.mv);
 	vfree(cap.t);
 	/* What the bias switching did to the line is not a button. */
