@@ -24,9 +24,13 @@
  *    remote powers up from the mic bias, applies a pulldown and sends a short
  *    ~244-280 kHz chirp, then waits for the host to pull the line low (the
  *    "ack"); after it, its volume buttons load the line with ~160 uA (up) and
- *    ~200 uA (down), read like any other button through sea_volume_*. The
- *    ack is made here by switching the existing mic-bias regulator off for a
- *    few milliseconds, once, ~20 ms after each power-on of the bias.
+ *    ~200 uA (down), read like any other button through sea_volume_*: on the
+ *    iPod (supply 2.08 V behind a fixed impedance, ~2.4 kOhm by these
+ *    numbers) they pull the line to 1.68 V (up) and 1.52 V (down) for as
+ *    long as they are held. The ack is made here by switching the existing
+ *    mic-bias regulator off for ~8 ms, once, ~70 ms after each power-on of
+ *    the bias -- the timing measured on an iPod; it grounds the line
+ *    actively, whether switching the bias off is accepted is not known.
  *
  *  - sysfs earpods_adc_mv (read-only): the last ADC reading in mV, to find
  *    the windows for sea_volume_* on a given player and remote.
@@ -38,7 +42,7 @@
  * Hardware safety. This driver never drives the line, generates no signal
  * and changes no voltage: it only reads the ADC and switches the mic-bias
  * regulator the original driver already switches on every unplug. The
- * handshake's off phase is bounded by constants to well under 30 ms (the
+ * handshake's off phase is bounded by constants to at most 30 ms (the
  * remote treats > 100 ms as an unplug) and runs at most once per bias
  * power-on and never more often than once a second. If the line does not
  * fall (a regulator shared with another consumer, or a slow one), nothing
@@ -73,11 +77,19 @@ extern int get_switch_status(const char *name);
 #define EARPODS_SETTLE_POLLS 10
 #define EARPODS_START_DELAY 50 /* jiffies, from "on" or resume to the first poll */
 
-/* Hard limits of the handshake, whatever the parameters say. */
+/*
+ * Hard limits of the handshake, whatever the parameters say. Measured on an
+ * iPod shuffle with a genuine remote: power on (2.72 V floating, 2.4 V with
+ * the remote's pulldown), the ack ~69 ms later as the line grounded for
+ * ~8 ms, then 2.08 V. Without the ack the iPod cuts the supply after
+ * ~110 ms. The line is never off longer than FALL + HOLD = 30 ms here,
+ * well under the 100 ms the remote takes for an unplug.
+ */
 #define EARPODS_HS_DELAY_MIN_MS 15	/* the chirp ends ~14.3 ms after power-on */
-#define EARPODS_HS_DELAY_MAX_MS 50
+#define EARPODS_HS_DELAY_MAX_MS 100
 #define EARPODS_HS_FALL_MAX_MS 20	/* longest wait for the line to fall */
-#define EARPODS_HS_HOLD_MAX_MS 5	/* longest it is held low once it fell */
+#define EARPODS_HS_HOLD_MAX_MS 10	/* longest it is held low once it fell */
+#define EARPODS_HS_CHECK_MS 20		/* bias back on to the check of the pulldown */
 #define EARPODS_HS_MIN_INTERVAL_MS 1000
 #define EARPODS_DEBOUNCE_MAX 5
 
@@ -126,10 +138,10 @@ static struct earpods_adc_platform_data earpods_adc_pdata = {
 	.raw_mode = 0,
 	.debounce_polls = 2,
 	.apple_handshake = 0,
-	.apple_ack_delay_ms = 20,
+	.apple_ack_delay_ms = 70,
 	.apple_ack_mv = 1000,
 	.apple_ack_timeout_ms = 10,
-	.apple_ack_hold_ms = 3,
+	.apple_ack_hold_ms = 8,
 	.debug = 0,
 };
 
@@ -153,13 +165,13 @@ MODULE_PARM_DESC(sea_debounce_polls, "consecutive polls a button must be seen (1
 module_param_named(sea_apple_handshake, earpods_adc_pdata.apple_handshake, int, 0644);
 MODULE_PARM_DESC(sea_apple_handshake, "EXPERIMENTAL: ack an Apple remote by a short mic-bias off after power-on");
 module_param_named(sea_apple_ack_delay_ms, earpods_adc_pdata.apple_ack_delay_ms, int, 0644);
-MODULE_PARM_DESC(sea_apple_ack_delay_ms, "bias power-on to ack (15-50, default 20)");
+MODULE_PARM_DESC(sea_apple_ack_delay_ms, "bias power-on to ack (15-100, default 70 as measured on an iPod)");
 module_param_named(sea_apple_ack_mv, earpods_adc_pdata.apple_ack_mv, int, 0644);
 MODULE_PARM_DESC(sea_apple_ack_mv, "the line counts as low below this (default 1000)");
 module_param_named(sea_apple_ack_timeout_ms, earpods_adc_pdata.apple_ack_timeout_ms, int, 0644);
 MODULE_PARM_DESC(sea_apple_ack_timeout_ms, "longest wait for the line to fall (1-20, default 10)");
 module_param_named(sea_apple_ack_hold_ms, earpods_adc_pdata.apple_ack_hold_ms, int, 0644);
-MODULE_PARM_DESC(sea_apple_ack_hold_ms, "how long it stays low once it fell (1-5, default 3)");
+MODULE_PARM_DESC(sea_apple_ack_hold_ms, "how long it stays low once it fell (1-10, default 8 as measured)");
 module_param_named(sea_debug, earpods_adc_pdata.debug, int, 0644);
 MODULE_PARM_DESC(sea_debug, "1: log ADC readings that change by more than 30 mV");
 
@@ -399,8 +411,8 @@ static void earpods_apple_handshake(struct earpods_adc *ea)
 	ea->hs_ran = true;
 	ea->hs_last = jiffies;
 
-	/* The remote waits for the ack as long as it is powered: being late
-	 * is harmless, being early (inside the chirp) is not. */
+	/* Not inside the chirp; the iPod acks ~69 ms after power-on (and gives
+	 * up at ~110 ms), so that is the default. */
 	if (time_before(jiffies, due))
 		msleep(jiffies_to_msecs(due - jiffies));
 	before = adc_read_channel_voltage(ea->channel);
@@ -424,12 +436,21 @@ static void earpods_apple_handshake(struct earpods_adc *ea)
 		pr_err("earpods_adc: apple: mic bias will not switch back on\n");
 	}
 
-	if (waited < fall_max)
-		pr_info("earpods_adc: apple: ack sent (line %d mV before, %d mV after %d ms, held %d ms)\n",
-			before, mv, waited + 1, hold);
-	else
+	if (waited < fall_max) {
+		int after;
+
+		/* An accepted ack takes the remote's pulldown away: the line
+		 * settles higher than before the ack (on the iPod 2.4 V before,
+		 * the full supply after). */
+		msleep(EARPODS_HS_CHECK_MS);
+		after = adc_read_channel_voltage(ea->channel);
+		pr_info("earpods_adc: apple: ack sent (line %d mV before, below %d mV after %d ms, held %d ms); %d mV now: %s\n",
+			before, pd->apple_ack_mv, waited + 1, hold, after,
+			after > before + 100 ? "pulldown gone, the remote took the ack" : "no change, not taken (or no Apple remote)");
+	} else {
 		pr_info("earpods_adc: apple: the line stayed at %d mV for %d ms (shared or slow regulator?); no ack\n",
 			mv, fall_max);
+	}
 
 	/* What the bias switching did to the line is not a button. */
 	ea->settle = EARPODS_SETTLE_POLLS;
