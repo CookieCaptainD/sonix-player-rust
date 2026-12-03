@@ -1,0 +1,9 @@
+# kbuild output of the out-of-tree build
+*.ko
+*.o
+*.mod.c
+*.mod
+.*.cmd
+.tmp_versions/
+modules.order
+Module.symvers
