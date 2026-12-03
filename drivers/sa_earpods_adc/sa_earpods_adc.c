@@ -577,15 +577,22 @@ static void earpods_apple_handshake(struct earpods_adc *ea)
 
 		/* An accepted ack takes the remote's pulldown away: the line
 		 * settles higher than before the ack (on the iPod 2.4 V before,
-		 * the full supply after). Still true at the lowered supply:
-		 * ~2.1 V without the pulldown, ~1.5 V with it. */
+		 * the full supply after). At the lowered supply the line
+		 * scales with it: "before" is compared as it would read there
+		 * (1778 mV at 3.3 V -> ~1510 mV at 2.8 V with the pulldown,
+		 * ~2000 mV without). */
+		int ref = before;
+
 		msleep(EARPODS_HS_CHECK_MS);
 		after = adc_read_channel_voltage(ea->channel);
-		taken = after > before + 100;
+		if (lowered)
+			ref = before * (EARPODS_ALDO_CODE(clampi(pd->apple_low_ldo_mv, EARPODS_LOW_MV_MIN,
+								  EARPODS_LOW_MV_MAX)) * 100 + 500) / 3300;
+		taken = after > ref + 100;
 		if (lowered && !taken)
 			earpods_ldo_restore(ea);
-		pr_info("earpods_adc: apple: ack sent (line %d mV before, below %d mV after %d ms, held %d ms); %d mV now: %s; ALDO4 %s\n",
-			before, pd->apple_ack_mv, waited + 1, hold, after,
+		pr_info("earpods_adc: apple: ack sent (line %d mV before, below %d mV after %d ms, held %d ms); %d mV now (%d with the pulldown): %s; ALDO4 %s\n",
+			before, pd->apple_ack_mv, waited + 1, hold, after, ref,
 			taken ? "pulldown gone, the remote took the ack" : "no change, not taken (or no Apple remote)",
 			!pd->apple_low_ldo ? "unchanged (sea_apple_low_ldo=0)" :
 			!apple_like ? "unchanged (line before the ack outside sea_apple_detect_*: no Apple remote)" :
