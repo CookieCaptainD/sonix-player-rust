@@ -156,6 +156,7 @@ struct earpods_adc_platform_data {
 	int apple_low_ldo_mv;
 	int apple_detect_min_mv;
 	int apple_detect_max_mv;
+	int log_buttons;
 	int debug;
 };
 
@@ -182,6 +183,7 @@ static struct earpods_adc_platform_data earpods_adc_pdata = {
 	.apple_low_ldo_mv = 2800,
 	.apple_detect_min_mv = 1600,
 	.apple_detect_max_mv = 2100,
+	.log_buttons = 1,
 	.debug = 0,
 };
 
@@ -220,7 +222,9 @@ module_param_named(sea_apple_detect_min_mv, earpods_adc_pdata.apple_detect_min_m
 MODULE_PARM_DESC(sea_apple_detect_min_mv, "line before the ack counts as an Apple remote's pulldown from (default 1600)");
 module_param_named(sea_apple_detect_max_mv, earpods_adc_pdata.apple_detect_max_mv, int, 0644);
 MODULE_PARM_DESC(sea_apple_detect_max_mv, "... up to (default 2100)");
-module_param_named(sea_debug,earpods_adc_pdata.debug, int, 0644);
+module_param_named(sea_log_buttons, earpods_adc_pdata.log_buttons, int, 0644);
+MODULE_PARM_DESC(sea_log_buttons, "1 (default): log each press/release (PLAY, VOL+, VOL-, or an unknown drop of the line) with its mV");
+module_param_named(sea_debug, earpods_adc_pdata.debug, int, 0644);
 MODULE_PARM_DESC(sea_debug, "1: log ADC readings that change by more than 30 mV");
 
 struct earpods_key {
@@ -257,6 +261,12 @@ struct earpods_adc {
 	int cand;       /* window seen at the last poll, -1: none */
 	int cand_polls; /* for how many polls in a row */
 	int active;     /* the debounced one */
+	/* button log */
+	int logged_active; /* last logged window, -1: none */
+	int idle_mv;       /* the line with nothing pressed (smoothed), 0: not yet known */
+	int unknown_polls; /* polls in a row well below idle_mv in no window */
+	int unknown_min;   /* lowest mV of the unknown press being logged */
+	bool unknown;
 	/* handshake */
 	bool hs_pending;
 	bool hs_ran;
@@ -382,6 +392,10 @@ static void earpods_release_all(struct earpods_adc *ea)
 	ea->cand = -1;
 	ea->cand_polls = 0;
 	ea->active = -1;
+	ea->logged_active = -1;
+	ea->idle_mv = 0;
+	ea->unknown_polls = 0;
+	ea->unknown = false;
 }
 
 static int earpods_window(struct earpods_adc *ea, int mv)
@@ -392,6 +406,55 @@ static int earpods_window(struct earpods_adc *ea, int mv)
 		if (ea->keys[i].min >= 0 && mv >= ea->keys[i].min && mv < ea->keys[i].max)
 			return i;
 	return -1;
+}
+
+#define EARPODS_UNKNOWN_DROP_MV 150
+
+/*
+ * The button log (sea_log_buttons): every debounced press and release of a
+ * known window, and a drop of the line by more than 150 mV below its idle
+ * level that matches no window -- e.g. a volume button before sea_volume_*
+ * are set -- with its lowest reading, to set those windows from.
+ */
+static void earpods_log_button(struct earpods_adc *ea, int idx, int mv, int debounce)
+{
+	static const char *const names[] = { "PLAY (centre)", "VOL+", "VOL-" };
+
+	if (!earpods_adc_pdata.log_buttons)
+		return;
+
+	if (ea->active != ea->logged_active) {
+		if (ea->active >= 0)
+			pr_info("earpods_adc: button %s pressed (%d mV, idle %d mV)\n",
+				names[ea->active], mv, ea->idle_mv);
+		else
+			pr_info("earpods_adc: button %s released (%d mV)\n", names[ea->logged_active], mv);
+		ea->logged_active = ea->active;
+	}
+
+	if (idx >= 0 || ea->active >= 0) {
+		ea->unknown_polls = 0;
+		return;
+	}
+	if (ea->idle_mv && mv < ea->idle_mv - EARPODS_UNKNOWN_DROP_MV) {
+		if (ea->unknown) {
+			if (mv < ea->unknown_min)
+				ea->unknown_min = mv;
+		} else if (++ea->unknown_polls >= debounce) {
+			ea->unknown = true;
+			ea->unknown_min = mv;
+			pr_info("earpods_adc: button UNKNOWN pressed (%d mV, idle %d mV): in no sea_*_min/max window\n",
+				mv, ea->idle_mv);
+		}
+		return;
+	}
+	if (ea->unknown)
+		pr_info("earpods_adc: button UNKNOWN released (lowest %d mV, idle %d mV)\n",
+			ea->unknown_min, ea->idle_mv);
+	ea->unknown = false;
+	ea->unknown_polls = 0;
+	/* Follows slow changes (a lowered ALDO4) without jumping on noise. */
+	ea->idle_mv = ea->idle_mv ? (3 * ea->idle_mv + mv) / 4 : mv;
 }
 
 static void earpods_scan(struct earpods_adc *ea, int mv)
@@ -411,6 +474,7 @@ static void earpods_scan(struct earpods_adc *ea, int mv)
 		ea->active = ea->cand;
 	for (i = 0; i < ea->nkeys; i++)
 		ea->keys[i].process(&ea->keys[i], ea->input, ea->active == i);
+	earpods_log_button(ea, idx, mv, debounce);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -769,6 +833,7 @@ static int earpods_adc_probe(struct platform_device *pdev)
 	ea->settle = EARPODS_SETTLE_POLLS;
 	ea->cand = -1;
 	ea->active = -1;
+	ea->logged_active = -1;
 	mutex_init(&ea->lock);
 	INIT_DELAYED_WORK(&ea->work, earpods_adc_work);
 
