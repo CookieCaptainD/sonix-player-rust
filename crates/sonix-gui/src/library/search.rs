@@ -60,7 +60,8 @@ impl Domain {
             Domain::Podcasts => &[Cat::Followed, Cat::OnCard],
         }
     }
-    fn title(self) -> &'static str {
+    /// What the empty field says.
+    fn placeholder(self) -> &'static str {
         match self {
             Domain::Music => "search_music",
             Domain::Audiobooks => "search_audiobooks",
@@ -240,7 +241,6 @@ static CLEAR_BTN: Ui<Option<Obj>> = Ui::new(None);
 static KEYBOARD: Ui<Option<Keyboard>> = Ui::new(None);
 static PILLS: Ui<Option<Obj>> = Ui::new(None);
 static PILL: Ui<[Option<(Obj, Obj, Obj)>; PILLS_MAX]> = Ui::new([None; PILLS_MAX]); // button, name, count
-static TITLE: Ui<Option<Obj>> = Ui::new(None);
 static RESULTS: Ui<Option<Obj>> = Ui::new(None);
 static BODY: Ui<Option<Obj>> = Ui::new(None);
 static EMPTY: Ui<Option<Obj>> = Ui::new(None);
@@ -820,14 +820,12 @@ pub fn open_in(domain: Domain) {
         CURRENT.set(0);
         if let Some(f) = FIELD.get() {
             f.ta_text("");
+            f.ta_placeholder(&tr(domain.placeholder()));
         }
         results_clear();
         refresh_clear_button();
         pills_label();
         pills_paint();
-        if let Some(t) = TITLE.get() {
-            t.text(&tr(domain.title()));
-        }
     }
     switcher::switch_screen(s);
 }
@@ -838,7 +836,7 @@ pub fn init(cfg: &GuiConfig) {
         s
     });
     screen.add_style(&STYLE_SCREEN, 0);
-    TITLE.set(Some(settingsrow::title(screen, cfg, DOMAIN.get().title())));
+    settingsrow::title(screen, cfg, "search_2");
 
     let top = settingsrow::content_top(cfg);
     SCREEN_H.set(cfg.screen_height);
@@ -848,7 +846,7 @@ pub fn init(cfg: &GuiConfig) {
 
     let field = Obj::textarea(screen);
     field.ta_one_line(true);
-    field.ta_placeholder(&tr("search"));
+    field.ta_placeholder(&tr(DOMAIN.get().placeholder()));
     // Tall enough for the 24 px line and its padding, or it bobs on each key.
     field.size(cfg.screen_width - 2 * cfg.padding, 62);
     field.scrollbar_mode(LV_SCROLLBAR_MODE_OFF);

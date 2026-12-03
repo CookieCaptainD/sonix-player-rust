@@ -3,6 +3,7 @@
 //! list of paths -- is visible anywhere else.
 
 use super::*;
+use sonix_system::library::textmatch::{self, Query};
 
 /// Lets go of the list a panel holds: the paths handed in, the handle, the
 /// cached window.
@@ -27,8 +28,8 @@ pub(super) fn panel_refresh_stale(p: usize) {
     if c.from_paths || !pd(p, |d| d.ix.as_ref().is_some_and(|ix| ix.stale())) {
         return;
     }
-    let value = pd(p, |d| d.filter_value.clone());
-    let fresh = Index::open(c.kind, c.filter, Some(&value), c.list_order, c.list_desc);
+    let (value, query) = pd(p, |d| (d.filter_value.clone(), d.query.clone()));
+    let fresh = Index::open_matching(c.kind, c.filter, Some(&value), c.list_order, c.list_desc, &query).map(|(ix, _)| ix);
     let count = fresh.as_ref().map_or(0, |i| i.count() as i32);
     pd(p, |d| {
         d.ix = fresh;
@@ -52,6 +53,54 @@ pub(super) fn panel_refresh_stale(p: usize) {
     w.empty.hidden(count != 0);
     let c = pc(p);
     index::index_rebuild(p, c.index_wanted, c.index_desc);
+}
+
+/// The list again with what the filter holds now: a query's rows through
+/// open_matching, paths handed in matched by their names. From the top.
+pub(super) fn panel_apply_filter(p: usize) {
+    let c = pc(p);
+    let query = pd(p, |d| d.query.clone());
+    let count = if c.from_paths {
+        let q = Query::new(&query);
+        pd(p, |d| {
+            let (keep, _) = textmatch::filter_staged(&d.entries_all, &q, |e| e.name.as_str());
+            d.entries = keep.into_iter().map(|k| d.entries_all[k].clone()).collect();
+            d.entries.len() as i32
+        })
+    } else {
+        // The value as panel_refresh_stale passes it.
+        let value = pd(p, |d| d.filter_value.clone());
+        let fresh = Index::open_matching(c.kind, c.filter, Some(&value), c.list_order, c.list_desc, &query).map(|(ix, _)| ix);
+        let count = fresh.as_ref().map_or(0, |i| i.count() as i32);
+        pd(p, |d| {
+            d.ix = fresh;
+            d.window.clear();
+        });
+        count
+    };
+    for i in 0..ROW_POOL {
+        rows::row_drop_thumb(p, i);
+    }
+    pc_mut(p, |c| {
+        c.count = count;
+        c.window_first = -1;
+        c.saved_scroll = 0;
+        c.rows.iter_mut().for_each(|r| r.index = -2);
+    });
+    if panel_is_album(p) {
+        head::album_places_load(p);
+    }
+    let Some(w) = pw(p) else { return };
+    w.body.height(body_height(p));
+    if count == 0 {
+        w.empty.text(&tr(if query.is_empty() { "library_empty_note" } else { "no_results" }));
+    }
+    w.empty.hidden(count != 0);
+    let c = pc(p);
+    index::index_rebuild(p, c.index_wanted, c.index_desc);
+    w.list.scroll_to_y(0, false);
+    head::head_follow(p);
+    rows::window_update(p);
 }
 
 /// Brings `index` into the cached band, reading a windowful around it. The

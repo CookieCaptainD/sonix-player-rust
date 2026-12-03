@@ -32,9 +32,13 @@ use crate::nowplaying::{coverloader, player};
 use crate::screens;
 use crate::shell::gui::{self, GuiConfig};
 use crate::shell::icons::*;
+use crate::library::search;
+use crate::shell::filterbar::{self, FilterBar};
+use crate::shell::gridpage;
 use crate::shell::keyboard::{self, Accept, Keyboard};
 use crate::shell::popover::{self, Item};
 use crate::shell::tabbar::Tabbar;
+use sonix_system::library::textmatch::{self, Query};
 use crate::shell::theme::{self, theme, STYLE_ACCENT_BG, STYLE_CARD, STYLE_CARD_PRESSED, STYLE_ICON, STYLE_SCREEN, STYLE_TEXT, STYLE_TEXT_DIM};
 use crate::shell::{pagetimer, settingsrow, spinner, switcher, toast};
 use crate::streaming::podcastcard::{self, Show, SLOT_LISTENING, SLOT_ROWS};
@@ -997,6 +1001,7 @@ fn build_row(pool: usize, body: Obj, width: i32) -> RowW {
 /// -- the list is only as long as the body object says, and the pool slides.
 fn fill_list(from: usize) {
     let Some(w) = w() else { return };
+    filter_drop();
     if from == 0 {
         art_forget_rows();
     }
@@ -1033,6 +1038,9 @@ fn fill_list(from: usize) {
     // Elsewhere it says what is on screen: the query.
     let home = kind.is_home();
     w.pill_row.hidden(!home);
+    if let Some(r) = SEARCH_ROW.get() {
+        r.hidden(!home);
+    }
     // The magnifier and the gear belong to the SECTION, not to what is inside
     // it: on search results they go with the tabs.
     refresh_corner_buttons();
@@ -1057,6 +1065,69 @@ fn fill_list(from: usize) {
         w.pill_row.hidden(true);
         w.list_container.hidden(true);
         w.list_empty.hidden(true);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the filter: the list on screen narrowed by name, in memory
+// ---------------------------------------------------------------------------
+
+static SEARCH_ROW: Ui<Option<Obj>> = Ui::new(None);
+static FILTER: Ui<Option<FilterBar>> = Ui::new(None);
+static FILTER_BTN: Ui<Option<Obj>> = Ui::new(None);
+/// The list as it came, while the filter narrows it: (podcasts, shows,
+/// whether paging could go on).
+static UNFILTERED: UiRef<Option<(Vec<Feed>, Vec<Show>, bool)>> = UiRef::new(None);
+/// The filter's own refill, which must not undo the filter.
+static FILTERING: Ui<bool> = Ui::new(false);
+
+fn filter_changed(_: usize, query: &str) {
+    let q = Query::new(query);
+    let backup = UNFILTERED.with(|u| u.take());
+    let (feeds, shows, more) = backup.unwrap_or_else(|| ST.with(|s| (s.feeds.clone(), s.shows.clone(), s.page_more)));
+    if q.is_empty() {
+        ST.with(|s| {
+            s.feeds = feeds;
+            s.shows = shows;
+            s.page_more = more;
+        });
+    } else {
+        let kept_feeds: Vec<Feed> = textmatch::filter_staged(&feeds, &q, |f| f.title.as_str()).0.into_iter().map(|k| feeds[k].clone()).collect();
+        let names: Vec<String> = shows.iter().map(podcastcard::show_name).collect();
+        let kept_shows: Vec<Show> = textmatch::filter_staged(&names, &q, |n| n.as_str()).0.into_iter().map(|k| shows[k].clone()).collect();
+        ST.with(|s| {
+            s.feeds = kept_feeds;
+            s.shows = kept_shows;
+            // No paging while narrowed: a page would land in the short list.
+            s.page_more = false;
+        });
+        UNFILTERED.with(|u| *u = Some((feeds, shows, more)));
+    }
+    FILTERING.set(true);
+    fill_list(0);
+    FILTERING.set(false);
+}
+
+/// The column (search field, tabs, list) gives the bar and the keys room.
+fn filter_layout(_: usize) {
+    let (Some(fb), Some(cfg), Some(w)) = (FILTER.get(), CFG.with(|c| c.clone()), w()) else { return };
+    let (y, h) = filterbar::list_area(fb, settingsrow::content_top(&cfg), cfg.screen_height);
+    if let Some(column) = w.list_container.parent() {
+        column.y(y);
+        column.height(h);
+    }
+    window_update();
+}
+
+/// Another list arrived: the filter of the one before goes with it.
+fn filter_drop() {
+    if FILTERING.get() {
+        return;
+    }
+    UNFILTERED.with(|u| *u = None);
+    if let Some(fb) = FILTER.get().filter(|fb| filterbar::is_shown(*fb)) {
+        filterbar::reset(fb);
+        filter_layout(0);
     }
 }
 
@@ -1482,9 +1553,15 @@ fn refresh_corner_buttons() {
     let online = podcast::configured() && network_up();
     let search = online && home;
     let local = home || !online;
+    // The funnel on any list, left of whichever of the other two show.
+    let filter = kind != Kind::None;
     if let (Some(w), Some(cfg)) = (w(), CFG.with(|c| c.clone())) {
         // The heading gets the width the buttons are not using.
-        settingsrow::title_corner_slots(Some(w.list_title), &cfg, search as i32 + local as i32);
+        settingsrow::title_corner_slots(Some(w.list_title), &cfg, search as i32 + local as i32 + filter as i32);
+        if let Some(b) = FILTER_BTN.get() {
+            b.hidden(!filter);
+            b.x(-cfg.padding - (search as i32 + local as i32) * (56 + 6));
+        }
     }
     if let Some(b) = SEARCH_BTN.get() {
         b.hidden(!search);
@@ -1998,6 +2075,14 @@ fn build_page(cfg: &GuiConfig) -> W {
     column.scrollable(false);
     column.flex_flow(LV_FLEX_FLOW_COLUMN);
     column.flex_align(LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+
+    // The section's search over what is followed and what is on the card;
+    // the catalogue's own search stays behind the magnifier.
+    let search_row = bare(column);
+    search_row.size(lv::pct(100), SIZE_CONTENT);
+    search_row.style_pad_hor(cfg.padding, 0);
+    gridpage::search_field(search_row, "search_podcasts", || search::open_in(search::Domain::Podcasts));
+    SEARCH_ROW.set(Some(search_row));
 
     let pill_row = Obj::new_obj(column);
     pill_row.size(lv::pct(100), SIZE_CONTENT);
@@ -2514,6 +2599,20 @@ pub fn init(cfg: &GuiConfig) {
             switcher::switch_screen(s);
         }
     })));
+
+    let funnel = corner_button(page.screen, cfg, 2, filterbar::icon_funnel(), || {
+        if let Some(fb) = FILTER.get() {
+            filterbar::toggle(fb);
+        }
+    });
+    FILTER_BTN.set(Some(funnel));
+    FILTER.set(Some(filterbar::create(page.screen, cfg, Some(funnel), 0, filter_changed, filter_layout)));
+    page.screen.on(LV_EVENT_SCREEN_UNLOADED, |_| {
+        if let Some(fb) = FILTER.get() {
+            filterbar::hide_keyboard(fb);
+        }
+    });
+    refresh_corner_buttons();
 
     SEARCH_SCREEN.set(Some(build_search_page(cfg)));
     settings::build(cfg);

@@ -72,8 +72,8 @@ fn rows_update_selection(p: usize) {
 
 /// The corner's usual buttons, in the order open() shows them, for saving
 /// and bringing back around the mode.
-fn corner_usual(w: &PanelW) -> [Option<Obj>; 5] {
-    [w.album_btn, w.reorder_btn, Some(w.play_btn), w.reverse_btn, Some(w.sort_btn)]
+fn corner_usual(w: &PanelW) -> [Option<Obj>; 6] {
+    [Some(w.funnel_btn), w.album_btn, w.reorder_btn, Some(w.play_btn), w.reverse_btn, Some(w.sort_btn)]
 }
 
 /// Selection mode's buttons, four on every list: the queue first, close last,

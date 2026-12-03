@@ -7,7 +7,7 @@
 //! are. The page passes a tag (which of its panels) and two plain functions:
 //! one gets the query, the other the room the list has left.
 
-use crate::lv::{self, font, sys::*, Image, Obj, Timer, Ui, UiRef};
+use crate::lv::{font, sys::*, Image, Obj, Timer, Ui, UiRef};
 use crate::lv::{OPA_70, OPA_TRANSP};
 use crate::shell::gui::GuiConfig;
 use crate::shell::icons::*;
