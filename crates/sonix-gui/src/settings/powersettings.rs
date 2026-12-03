@@ -5,8 +5,9 @@
 use crate::lv::{self, font, sys::*, Obj, Ui, OPA_40, OPA_COVER};
 use crate::screens;
 use crate::shell::gui::GuiConfig;
-use crate::shell::settingsrow;
+use super::autosleep;
 use crate::shell::theme::STYLE_TEXT_DIM;
+use crate::shell::{settingsrow, switcher};
 use sonix_system::core::config;
 use sonix_system::core::lang::tr;
 use sonix_system::device::system::set_key_lock;
@@ -344,6 +345,14 @@ pub fn init(cfg: &GuiConfig) {
         container,
         &tr(if pmic || power::charge_limit_supported() { "power_auto_off_note" } else { "power_charge_limit_unavailable" }),
     );
+
+    // The night window that stops playback by itself: a page of its own.
+    autosleep::init(cfg);
+    settingsrow::add(container, "auto_sleep", false, |_| {
+        if let Some(s) = autosleep::screen() {
+            switcher::switch_screen(s);
+        }
+    });
 
     W.set(w);
     // Everything saved becomes effective now, at startup -- including the LED

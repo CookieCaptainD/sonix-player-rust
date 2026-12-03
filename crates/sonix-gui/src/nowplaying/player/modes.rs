@@ -220,13 +220,7 @@ pub(super) fn apply_playback_status(status: audio::Status) {
     topbar::refresh_playback();
     // Every route into and out of playing comes through here.
     sleeptimer::note_playing(if playing { sleeptimer_kind_playing() } else { None });
-    if let Some(t) = SLEEP_TIMER.get() {
-        if sleeptimer::any_running() {
-            t.resume();
-        } else {
-            t.pause();
-        }
-    }
+    super::sleep_timer_sync();
 }
 
 /// "3/24": the track's place in the LIST (not the shuffled deal); None where

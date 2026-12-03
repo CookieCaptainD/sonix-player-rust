@@ -85,6 +85,8 @@ pub(super) fn sleep_tick(_: Timer) {
     let expired = [sleeptimer::Kind::Music, sleeptimer::Kind::Audiobook, sleeptimer::Kind::Podcast]
         .into_iter()
         .fold(false, |acc, k| sleeptimer::expired(k) || acc);
+    // The automatic one beside them: whichever runs out first stops it.
+    let expired = sleeptimer::auto_expired() || expired;
     if !expired || audio::status() != audio::Status::Playing {
         return;
     }
@@ -98,6 +100,18 @@ pub(super) fn sleep_tick(_: Timer) {
     }
     audio::pause();
     apply_playback_status(audio::Status::Paused);
+}
+
+/// The sleep tick runs while a timer counts or the automatic one may start
+/// (it watches the clock and the input itself); after a change in settings.
+pub fn sleep_timer_sync() {
+    if let Some(t) = super::SLEEP_TIMER.get() {
+        if sleeptimer::any_running() || sleeptimer::auto_armed() {
+            t.resume();
+        } else {
+            t.pause();
+        }
+    }
 }
 
 /// The artist line again after "Use track artist" moved.
