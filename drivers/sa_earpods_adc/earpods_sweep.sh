@@ -18,6 +18,8 @@
 #   HOLDS    ack hold times, ms          (default 1 2 3 4 5 6 7 8 9)
 #   DELAYS   power-on to ack, ms         (default 20 30 ... 100)
 #   LDOS     sea_apple_low_ldo values    (default 0 1)
+#   ACK2S    further chirps: "-" one ack only (default); a number: up to
+#            3 acks, each this many ms after its chirp (sea_apple_ack2_delay_ms)
 #   CAPTURE  1: sea_capture_handshake=1, the recording goes into the log
 #   LOG      log file (default /tmp/earpods_sweep.log: RAM, no flash wear)
 #
@@ -39,13 +41,14 @@ LOG=${LOG:-/tmp/earpods_sweep.log}
 HOLDS=${HOLDS:-"1 2 3 4 5 6 7 8 9"}
 DELAYS=${DELAYS:-"20 30 40 50 60 70 80 90 100"}
 LDOS=${LDOS:-"0 1"}
+ACK2S=${ACK2S:-"-"}
 CAPTURE=${CAPTURE:-0}
 OFF_MS=400      # supply off between runs
 SETTLE_MS=1500  # switch on -> first poll (500 ms) -> ack -> settled
 READS=5         # idle readings per run, 200 ms apart
 MAX_RUNS=300
 LOAD_MV=100     # this far below the no-load level counts as drawing current
-PARAMS="sea_apple_handshake sea_apple_ack_hold_ms sea_apple_ack_delay_ms sea_apple_low_ldo sea_capture_handshake sea_log_buttons"
+PARAMS="sea_apple_handshake sea_apple_ack_hold_ms sea_apple_ack_delay_ms sea_apple_low_ldo sea_apple_max_acks sea_apple_ack2_delay_ms sea_capture_handshake sea_log_buttons"
 TAG="earpods_sweep.$$"
 RESULTS=/tmp/$TAG.csv
 
@@ -71,8 +74,8 @@ for p in $PARAMS; do
 done
 [ -w "$KMSG" ] || die "$KMSG not writable"
 runs=0
-for l in $LDOS; do for d in $DELAYS; do for h in $HOLDS; do runs=$((runs + 1)); done; done; done
-[ "$runs" -le "$MAX_RUNS" ] || die "$runs runs, more than $MAX_RUNS; narrow HOLDS/DELAYS/LDOS"
+for l in $LDOS; do for d in $DELAYS; do for h in $HOLDS; do for a in $ACK2S; do runs=$((runs + 1)); done; done; done; done
+[ "$runs" -le "$MAX_RUNS" ] || die "$runs runs, more than $MAX_RUNS; narrow HOLDS/DELAYS/LDOS/ACK2S"
 
 # --- save and restore -------------------------------------------------------
 SAVED=""
@@ -105,14 +108,20 @@ trap 'say "interrupted"; restore; exit 130' INT TERM
 trap restore EXIT
 
 # --- one run ----------------------------------------------------------------
-# Prints: taken(0/1) after_mV idle_avg idle_min idle_max
+# Prints: taken(0/1) after_mV idle_avg idle_min idle_max lowered(0/1) acks_taken
 run_one() {
-	n=$1 hold=$2 delay=$3 ldo=$4
+	n=$1 hold=$2 delay=$3 ldo=$4 a2=$5
 	echo off >"$SW"
 	msleep $OFF_MS
 	echo "$hold" >"$P/sea_apple_ack_hold_ms"
 	echo "$delay" >"$P/sea_apple_ack_delay_ms"
 	echo "$ldo" >"$P/sea_apple_low_ldo"
+	if [ "$a2" = "-" ]; then
+		echo 1 >"$P/sea_apple_max_acks"
+	else
+		echo 3 >"$P/sea_apple_max_acks"
+		echo "$a2" >"$P/sea_apple_ack2_delay_ms"
+	fi
 	echo "$TAG run $n" >"$KMSG"
 	echo on >"$SW"
 	msleep $SETTLE_MS
@@ -136,20 +145,22 @@ run_one() {
 	low=0
 	echo "$ack" | grep -q 'lowered until unplug' && low=1
 	after=$(echo "$ack" | sed -n 's/.* \([0-9][0-9]*\) mV now.*/\1/p')
+	nt=$(echo "$ack" | sed -n 's/.* \([0-9][0-9]*\) taken;.*/\1/p')
 	{
-		echo "--- run $n: hold $hold ms, delay $delay ms, low_ldo $ldo"
-		echo "${ack:-  (no handshake line: skipped, no bias, or not an Apple remote?)}" | sed 's/^.*earpods_adc: /  /'
+		echo "--- run $n: hold $hold ms, delay $delay ms, low_ldo $ldo, ack2 $a2"
+		lines=$(echo "$klog" | grep 'earpods_adc: apple:')
+		echo "${lines:-  (no handshake line: skipped, no bias, or not an Apple remote?)}" | sed 's/^.*earpods_adc: /  /'
 		echo "  idle after the ack: avg $avg mV, min $min, max $max (readings 1.5-2.5 s after switching on)"
 		[ "$CAPTURE" = 1 ] && echo "$klog" | grep 'hscap' | sed 's/^.*earpods_adc: /  /'
 	} >>"$LOG"
-	echo "$taken ${after:-0} $avg $min $max $low"
+	echo "$taken ${after:-0} $avg $min $max $low ${nt:-0}"
 }
 
 # --- the sweep --------------------------------------------------------------
 : >"$RESULTS"
 {
 	echo "=== earpods_sweep $(date 2>/dev/null) ==="
-	echo "holds: $HOLDS | delays: $DELAYS | low_ldo: $LDOS | capture: $CAPTURE | $runs runs"
+	echo "holds: $HOLDS | delays: $DELAYS | low_ldo: $LDOS | ack2: $ACK2S | capture: $CAPTURE | $runs runs"
 	echo "kernel: $(uname -r)"
 	echo "before:$SAVED, switch $SW_WAS"
 } >>"$LOG"
@@ -163,11 +174,13 @@ n=0
 for ldo in $LDOS; do
 	for delay in $DELAYS; do
 		for hold in $HOLDS; do
-			n=$((n + 1))
-			r=$(run_one $n $hold $delay $ldo)
-			set -- $r
-			echo "$n $hold $delay $ldo $1 $2 $3 $4 $5 $6" >>"$RESULTS"
-			echo "run $n/$runs: hold $hold delay $delay low_ldo $ldo -> taken $1, after $2 mV, idle $3 mV, ALDO4 lowered $6"
+			for a2 in $ACK2S; do
+				n=$((n + 1))
+				r=$(run_one $n $hold $delay $ldo $a2)
+				set -- $r
+				echo "$n $hold $delay $ldo $1 $2 $3 $4 $5 $6 $a2 $7" >>"$RESULTS"
+				echo "run $n/$runs: hold $hold delay $delay low_ldo $ldo ack2 $a2 -> taken $1 ($7 acks), after $2 mV, idle $3 mV, ALDO4 lowered $6"
+			done
 		done
 	done
 done
@@ -180,18 +193,20 @@ done
 {
 	echo
 	echo "=== summary ==="
-	echo "run hold delay low_ldo taken after_mV idle_avg idle_min idle_max lowered"
+	echo "run hold delay low_ldo taken after_mV idle_avg idle_min idle_max lowered ack2 acks_taken"
 	cat "$RESULTS"
 } >>"$LOG"
-taken_at=""
-while read -r n hold delay l taken after avg min max low; do
+taken_at="" more_at=""
+while read -r n hold delay l taken after avg min max low a2 nt; do
 	[ "$taken" = 1 ] && taken_at="$taken_at $hold/$delay"
+	[ "${nt:-0}" -gt 1 ] && more_at="$more_at $hold/$delay/$a2:$nt"
 done <"$RESULTS"
 say "ack taken (hold/delay ms):${taken_at:- none}"
+say "more than one ack taken (hold/delay/ack2 ms:acks):${more_at:- none}"
 found=0
 for supply in 0 1; do
 	ref=0 ok=0
-	while read -r n hold delay l taken after avg min max low; do
+	while read -r n hold delay l taken after avg min max low a2 nt; do
 		[ "$low" = "$supply" ] && [ "$taken" = 1 ] || continue
 		ok=$((ok + 1))
 		[ "$avg" -gt "$ref" ] && ref=$avg
@@ -199,9 +214,9 @@ for supply in 0 1; do
 	[ "$ok" -gt 0 ] || continue
 	if [ "$supply" = 1 ]; then name="ALDO4 lowered"; else name="ALDO4 at 3.3 V"; fi
 	say "$name: $ok runs with the ack taken; no-load level $ref mV"
-	while read -r n hold delay l taken after avg min max low; do
+	while read -r n hold delay l taken after avg min max low a2 nt; do
 		if [ "$low" = "$supply" ] && [ "$taken" = 1 ] && [ "$avg" -lt $((ref - LOAD_MV)) ]; then
-			say "  DRAWS CURRENT: run $n, hold $hold ms, delay $delay ms: idle $avg mV ($((ref - avg)) mV below)"
+			say "  DRAWS CURRENT: run $n, hold $hold ms, delay $delay ms, ack2 $a2 ($nt acks): idle $avg mV ($((ref - avg)) mV below)"
 			found=1
 		fi
 	done <"$RESULTS"

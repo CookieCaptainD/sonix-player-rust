@@ -16,7 +16,7 @@
 # The plan below changes from round to round; the rest stays.
 #
 # Module swap: when the loaded sa_earpods_adc is not the new one (no
-# sea_capture_handshake parameter), its parameters are read from sysfs, it
+# sea_apple_max_acks parameter), its parameters are read from sysfs, it
 # is unloaded and /tmp/sa_earpods_adc.ko is loaded with the same values. If
 # that fails the old module is loaded again from where it lives. Until the
 # next reboot the new one stays; a reboot brings the system's one back.
@@ -28,15 +28,16 @@ RESULT=$DIR/earpods_result.txt
 BASE_PARAMS="sea_adc_channel sea_sdev_name sea_pwr_name sea_play_pause_min sea_play_pause_max sea_volume_up_min sea_volume_up_max sea_volume_down_min sea_volume_down_max sea_poll_ms sea_play_pause_press_hold_ms sea_play_pause_press_hold_repeat_ms sea_play_pause_release_reset_ms"
 
 # --- the plan of this round -------------------------------------------------
-# Round 2: the ack is taken at 80 ms after the bias power-on only, at every
-# hold. (1) one run at 80 ms with the line recorded: where the chirp is on
-# this player, what follows the ack; (2) the window around 80 ms in 1 ms
-# steps, three holds, ALDO4 as it is and lowered.
+# Round 3: round 2 found the ack taken 76-88 ms after the power-on at every
+# hold, and in the recording the remote pulling the line down once more
+# ~75 ms after the ack, then drawing nothing. Does it want a second ack
+# there? (1) one run with up to 3 acks, recorded; (2) the delay from that
+# second chirp to its ack in 2 ms steps, ALDO4 as it is and lowered.
 plan() {
-	step capture "HOLDS=5 DELAYS=80 LDOS=0 CAPTURE=1" \
+	step capture "HOLDS=5 DELAYS=80 LDOS=0 ACK2S=5 CAPTURE=1" \
 		"apple:|hscap"
-	step fine "HOLDS='2 5 8' DELAYS='72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88' LDOS='0 1'" \
-		"^(ack taken|ALDO4|  DRAWS|no run|restored|ERROR|interrupted)"
+	step ack2 "HOLDS=5 DELAYS=80 LDOS='0 1' ACK2S='- 0 1 3 5 7 9 11 13'" \
+		"^--- run|apple: (chirp|ack [2-9]|no further)|^(ack taken|more than|ALDO4|  DRAWS|no run|restored|ERROR|interrupted)"
 }
 
 # --- steps ------------------------------------------------------------------
@@ -61,7 +62,7 @@ step() {
 
 # --- the driver -------------------------------------------------------------
 ensure_driver() {
-	if [ -e "$P/sea_capture_handshake" ]; then
+	if [ -e "$P/sea_apple_max_acks" ]; then
 		say "driver: the new sa_earpods_adc is loaded"
 		return 0
 	fi
@@ -87,7 +88,7 @@ ensure_driver() {
 		say "ERROR: rmmod failed"
 		return 1
 	}
-	if ! insmod "$DIR/sa_earpods_adc.ko" $args || [ ! -e "$P/sea_capture_handshake" ]; then
+	if ! insmod "$DIR/sa_earpods_adc.ko" $args || [ ! -e "$P/sea_apple_max_acks" ]; then
 		say "ERROR: the new driver did not load:"
 		dmesg | grep earpods_adc | tail -n 5 >>"$RESULT"
 		if [ -n "$old" ] && [ ! -d "$P" ]; then
