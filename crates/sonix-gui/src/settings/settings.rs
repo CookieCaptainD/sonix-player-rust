@@ -1,7 +1,7 @@
 //! The Settings page (settings.c) and the three small pages only it opens:
 //! Screen, Keys and Keyboard.
 
-use super::{appearance, ccsettings, devoptions, kblayoutpage, language, powersettings, remap, systempage, timeset};
+use super::{appearance, ccsettings, devoptions, kblayoutpage, language, powersettings, remap, syncsettings, systempage, timeset};
 use crate::lv::{self, font, sys::*, Event, Obj, Ui, OPA_30, OPA_40, RADIUS_CIRCLE, SIZE_CONTENT};
 use crate::nowplaying::player;
 use crate::screens;
@@ -542,6 +542,9 @@ pub fn init(cfg: &GuiConfig) {
     settingsrow::heading(container, "settings_section_device");
     settingsrow::add(container, "date_and_time", false, |_| timeset_show());
     link(container, "power", powersettings::screen);
+    // The simple-media-proxy client: a page of its own.
+    syncsettings::init(cfg);
+    link(container, "sync_title", syncsettings::screen);
     link(container, "system", systempage::screen);
     // Hidden until the build number in System > Info is tapped five times.
     // Built regardless, so unlocking is a visibility change rather than a

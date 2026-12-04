@@ -16,5 +16,6 @@ pub mod processespage;
 pub mod remap;
 pub mod screensaver;
 pub mod settings;
+pub mod syncsettings;
 pub mod systempage;
 pub mod timeset;
