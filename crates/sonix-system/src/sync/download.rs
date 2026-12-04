@@ -44,6 +44,12 @@ fn etag_path(part: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Whether the file at `path` has the SHA-256 `want` (hex).
+pub fn same_hash(path: &Path, want: &str) -> bool {
+    let mut h = Sha256::new();
+    hash_file(path, &mut h).is_ok() && h.finalize_hex().eq_ignore_ascii_case(want)
+}
+
 fn hash_file(path: &Path, h: &mut Sha256) -> std::io::Result<()> {
     let mut f = File::open(path)?;
     let mut buf = vec![0u8; 64 * 1024];
@@ -91,13 +97,24 @@ pub fn fetch(tr: &dyn Transport, t: &Target, go: &dyn Fn() -> bool) -> Result<u6
             let mut file: Option<File> = None;
             let mut write_err: Option<std::io::Error> = None;
             let mut resumed = false;
-            let r = tr.download(t.url_path, have, etag.as_deref(), &mut |status, chunk| {
+            let r = tr.download(t.url_path, have, etag.as_deref(), &mut |head, chunk| {
                 if !go() {
                     return false;
                 }
                 if file.is_none() {
                     // The status decides: 206 appends, 200 starts over.
-                    resumed = have > 0 && status == 206;
+                    resumed = have > 0 && head.status == 206;
+                    // The part's ETag now, not at the end: a link that drops
+                    // midway must still resume with If-Range next time.
+                    match &head.etag {
+                        Some(e) => {
+                            let _ = std::fs::write(etag_path(&part), e);
+                        }
+                        None if !resumed => {
+                            let _ = std::fs::remove_file(etag_path(&part));
+                        }
+                        None => {}
+                    }
                     let f = if resumed { OpenOptions::new().append(true).open(&part) } else { File::create(&part) };
                     match f {
                         Ok(f) => file = Some(f),
@@ -197,6 +214,7 @@ pub(crate) mod tests {
         pub data: Vec<u8>,
         pub cut: Cell<Option<usize>>,
         pub ranges_seen: RefCell<Vec<u64>>,
+        pub if_range_seen: RefCell<Vec<Option<String>>>,
         pub honour_range: bool,
     }
 
@@ -207,8 +225,9 @@ pub(crate) mod tests {
         fn post(&self, _: &str, _: &str) -> Result<Reply, NetError> {
             Err(NetError::Network)
         }
-        fn download(&self, _: &str, from: u64, _: Option<&str>, sink: &mut dyn FnMut(i32, &[u8]) -> bool) -> Result<DlHead, NetError> {
+        fn download(&self, _: &str, from: u64, if_range: Option<&str>, sink: &mut dyn FnMut(&DlHead, &[u8]) -> bool) -> Result<DlHead, NetError> {
             self.ranges_seen.borrow_mut().push(from);
+            self.if_range_seen.borrow_mut().push(if_range.map(str::to_string));
             let (status, start) = if from > 0 && self.honour_range { (206, from as usize) } else { (200, 0) };
             if start > self.data.len() {
                 return Ok(DlHead { status: 416, ..Default::default() });
@@ -217,7 +236,7 @@ pub(crate) mod tests {
             let head = DlHead { status, content_length: Some(body.len() as u64), total: Some(self.data.len() as u64), etag: Some("\"e\"".into()), sha256: None };
             let end = self.cut.take().map_or(body.len(), |c| c.min(body.len()));
             for piece in body[..end].chunks(7) {
-                if !sink(status, piece) {
+                if !sink(&head, piece) {
                     return Err(NetError::Stopped);
                 }
             }
@@ -245,7 +264,7 @@ pub(crate) mod tests {
     fn resumes_after_a_drop_and_renames_atomically() {
         let dir = tmpdir("dl-resume");
         let data: Vec<u8> = (0..1000u32).map(|i| (i * 7) as u8).collect();
-        let srv = FileServer { data: data.clone(), cut: Cell::new(Some(300)), ranges_seen: RefCell::new(vec![]), honour_range: true };
+        let srv = FileServer { data: data.clone(), cut: Cell::new(Some(300)), ranges_seen: RefCell::new(vec![]), if_range_seen: RefCell::new(vec![]), honour_range: true };
         let fin = dir.join("song.flac");
         let sha = sha_hex(&data);
         let t = Target { url_path: "/f", final_path: &fin, size: Some(1000), sha256: Some(&sha), verify_hash: true };
@@ -254,6 +273,8 @@ pub(crate) mod tests {
         assert_eq!(std::fs::metadata(part_path(&fin)).unwrap().len(), 300);
         assert_eq!(fetch(&srv, &t, &|| true), Ok(700));
         assert_eq!(*srv.ranges_seen.borrow(), vec![0, 300]);
+        // The ETag was kept although the first try never finished.
+        assert_eq!(*srv.if_range_seen.borrow(), vec![None, Some("\"e\"".to_string())]);
         assert_eq!(std::fs::read(&fin).unwrap(), data);
         assert!(!part_path(&fin).exists());
         let _ = std::fs::remove_dir_all(dir);
@@ -263,7 +284,7 @@ pub(crate) mod tests {
     fn server_ignoring_range_starts_over() {
         let dir = tmpdir("dl-norange");
         let data = vec![5u8; 100];
-        let srv = FileServer { data: data.clone(), cut: Cell::new(Some(40)), ranges_seen: RefCell::new(vec![]), honour_range: false };
+        let srv = FileServer { data: data.clone(), cut: Cell::new(Some(40)), ranges_seen: RefCell::new(vec![]), if_range_seen: RefCell::new(vec![]), honour_range: false };
         let fin = dir.join("a.mp3");
         let t = Target { url_path: "/f", final_path: &fin, size: Some(100), sha256: None, verify_hash: false };
         assert!(fetch(&srv, &t, &|| true).is_err());
@@ -276,7 +297,7 @@ pub(crate) mod tests {
     fn hash_mismatch_discards_and_cancel_keeps_part() {
         let dir = tmpdir("dl-hash");
         let data = vec![1u8; 50];
-        let srv = FileServer { data, cut: Cell::new(None), ranges_seen: RefCell::new(vec![]), honour_range: true };
+        let srv = FileServer { data, cut: Cell::new(None), ranges_seen: RefCell::new(vec![]), if_range_seen: RefCell::new(vec![]), honour_range: true };
         let fin = dir.join("b.mp3");
         let bad = "00".repeat(32);
         let t = Target { url_path: "/f", final_path: &fin, size: Some(50), sha256: Some(&bad), verify_hash: true };

@@ -45,8 +45,9 @@ pub trait Transport {
     /// `headers`: extra lines, each ending in "\r\n".
     fn get(&self, path: &str, headers: &str) -> Result<Reply, NetError>;
     fn post(&self, path: &str, body: &str) -> Result<Reply, NetError>;
-    /// The body goes to `sink` (with the status) only on a 200 or 206.
-    fn download(&self, path: &str, from: u64, if_range: Option<&str>, sink: &mut dyn FnMut(i32, &[u8]) -> bool) -> Result<DlHead, NetError>;
+    /// The body goes to `sink` (with the response head, so the ETag can be
+    /// kept before the link may drop) only on a 200 or 206.
+    fn download(&self, path: &str, from: u64, if_range: Option<&str>, sink: &mut dyn FnMut(&DlHead, &[u8]) -> bool) -> Result<DlHead, NetError>;
 }
 
 /// "bytes 100-199/1000" -> 1000.
@@ -97,8 +98,8 @@ impl Transport for HttpTransport {
         self.call(path, "POST", "", Some(body))
     }
 
-    fn download(&self, path: &str, from: u64, if_range: Option<&str>, sink: &mut dyn FnMut(i32, &[u8]) -> bool) -> Result<DlHead, NetError> {
-        let status = std::cell::Cell::new(0);
+    fn download(&self, path: &str, from: u64, if_range: Option<&str>, sink: &mut dyn FnMut(&DlHead, &[u8]) -> bool) -> Result<DlHead, NetError> {
+        let dl = std::cell::RefCell::new(DlHead::default());
         let mut headers = self.auth();
         if from > 0 {
             headers.push_str(&format!("Range: bytes={from}-\r\n"));
@@ -106,13 +107,12 @@ impl Transport for HttpTransport {
                 headers.push_str(&format!("If-Range: {t}\r\n"));
             }
         }
-        let mut dl = DlHead::default();
         let r = http::fetch(
             &format!("{}{path}", self.base),
             &headers,
             DOWNLOAD_TIMEOUT_SECS,
             &mut |h| {
-                status.set(h.status);
+                let mut dl = dl.borrow_mut();
                 dl.status = h.status;
                 dl.content_length = h.content_length;
                 dl.total = http::header_value(&h.headers, "Content-Range").and_then(|v| content_range_total(&v));
@@ -120,10 +120,10 @@ impl Transport for HttpTransport {
                 dl.sha256 = http::header_value(&h.headers, "X-Content-SHA256").map(|e| e.trim().to_ascii_lowercase());
                 h.status == 200 || h.status == 206
             },
-            &mut |chunk| sink(status.get(), chunk),
+            &mut |chunk| sink(&dl.borrow(), chunk),
         );
         match r {
-            Ok(_) => Ok(dl),
+            Ok(_) => Ok(dl.into_inner()),
             Err(http::FetchError::Network) => Err(NetError::Network),
             Err(http::FetchError::Truncated) => Err(NetError::Truncated),
             Err(http::FetchError::Stopped) => Err(NetError::Stopped),

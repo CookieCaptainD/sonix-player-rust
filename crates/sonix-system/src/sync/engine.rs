@@ -34,6 +34,9 @@ pub struct Core {
     pub playlists: PlaylistSet,
     /// Plays the player counted itself (stats.json).
     pub stats: BTreeMap<String, LocalStat>,
+    /// The state changed without being written (files deleted one by one
+    /// on the player): written when things are quiet.
+    pub dirty: bool,
 }
 
 impl Core {
@@ -42,7 +45,7 @@ impl Core {
             Some(d) => (d.load_state(), d.load_progress(), EventLog::open(Some(d.0.join(super::events::FILE)), epoch), d.load_playlists(), d.load_stats()),
             None => (State::default(), BTreeMap::new(), EventLog::open(None, epoch), PlaylistSet::default(), BTreeMap::new()),
         };
-        let mut c = Core { dir, state, events, progress, index: BTreeMap::new(), last_progress_event: BTreeMap::new(), last_started: None, playlists, stats };
+        let mut c = Core { dir, state, events, progress, index: BTreeMap::new(), last_progress_event: BTreeMap::new(), last_started: None, playlists, stats, dirty: false };
         c.rebuild_index();
         c
     }
@@ -61,8 +64,17 @@ impl Core {
         }
     }
 
-    pub fn save_state(&self) -> bool {
-        self.dir.as_ref().is_none_or(|d| d.save_state(&self.state))
+    pub fn save_state(&mut self) -> bool {
+        let ok = self.dir.as_ref().is_none_or(|d| d.save_state(&self.state));
+        self.dirty = !ok;
+        ok
+    }
+
+    /// Writes what `dirty` holds back.
+    pub fn flush(&mut self) {
+        if self.dirty {
+            self.save_state();
+        }
     }
 
     pub fn save_progress(&self) {
@@ -283,6 +295,7 @@ impl Engine<'_> {
     }
 
     pub fn run(&self, sum: &mut Summary) -> Result<(), RunError> {
+        self.lock().flush();
         self.upload_events(sum)?;
         let server_budget = self.server_budget()?;
         self.deferred_deletes(sum);
@@ -294,17 +307,30 @@ impl Engine<'_> {
         Ok(())
     }
 
-    /// Batches until the queue is empty.
+    /// Batches until the queue is empty. A batch the proxy refuses as a
+    /// whole (4xx) is halved until the one bad event is found; that one is
+    /// dropped, so it cannot hold up the sync for good.
     pub fn upload_events(&self, sum: &mut Summary) -> Result<(), RunError> {
         let total = self.lock().events.len() as u32;
+        let mut size = EVENT_BATCH;
         loop {
             self.check_stop()?;
-            let batch = self.lock().events.batch(EVENT_BATCH).to_vec();
+            let batch = self.lock().events.batch(size).to_vec();
             if batch.is_empty() {
                 return Ok(());
             }
             (self.report)(Phase::Events, sum.events_sent, total);
             let r = self.tr.post("/v1/events", &EventLog::body(&batch)).map_err(net)?;
+            let refused = (400..500).contains(&r.status) && !matches!(r.status, 401 | 408 | 429);
+            if refused && batch.len() > 1 {
+                size = (batch.len() / 2).max(1);
+                continue;
+            }
+            if refused {
+                crate::log_err!("sync: the proxy refuses event {} ({}): dropped", batch[0].id, r.status);
+                self.lock().events.ack(&[batch[0].id.clone()]);
+                continue;
+            }
             if !r.ok() {
                 return Err(status_error(r.status));
             }
@@ -314,6 +340,7 @@ impl Engine<'_> {
                 return Err(RunError::Protocol); // no progress: do not loop
             }
             sum.events_sent += n as u32;
+            size = (size * 2).min(EVENT_BATCH);
         }
     }
 
@@ -390,12 +417,23 @@ impl Engine<'_> {
 
     /// The delta loop; a reset starts again from 0 and drops what the full
     /// list no longer has. The playlists' version the last page carried.
+    ///
+    /// A full list (reset, new address, or items but no cursor) keeps the
+    /// stored cursor at 0 until its last page: stopped halfway, the next run
+    /// reads it again from the start, so nothing the proxy dropped stays.
     pub fn changes(&self, sum: &mut Summary) -> Result<Option<String>, RunError> {
-        let mut since = self.lock().state.cursor;
-        let mut reset = false;
+        let (mut since, mut reset) = {
+            let c = self.lock();
+            let full = c.state.reconcile || (c.state.cursor == 0 && !c.state.items.is_empty());
+            (if full { 0 } else { c.state.cursor }, full)
+        };
+        if reset {
+            crate::log_info!("sync: reading the full list from the proxy");
+        }
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut pages = 0u32;
         let mut version = None;
+        let mut last_cursor;
         loop {
             self.check_stop()?;
             (self.report)(Phase::Changes, pages, 0);
@@ -424,11 +462,17 @@ impl Engine<'_> {
                     }
                     self.apply_change(&mut c, ch, playing.as_deref(), sum);
                 }
-                c.state.cursor = page.cursor;
+                if reset {
+                    c.state.reconcile = true;
+                    c.state.cursor = 0;
+                } else {
+                    c.state.cursor = page.cursor;
+                }
                 c.rebuild_index();
                 c.save_state();
             }
             pages += 1;
+            last_cursor = page.cursor;
             if !page.has_more || page.cursor == since {
                 break;
             }
@@ -441,6 +485,8 @@ impl Engine<'_> {
             for id in gone {
                 self.remove_item(&mut c, &id, playing.as_deref(), sum);
             }
+            c.state.cursor = last_cursor;
+            c.state.reconcile = false;
             c.rebuild_index();
             c.save_state();
         }
@@ -473,7 +519,7 @@ impl Engine<'_> {
 
     fn remove_item(&self, c: &mut Core, id: &str, playing: Option<&str>, sum: &mut Summary) {
         let Some(rec) = c.state.items.remove(id) else { return };
-        for f in &rec.files {
+        for f in rec.files.iter().filter(|f| !f.adopted) {
             self.delete_or_defer(c, &f.path, rec.kind, playing, sum);
         }
         c.progress.remove(id);
@@ -482,17 +528,18 @@ impl Engine<'_> {
     }
 
     /// A free name: ours already, or on the card and not ours, is taken. A
-    /// file of the expected size there already (a lost state) is adopted.
-    fn unique(&self, c: &Core, wanted: &Path, size: Option<u64>, claimed: &[String]) -> (String, bool) {
+    /// file with exactly the expected bytes there already (size and SHA-256:
+    /// a lost state, or the user's own copy) is adopted: used, never deleted.
+    fn unique(&self, c: &Core, wanted: &Path, size: Option<u64>, sha256: Option<&str>, claimed: &[String]) -> (String, bool) {
         let stem = wanted.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let ext = wanted.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         let mut cand = wanted.to_path_buf();
         for n in 2..1000 {
             let s = cand.to_string_lossy().into_owned();
-            if !c.state.path_taken(&s) && !claimed.contains(&s) {
+            if !c.state.path_taken(&s) && !claimed.iter().any(|p| p.eq_ignore_ascii_case(&s)) {
                 match std::fs::metadata(&cand) {
                     Err(_) => return (s, false),
-                    Ok(m) if size.is_some_and(|z| z == m.len()) => return (s, true),
+                    Ok(m) if m.is_file() && size.is_some_and(|z| z == m.len()) && sha256.is_some_and(|h| download::same_hash(&cand, h)) => return (s, true),
                     Ok(_) => {}
                 }
             }
@@ -509,9 +556,12 @@ impl Engine<'_> {
         let mut claimed: Vec<String> = Vec::new();
         for (f, want) in item.files.iter().zip(&wanted) {
             let old = existing.as_ref().and_then(|r| r.files.iter().find(|o| o.index == f.index));
+            let differs = |o: &LocalFile| o.size != f.size || matches!((&o.sha256, &f.sha256), (Some(a), Some(b)) if a != b);
             match old {
-                Some(o) => {
-                    let differs = o.size != f.size || matches!((&o.sha256, &f.sha256), (Some(a), Some(b)) if a != b);
+                // An adopted file is not written over: a new version gets a
+                // name of its own and the old file stays as it was.
+                Some(o) if !(o.adopted && differs(o)) => {
+                    let differs = differs(o);
                     files.push(LocalFile {
                         index: f.index,
                         path: o.path.clone(),
@@ -519,18 +569,19 @@ impl Engine<'_> {
                         sha256: f.sha256.clone().or_else(|| if differs { None } else { o.sha256.clone() }),
                         duration_ms: f.duration_ms,
                         done: o.done && !differs,
+                        adopted: o.adopted,
                     });
                 }
-                None => {
-                    let (path, adopt) = self.unique(c, want, f.size, &claimed);
+                _ => {
+                    let (path, adopt) = self.unique(c, want, f.size, f.sha256.as_deref(), &claimed);
                     claimed.push(path.clone());
-                    files.push(LocalFile { index: f.index, path, size: f.size, sha256: f.sha256.clone(), duration_ms: f.duration_ms, done: adopt });
+                    files.push(LocalFile { index: f.index, path, size: f.size, sha256: f.sha256.clone(), duration_ms: f.duration_ms, done: adopt, adopted: adopt });
                 }
             }
         }
         if let Some(r) = &existing {
             for o in &r.files {
-                if !files.iter().any(|n| n.index == o.index) {
+                if !o.adopted && !files.iter().any(|n| n.index == o.index && n.path == o.path) {
                     drop_paths.push(o.path.clone());
                 }
             }
@@ -602,7 +653,41 @@ impl Engine<'_> {
     }
 
     /// The files not on the card yet, within the budgets and the free space.
+    /// The state is written every few files and at the end, not after each.
     pub fn downloads(&self, sum: &mut Summary, server_budget: Option<u64>) -> Result<(), RunError> {
+        let mut unsaved = 0u32;
+        let r = self.downloads_inner(sum, server_budget, &mut unsaved);
+        if unsaved > 0 {
+            self.lock().save_state();
+        }
+        r
+    }
+
+    /// Files marked complete that are gone from the card or no longer the
+    /// right size (removed or damaged over USB) are fetched again.
+    fn check_done_files(&self) {
+        let mut c = self.lock();
+        let mut changed = false;
+        for r in c.state.items.values_mut() {
+            for f in r.files.iter_mut().filter(|f| f.done) {
+                let ok = std::fs::metadata(&f.path).is_ok_and(|m| m.is_file() && f.size.is_none_or(|s| s == m.len()));
+                if !ok {
+                    crate::log_info!("sync: {} is missing or changed: fetched again", f.path);
+                    f.done = false;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            c.save_state();
+        }
+    }
+
+    fn downloads_inner(&self, sum: &mut Summary, server_budget: Option<u64>, unsaved: &mut u32) -> Result<(), RunError> {
+        const SAVE_EVERY_FILES: u32 = 10;
+        const SAVE_EVERY_SECS: u64 = 30;
+        self.check_done_files();
+        let mut last_save = std::time::Instant::now();
         let queue: Vec<(String, usize)> = {
             let c = self.lock();
             c.state.items.values().flat_map(|r| r.files.iter().enumerate().filter(|(_, f)| !f.done).map(|(i, _)| (r.id.clone(), i))).collect()
@@ -639,9 +724,16 @@ impl Engine<'_> {
             let url = format!("/v1/items/{id}/files/{}", lf.index);
             let target = Target { url_path: &url, final_path: Path::new(&lf.path), size: lf.size, sha256: lf.sha256.as_deref(), verify_hash: self.cfg.verify_hash };
             let _ = std::fs::create_dir_all(&dir);
-            match download::fetch(self.tr, &target, &|| !self.cancel.load(Relaxed) && !self.battery_critical()) {
+            // Fetched in a run whose state was not written yet (power lost):
+            // the same bytes are there already.
+            let there = lf.size.is_some_and(|s| std::fs::metadata(&lf.path).is_ok_and(|m| m.is_file() && m.len() == s))
+                && lf.sha256.as_deref().is_some_and(|h| download::same_hash(Path::new(&lf.path), h));
+            let fetched = if there { Ok(0) } else { download::fetch(self.tr, &target, &|| !self.cancel.load(Relaxed) && !self.battery_critical()) };
+            match fetched {
                 Ok(bytes) => {
-                    sum.files += 1;
+                    if !there {
+                        sum.files += 1;
+                    }
                     sum.bytes += bytes;
                     sum.changed.merge(Layout::changed_for(kind));
                     items_touched.insert(id.clone());
@@ -652,7 +744,12 @@ impl Engine<'_> {
                             f.size = std::fs::metadata(&f.path).ok().map(|m| m.len());
                         }
                     }
-                    c.save_state();
+                    *unsaved += 1;
+                    if *unsaved >= SAVE_EVERY_FILES || last_save.elapsed().as_secs() >= SAVE_EVERY_SECS {
+                        c.save_state();
+                        *unsaved = 0;
+                        last_save = std::time::Instant::now();
+                    }
                 }
                 Err(DlError::Stopped) => return Err(if self.cancel.load(Relaxed) { RunError::Cancelled } else { RunError::LowBattery }),
                 Err(DlError::Network) => return Err(RunError::Network),
@@ -766,13 +863,15 @@ impl Core {
         let Some((r, _)) = self.lookup(path) else { return };
         let id = r.id.clone();
         if let Some(rec) = self.state.items.remove(&id) {
-            for f in rec.files.iter().filter(|f| f.path != path) {
+            for f in rec.files.iter().filter(|f| f.path != path && !f.adopted) {
                 remove_quiet(Path::new(&f.path));
             }
         }
         self.progress.remove(&id);
         self.events.append(EventKind::RemovedLocally, &id, now_ms);
         self.rebuild_index();
-        self.save_state();
+        // A folder deleted file by file: written once things are quiet (or
+        // with the next sync), not once per file.
+        self.dirty = true;
     }
 }

@@ -130,6 +130,9 @@ pub struct LocalFile {
     pub duration_ms: Option<i64>,
     /// Complete and verified at `path`.
     pub done: bool,
+    /// Was on the card before the sync claimed it (same bytes): never
+    /// deleted by the sync, only forgotten.
+    pub adopted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,6 +171,10 @@ pub struct State {
     pub items: BTreeMap<String, Record>,
     /// Files to delete once they are no longer playing.
     pub deferred_deletes: Vec<String>,
+    /// A full list from the proxy is being read (after a reset or a new
+    /// address): the cursor stays at 0 until it is through, so an
+    /// interrupted run starts the list again instead of losing it.
+    pub reconcile: bool,
 }
 
 impl State {
@@ -176,8 +183,10 @@ impl State {
         self.items.values().find_map(|r| r.files.iter().find(|f| f.path == path).map(|f| (r, f)))
     }
 
+    /// Ours, or waiting to be deleted. Letter case does not count: the card
+    /// is FAT, where "A.mp3" and "a.mp3" are one file.
     pub fn path_taken(&self, path: &str) -> bool {
-        self.find_path(path).is_some()
+        self.items.values().any(|r| r.files.iter().any(|f| f.path.eq_ignore_ascii_case(path))) || self.deferred_deletes.iter().any(|p| p.eq_ignore_ascii_case(path))
     }
 
     /// Bytes the synced files take, counting what is still to come.
@@ -186,7 +195,7 @@ impl State {
     }
 
     pub fn to_json(&self) -> String {
-        let mut s = format!("{{\"version\":1,\"cursor\":{},\"deferred_deletes\":[", self.cursor);
+        let mut s = format!("{{\"version\":1,\"cursor\":{},\"reconcile\":{},\"deferred_deletes\":[", self.cursor, self.reconcile);
         s.push_str(&self.deferred_deletes.iter().map(|p| quote(p)).collect::<Vec<_>>().join(","));
         s.push_str("],\"items\":[");
         let mut first = true;
@@ -212,13 +221,14 @@ impl State {
                     .iter()
                     .map(|f| {
                         format!(
-                            "{{\"index\":{},\"path\":{},\"size\":{},\"sha256\":{},\"duration_ms\":{},\"done\":{}}}",
+                            "{{\"index\":{},\"path\":{},\"size\":{},\"sha256\":{},\"duration_ms\":{},\"done\":{}{}}}",
                             f.index,
                             quote(&f.path),
                             opt_num(f.size),
                             opt_quote(&f.sha256),
                             opt_num(f.duration_ms),
-                            f.done
+                            f.done,
+                            if f.adopted { ",\"adopted\":true" } else { "" }
                         )
                     })
                     .collect::<Vec<_>>()
@@ -233,7 +243,7 @@ impl State {
     pub fn from_json(text: &str) -> Option<State> {
         let d = Doc::parse(text)?;
         let r = d.root();
-        let mut st = State { cursor: d.obj_int(r, "cursor", 0), ..State::default() };
+        let mut st = State { cursor: d.obj_int(r, "cursor", 0), reconcile: d.obj_bool(r, "reconcile", false), ..State::default() };
         if let Some(a) = d.get(r, "deferred_deletes") {
             st.deferred_deletes = d.items(a).filter_map(|t| d.str(t)).collect();
         }
@@ -262,6 +272,7 @@ fn record_from(d: &Doc, it: TokId) -> Option<Record> {
                         sha256: d.obj_str(f, "sha256"),
                         duration_ms: num(d, f, "duration_ms"),
                         done: d.obj_bool(f, "done", false),
+                        adopted: d.obj_bool(f, "adopted", false),
                     })
                 })
                 .collect()
@@ -391,7 +402,7 @@ mod tests {
 
     #[test]
     fn state_round_trip() {
-        let mut s = State { cursor: 42, deferred_deletes: vec!["/c/a \"b\".mp3".into()], ..State::default() };
+        let mut s = State { cursor: 42, deferred_deletes: vec!["/c/a \"b\".mp3".into()], reconcile: true, ..State::default() };
         s.items.insert(
             "itm_1".into(),
             Record {
@@ -399,7 +410,7 @@ mod tests {
                 kind: Kind::Audiobook,
                 title: "Bü\nch".into(),
                 has_cover: true,
-                files: vec![LocalFile { index: 0, path: "/c/x.m4b".into(), size: Some(5), sha256: None, duration_ms: Some(1000), done: true }],
+                files: vec![LocalFile { index: 0, path: "/c/x.m4b".into(), size: Some(5), sha256: None, duration_ms: Some(1000), done: true, adopted: true }],
                 remote_progress: Some(Progress { position_ms: 5, finished: false, updated_at_ms: 9 }),
                 meta: Some(Meta { series: Some("Disc\"world".into()), series_index: Some("2.5".into()), year: Some(1990), play_count: 4, rating: Some(5), ..Meta::default() }),
             },
@@ -411,6 +422,10 @@ mod tests {
         let back = State::from_json(&s.to_json()).unwrap();
         assert_eq!(back, s);
         assert_eq!(back.bytes_planned(), 5);
+        // FAT: letter case does not make a second file; a deferred delete is taken.
+        assert!(back.path_taken("/C/X.M4B"));
+        assert!(back.path_taken("/c/A \"B\".mp3"));
+        assert!(!back.path_taken("/c/y.m4b"));
         let mut m = BTreeMap::new();
         m.insert("itm_1".to_string(), LocalProgress { position_ms: 3, finished: true, at_ms: 7 });
         assert_eq!(progress_from_json(&progress_to_json(&m)), m);

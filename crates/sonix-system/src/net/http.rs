@@ -579,7 +579,7 @@ pub fn fetch(
         if head.content_length.is_some_and(|l| got >= l) {
             return Ok(head);
         }
-        let want = head.content_length.map_or(buf.len(), |l| ((l - got) as usize).min(buf.len()));
+        let want = head.content_length.map_or(buf.len(), |l| (l - got).min(buf.len() as u64) as usize);
         let n = conn.read(&mut buf[..want]);
         if n <= 0 {
             return if head.content_length.is_some() { Err(FetchError::Truncated) } else { Ok(head) };

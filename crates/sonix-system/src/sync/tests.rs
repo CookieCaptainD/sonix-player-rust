@@ -42,6 +42,11 @@ struct ProxyState {
     /// (version, body of GET /v1/playlists); None: a proxy without playlists.
     playlists: Option<(String, String)>,
     playlist_gets: u32,
+    /// GET /v1/changes calls so far; the one numbered here fails (no network).
+    changes_calls: u32,
+    fail_changes_at: Option<u32>,
+    /// A batch holding an event for this item is refused with 400.
+    bad_event_item: Option<String>,
 }
 
 #[derive(Default)]
@@ -124,6 +129,10 @@ impl Proxy {
             ("GET", "/v1/capabilities") => json(200, "{\"api_version\":\"1\"}".into()),
             ("GET", "/v1/device") => json(200, format!("{{\"storage_budget_bytes\":{}}}", s.budget.map_or("null".into(), |b| b.to_string()))),
             ("GET", "/v1/changes") => {
+                s.changes_calls += 1;
+                if s.fail_changes_at == Some(s.changes_calls) {
+                    return (-1, String::new(), Vec::new());
+                }
                 let since = q("since").unwrap_or(0);
                 let limit = q("limit").unwrap_or(200) as usize;
                 if since > s.seq || (since > 0 && std::mem::take(&mut s.forget_cursors)) {
@@ -149,6 +158,11 @@ impl Proxy {
             ("POST", "/v1/events") => {
                 s.event_posts += 1;
                 let d = crate::core::json::Doc::parse(body).unwrap();
+                if let Some(bad) = &s.bad_event_item {
+                    if d.items(d.get(d.root(), "events").unwrap()).any(|e| d.obj_str(e, "item_id").as_deref() == Some(bad.as_str())) {
+                        return json(400, "{\"error\":{\"code\":\"bad_request\",\"message\":\"x\"}}".into());
+                    }
+                }
                 let mut acc = Vec::new();
                 let mut dup = Vec::new();
                 for e in d.items(d.get(d.root(), "events").unwrap()) {
@@ -202,6 +216,9 @@ impl Proxy {
 impl Transport for Proxy {
     fn get(&self, path: &str, headers: &str) -> Result<Reply, NetError> {
         let (st, _, b) = self.handle("GET", path, headers, "");
+        if st < 0 {
+            return Err(NetError::Network);
+        }
         Ok(Reply { status: st, body: String::from_utf8(b).unwrap() })
     }
     fn post(&self, path: &str, body: &str) -> Result<Reply, NetError> {
@@ -211,7 +228,7 @@ impl Transport for Proxy {
         }
         Ok(Reply { status: st, body: String::from_utf8(b).unwrap() })
     }
-    fn download(&self, path: &str, from: u64, _: Option<&str>, sink: &mut dyn FnMut(i32, &[u8]) -> bool) -> Result<DlHead, NetError> {
+    fn download(&self, path: &str, from: u64, _: Option<&str>, sink: &mut dyn FnMut(&DlHead, &[u8]) -> bool) -> Result<DlHead, NetError> {
         let h = if from > 0 { format!("Range: bytes={from}-\r\n") } else { String::new() };
         let (st, hdr, body) = self.handle("GET", path, &h, "");
         if st < 0 {
@@ -224,7 +241,7 @@ impl Transport for Proxy {
             etag: crate::net::http::header_value(&hdr, "ETag"),
             sha256: crate::net::http::header_value(&hdr, "X-Content-SHA256"),
         };
-        if (st == 200 || st == 206) && !body.is_empty() && !sink(st, &body) {
+        if (st == 200 || st == 206) && !body.is_empty() && !sink(&head, &body) {
             return Err(NetError::Stopped);
         }
         Ok(head)
@@ -533,6 +550,190 @@ fn foreign_file_at_the_target_is_never_overwritten() {
     assert_eq!(env.run(&px).0, Ok(()));
     assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Song.mp3")).unwrap(), b"the user's own, longer");
     assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Song (2).mp3")).unwrap(), b"synced");
+}
+
+#[test]
+fn a_file_of_the_same_size_is_not_taken_and_an_identical_one_is_never_deleted() {
+    let env = Env::new("adopt");
+    std::fs::create_dir_all(env.p("Music/Art/Alb")).unwrap();
+    // Same size, other bytes: the user's file, left alone.
+    std::fs::write(env.p("Music/Art/Alb/01 Same.mp3"), b"user").unwrap();
+    // The very bytes the proxy has: used as it is.
+    std::fs::write(env.p("Music/Art/Alb/01 Copy.mp3"), b"exact-bytes").unwrap();
+    let px = Proxy::default();
+    track(&px, "itm_s", "Same", b"sync");
+    track(&px, "itm_c", "Copy", b"exact-bytes");
+    let (r, sum) = env.run(&px);
+    assert_eq!(r, Ok(()));
+    assert_eq!(sum.files, 1, "only the one that differed was fetched");
+    assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Same.mp3")).unwrap(), b"user");
+    assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Same (2).mp3")).unwrap(), b"sync");
+    assert!(env.core.lock().unwrap().state.items["itm_c"].files[0].adopted);
+
+    // A new version of the adopted file does not overwrite it.
+    track(&px, "itm_c", "Copy", b"exact-bytes-v2");
+    assert_eq!(env.run(&px).0, Ok(()));
+    assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Copy.mp3")).unwrap(), b"exact-bytes");
+    assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Copy (2).mp3")).unwrap(), b"exact-bytes-v2");
+
+    // Gone from the proxy: the synced copy goes, the user's file stays.
+    px.remove("itm_c");
+    assert_eq!(env.run(&px).0, Ok(()));
+    assert!(env.p("Music/Art/Alb/01 Copy.mp3").exists(), "an adopted file is only forgotten");
+    assert!(!env.p("Music/Art/Alb/01 Copy (2).mp3").exists());
+}
+
+#[test]
+fn a_path_waiting_to_be_deleted_is_not_given_out_again() {
+    let env = Env::new("deferred-reuse");
+    let px = Proxy::default();
+    track(&px, "itm_a", "A", b"old");
+    assert_eq!(env.run(&px).0, Ok(()));
+    let a = env.p("Music/Art/Alb/01 A.mp3");
+    *env.dev.playing.lock().unwrap() = Some(a.to_string_lossy().into());
+    px.remove("itm_a");
+    track(&px, "itm_a2", "A", b"new one");
+    assert_eq!(env.run(&px).0, Ok(()));
+    assert_eq!(std::fs::read(&a).unwrap(), b"old", "still playing");
+    let a2 = env.p("Music/Art/Alb/01 A (2).mp3");
+    assert_eq!(std::fs::read(&a2).unwrap(), b"new one");
+
+    // Playback stops: the old file goes, the new one stays.
+    *env.dev.playing.lock().unwrap() = None;
+    assert_eq!(env.run(&px).0, Ok(()));
+    assert!(!a.exists());
+    assert_eq!(std::fs::read(&a2).unwrap(), b"new one");
+}
+
+#[test]
+fn an_interrupted_full_list_is_read_again_from_the_start() {
+    let mut env = Env::new("reconcile-cut");
+    let px = Proxy::default();
+    for i in 0..(PAGE_LIMIT + 5) {
+        track(&px, &format!("itm_{i:03}"), &format!("T{i:03}"), &[i as u8]);
+    }
+    assert_eq!(env.run(&px).0, Ok(()));
+    {
+        let mut s = px.0.lock().unwrap();
+        s.items.remove("itm_204");
+        s.log.retain(|(_, _, id)| id != "itm_204");
+        s.forget_cursors = true;
+        // The reset answer, the first page, then the link drops.
+        s.fail_changes_at = Some(s.changes_calls + 3);
+    }
+    assert_eq!(env.run(&px).0, Err(RunError::Network));
+    {
+        let c = env.core.lock().unwrap();
+        assert!(c.state.reconcile);
+        assert_eq!(c.state.cursor, 0, "not the first page's cursor");
+    }
+    px.0.lock().unwrap().fail_changes_at = None;
+    env.reload("t5");
+    let (r, sum) = env.run(&px);
+    assert_eq!(r, Ok(()));
+    assert_eq!(sum.removed, 1);
+    assert!(!env.p("Music/Art/Alb/01 T204.mp3").exists());
+    let c = env.core.lock().unwrap();
+    assert!(!c.state.reconcile);
+    assert_eq!(c.state.cursor, PAGE_LIMIT as i64 + 4, "the last page's cursor");
+}
+
+#[test]
+fn a_new_address_reads_the_full_list() {
+    let env = Env::new("new-url");
+    let px = Proxy::default();
+    track(&px, "itm_1", "One", b"1");
+    track(&px, "itm_2", "Two", b"2");
+    assert_eq!(env.run(&px).0, Ok(()));
+    // Another server knows only one of them (what set_url leaves behind).
+    let other = Proxy::default();
+    track(&other, "itm_2", "Two", b"2");
+    {
+        let mut c = env.core.lock().unwrap();
+        c.state.cursor = 0;
+        c.state.reconcile = true;
+    }
+    let (r, sum) = env.run(&other);
+    assert_eq!(r, Ok(()));
+    assert_eq!(sum.removed, 1);
+    assert!(!env.p("Music/Art/Alb/01 One.mp3").exists());
+    assert!(env.p("Music/Art/Alb/01 Two.mp3").exists());
+}
+
+#[test]
+fn an_event_the_proxy_refuses_does_not_block_the_rest() {
+    let env = Env::new("bad-event");
+    let px = Proxy::default();
+    track(&px, "itm_t", "Song", b"x");
+    {
+        let mut c = env.core.lock().unwrap();
+        for i in 0..7 {
+            c.events.append(EventKind::PlayStarted, "itm_t", 1000 + i);
+        }
+        c.events.append(EventKind::PlayStarted, "itm_bad", 2000);
+        for i in 0..5 {
+            c.events.append(EventKind::PlayStarted, "itm_t", 3000 + i);
+        }
+    }
+    px.0.lock().unwrap().bad_event_item = Some("itm_bad".into());
+    let (r, sum) = env.run(&px);
+    assert_eq!(r, Ok(()));
+    assert_eq!(sum.events_sent, 12);
+    assert!(env.core.lock().unwrap().events.is_empty());
+    assert_eq!(px.0.lock().unwrap().events.len(), 12);
+}
+
+#[test]
+fn a_file_removed_over_usb_is_fetched_again() {
+    let env = Env::new("usb-removed");
+    let px = Proxy::default();
+    track(&px, "itm_1", "One", b"one!");
+    assert_eq!(env.run(&px).0, Ok(()));
+    let f = env.p("Music/Art/Alb/01 One.mp3");
+    std::fs::remove_file(&f).unwrap();
+    let (r, sum) = env.run(&px);
+    assert_eq!(r, Ok(()));
+    assert_eq!(sum.files, 1);
+    assert_eq!(std::fs::read(&f).unwrap(), b"one!");
+}
+
+#[test]
+fn a_file_fetched_before_the_state_was_written_is_not_fetched_again() {
+    let mut env = Env::new("unsaved-done");
+    let px = Proxy::default();
+    track(&px, "itm_1", "One", b"one!");
+    assert_eq!(env.run(&px).0, Ok(()));
+    // As if the power went before the state was written.
+    {
+        let mut c = env.core.lock().unwrap();
+        c.state.items.get_mut("itm_1").unwrap().files[0].done = false;
+        c.save_state();
+    }
+    env.reload("t6");
+    let before = px.0.lock().unwrap().downloads;
+    let (r, sum) = env.run(&px);
+    assert_eq!(r, Ok(()));
+    assert_eq!((sum.files, px.0.lock().unwrap().downloads), (0, before));
+    assert!(env.core.lock().unwrap().state.items["itm_1"].files[0].done);
+}
+
+#[test]
+fn deleting_on_the_player_writes_the_state_once_quiet() {
+    let mut env = Env::new("deleted-lazy");
+    let px = Proxy::default();
+    track(&px, "itm_1", "One", b"1");
+    track(&px, "itm_2", "Two", b"2");
+    assert_eq!(env.run(&px).0, Ok(()));
+    {
+        let mut c = env.core.lock().unwrap();
+        c.note_deleted(&env.p("Music/Art/Alb/01 One.mp3").to_string_lossy(), 5);
+        c.note_deleted(&env.p("Music/Art/Alb/01 Two.mp3").to_string_lossy(), 6);
+        assert!(c.dirty);
+        c.flush();
+        assert!(!c.dirty);
+    }
+    env.reload("t7");
+    assert!(env.core.lock().unwrap().state.items.is_empty());
 }
 
 #[test]

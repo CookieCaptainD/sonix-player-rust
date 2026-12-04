@@ -111,7 +111,9 @@ pub fn set_url(url: &str) {
         set_str("token", "");
         if let Some(core) = core() {
             let mut c = lock(&core);
+            // The new server's full list decides what stays.
             c.state.cursor = 0;
+            c.state.reconcile = true;
             c.save_state();
         }
     }
@@ -322,13 +324,27 @@ pub fn status() -> Status {
         s.last_outcome = Outcome::from_name(cfg.get_or(SECTION, "last_result", ""));
     }
     drop(cfg);
+    // Asked by the GUI: never wait for a sync step that holds the state.
     if let Some(core) = core() {
-        let c = lock(&core);
-        s.items = c.state.items.len();
-        s.pending_events = c.events.len();
+        let c = match core.try_lock() {
+            Ok(c) => Some(c),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        match c {
+            Some(c) => {
+                s.items = c.state.items.len();
+                s.pending_events = c.events.len();
+                *LAST_COUNTS.lock().unwrap_or_else(|e| e.into_inner()) = (s.items, s.pending_events);
+            }
+            None => (s.items, s.pending_events) = *LAST_COUNTS.lock().unwrap_or_else(|e| e.into_inner()),
+        }
     }
     s
 }
+
+/// What status() last read, for when the state is busy.
+static LAST_COUNTS: Mutex<(usize, usize)> = Mutex::new((0, 0));
 
 pub fn busy() -> bool {
     RUNNING.load(SeqCst)
@@ -629,7 +645,7 @@ pub fn pairing_flow(
     let mut waited = 0u64;
     loop {
         let mut slept = 0;
-        while slept < started.poll_interval_secs as u64 * 1000 {
+        while slept < started.poll_interval_secs.max(1) as u64 * 1000 {
             if cancel.load(SeqCst) {
                 return Err(Outcome::Cancelled);
             }
@@ -648,12 +664,28 @@ pub fn pairing_flow(
             Some((model::PairingState::Pending, _)) | None => continue,
             Some((model::PairingState::Approved, Some(token))) => {
                 // The first authenticated request fixes this token.
+                // The link may drop right here: the token is only good
+                // once this went through, so keep trying until the timeout.
                 let authed = HttpTransportLike { inner: tr, token: &token };
-                return match authed.get_device() {
-                    Some(true) => Ok(token),
-                    Some(false) => Err(Outcome::PairingRejected),
-                    None => Err(Outcome::NoNetwork),
-                };
+                loop {
+                    match authed.get_device() {
+                        Some(true) => return Ok(token),
+                        Some(false) => return Err(Outcome::PairingRejected),
+                        None => {}
+                    }
+                    let mut slept = 0;
+                    while slept < started.poll_interval_secs.max(1) as u64 * 1000 {
+                        if cancel.load(SeqCst) {
+                            return Err(Outcome::Cancelled);
+                        }
+                        p.sleep_ms(500);
+                        slept += 500;
+                    }
+                    waited += slept;
+                    if waited > PAIRING_TIMEOUT_MS {
+                        return Err(Outcome::NoNetwork);
+                    }
+                }
             }
             Some((model::PairingState::Approved, None)) => continue,
             Some(_) => return Err(Outcome::PairingRejected),
@@ -721,7 +753,8 @@ fn idle_work() {
     try_rescan();
     let Some(core) = core() else { return };
     let (deferred, pending_progress) = {
-        let c = lock(&core);
+        let mut c = lock(&core);
+        c.flush();
         (!c.state.deferred_deletes.is_empty(), c.state.items.values().any(|r| r.remote_progress.is_some()))
     };
     if !deferred && !pending_progress {

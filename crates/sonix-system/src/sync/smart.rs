@@ -112,6 +112,10 @@ pub enum Value {
     Num(f64),
     Bool(bool),
     Date(i64),
+    /// A date at least this late, maybe later (the player saw a play; the
+    /// proxy may know of a newer one): a rule holds unless even this date
+    /// already rules it out. Not sorted by.
+    DateAtLeast(i64),
 }
 
 impl Value {
@@ -249,7 +253,7 @@ impl SmartPlaylist {
         let mut out = hits;
         if let Some(fields) = fields.filter(|f| !f.is_empty()) {
             let keys: Vec<Vec<Value>> = out.iter().map(|&i| fields.iter().map(|(f, _)| items[i].field(*f)).collect()).collect();
-            if keys.iter().all(|k| !k.contains(&Value::Unknown)) {
+            if keys.iter().flatten().all(|v| !matches!(v, Value::Unknown | Value::DateAtLeast(_))) {
                 let mut order: Vec<usize> = (0..out.len()).collect();
                 // Stable: ties keep the proxy's order.
                 order.sort_by(|&a, &b| {
@@ -412,6 +416,16 @@ fn cond(op: Op, v: &Value, args: &[Value], now_ms: i64) -> bool {
         return true;
     }
     let a = &args[0];
+    if let Value::DateAtLeast(t) = v {
+        // Only a rule a later date cannot make true again is decided here.
+        let d = Value::Date(*t);
+        return match op {
+            Op::Before | Op::Lt | Op::NotInTheLast => cond(op, &d, args, now_ms),
+            Op::InTheRange => cmp(&d, &args[1]) != Some(Ordering::Greater),
+            Op::Is => !matches!(a, Value::Date(y) if t.div_euclid(DAY_MS) > y.div_euclid(DAY_MS)),
+            _ => true,
+        };
+    }
     match op {
         Op::Is => equal(v, a),
         Op::IsNot => !equal(v, a),
@@ -546,6 +560,35 @@ mod tests {
         assert_eq!(got, ["Take On Me", "Africa", "Hurt"], "kept, and the proxy's order stays when a sort key is unknown");
         let p = SmartPlaylist::parse(r#"{"all":[],"sort":"random,title"}"#).unwrap();
         assert_eq!(p.evaluate(&l, NOW), [0, 1, 2, 3], "random keeps the proxy's order");
+    }
+
+    #[test]
+    fn a_play_heard_on_the_player_is_only_a_lower_bound() {
+        let at = |rule: &str, t: i64| cond_of(rule, Value::DateAtLeast(t));
+        // Heard 2 days ago: maybe even later on the server.
+        let two = NOW - 2 * DAY_MS;
+        assert!(at(r#"{"inTheLast":{"lastplayed":7}}"#, two));
+        assert!(!at(r#"{"notInTheLast":{"lastplayed":7}}"#, two), "a later play cannot make it old again");
+        assert!(!at(r#"{"before":{"lastplayed":"2025-12-01"}}"#, two));
+        assert!(!at(r#"{"inTheRange":{"lastplayed":["2025-01-01","2025-12-01"]}}"#, two));
+        // Heard 90 days ago: the server may know of a play since.
+        let old = NOW - 90 * DAY_MS;
+        assert!(at(r#"{"inTheLast":{"lastplayed":7}}"#, old), "the proxy's list decides");
+        assert!(at(r#"{"notInTheLast":{"lastplayed":7}}"#, old));
+        assert!(at(r#"{"after":{"lastplayed":"2025-12-31"}}"#, old));
+        assert!(at(r#"{"is":{"lastplayed":"2025-12-31"}}"#, old));
+        assert!(!at(r#"{"is":{"lastplayed":"2025-06-01"}}"#, old));
+    }
+
+    fn cond_of(rule: &str, v: Value) -> bool {
+        struct One(Value);
+        impl Fields for One {
+            fn field(&self, _: Field) -> Value {
+                self.0.clone()
+            }
+        }
+        let p = SmartPlaylist::parse(&format!(r#"{{"all":[{rule}]}}"#)).unwrap();
+        p.evaluate(&[One(v)], NOW) == [0]
     }
 
     #[test]

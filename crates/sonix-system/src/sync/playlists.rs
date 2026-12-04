@@ -70,8 +70,10 @@ impl Fields for Local<'_> {
             Field::Artist => Value::opt_str(m.artist.as_deref()),
             Field::AlbumArtist => Value::opt_str(m.album_artist.as_deref()),
             Field::Genre => Value::opt_str(m.genre.as_deref()),
-            Field::FilePath => Value::opt_str(self.rec.files.first().map(|f| f.path.as_str())),
-            Field::FileType => Value::opt_str(self.rec.files.first().and_then(|f| f.path.rsplit_once('.')).map(|(_, e)| e)),
+            // The proxy means the path on its server, not the one on the card.
+            Field::FilePath => Value::Unknown,
+            // The extension of the file name only (a dot in a folder is not one).
+            Field::FileType => Value::opt_str(self.rec.files.first().and_then(|f| std::path::Path::new(&f.path).extension()).and_then(|e| e.to_str())),
             Field::TrackNumber => Value::opt_num(m.track_no),
             Field::DiscNumber => Value::opt_num(m.disc_no),
             Field::Year => Value::opt_num(m.year),
@@ -82,7 +84,7 @@ impl Fields for Local<'_> {
             // The proxy knows; the player only what it heard itself.
             Field::LastPlayed => match self.last_played_ms() {
                 0 => Value::Unknown,
-                t => Value::Date(t),
+                t => Value::DateAtLeast(t),
             },
             // Not sent by the proxy at all.
             Field::BitRate | Field::Loved | Field::DateAdded => Value::Unknown,
