@@ -2,7 +2,10 @@
 //! books and podcasts) over its `/v1` client API: pairing, the delta of the
 //! subscribed items onto the card, and the player's plays and positions back
 //! up as an idempotent event log. Offline-first: the player always plays
-//! from the card; the proxy is only needed while syncing.
+//! from the card; the proxy is only needed while syncing. The playlists and
+//! smart playlists chosen for the device come along (`GET /v1/playlists`,
+//! refetched when the delta's `playlists_version` moves) and are shown from
+//! the card, see [`playlists`] and [`smart`].
 //!
 //! Threads: a sync or pairing runs on a thread of its own at background
 //! priority; a scheduler thread wakes twice a minute for the nightly run and
@@ -14,6 +17,8 @@ pub mod events;
 pub mod model;
 pub mod network;
 pub mod platform;
+pub mod playlists;
+pub mod smart;
 pub mod store;
 pub mod transport;
 #[cfg(test)]
@@ -397,6 +402,18 @@ pub fn on_position(path: &str, seconds: f64, finished: bool, force: bool) {
 /// The user deleted a file on the player.
 pub fn on_deleted(path: &str) {
     hook(|c, now| c.note_deleted(path, now));
+}
+
+/// The proxy's playlists as far as they are on the card, smart ones
+/// evaluated with what was heard since the last sync. Works offline and with
+/// the sync switched off (what was synced stays on the card).
+pub fn offline_playlists() -> Vec<playlists::Resolved> {
+    let Some(core) = core() else { return Vec::new() };
+    let c = lock(&core);
+    if c.playlists.playlists.is_empty() {
+        return Vec::new();
+    }
+    c.resolved_playlists(Device.now_ms())
 }
 
 // ---------------------------------------------------------------------------

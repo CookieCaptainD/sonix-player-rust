@@ -6,13 +6,119 @@
 //!
 //! BTreeMap, not HashMap: RandomState pulls getrandom, which glibc 2.22 lacks.
 
-use super::model::{opt_num, opt_quote, quote, Kind, Progress};
+use super::model::{self, opt_num, opt_quote, quote, Kind, Meta, PlaylistKind, PlaylistSet, Progress};
 use crate::core::json::{Doc, TokId, Type};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const STATE_FILE: &str = "state.json";
 pub const PROGRESS_FILE: &str = "progress.json";
+pub const PLAYLISTS_FILE: &str = "playlists.json";
+pub const STATS_FILE: &str = "stats.json";
+
+/// What the player itself played of an item since the proxy last told its
+/// play count: smart playlists see offline plays before they reach the server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LocalStat {
+    /// The proxy's play count when the player began counting.
+    pub base: i64,
+    pub plays: i64,
+    pub last_played_ms: i64,
+}
+
+impl LocalStat {
+    /// The count as it stands now: the proxy's, once it has caught up.
+    pub fn play_count(&self, server: i64) -> i64 {
+        server.max(self.base + self.plays)
+    }
+}
+
+pub fn meta_to_json(m: &Meta) -> String {
+    format!(
+        "{{\"artist\":{},\"album\":{},\"album_artist\":{},\"genre\":{},\"year\":{},\"track_no\":{},\"disc_no\":{},\"duration_ms\":{},\"author\":{},\"narrator\":{},\"series\":{},\"series_index\":{},\"published_at_ms\":{},\"play_count\":{},\"rating\":{}}}",
+        opt_quote(&m.artist),
+        opt_quote(&m.album),
+        opt_quote(&m.album_artist),
+        opt_quote(&m.genre),
+        opt_num(m.year),
+        opt_num(m.track_no),
+        opt_num(m.disc_no),
+        opt_num(m.duration_ms),
+        opt_quote(&m.author),
+        opt_quote(&m.narrator),
+        opt_quote(&m.series),
+        opt_quote(&m.series_index),
+        opt_num(m.published_at_ms),
+        m.play_count,
+        opt_num(m.rating)
+    )
+}
+
+fn meta_from(d: &Doc, t: TokId) -> Option<Meta> {
+    if d.ty(t) != Some(Type::Object) {
+        return None;
+    }
+    let s = |k: &str| d.obj_str(t, k).filter(|s| !s.is_empty());
+    Some(Meta {
+        artist: s("artist"),
+        album: s("album"),
+        album_artist: s("album_artist"),
+        genre: s("genre"),
+        year: num(d, t, "year"),
+        track_no: num(d, t, "track_no"),
+        disc_no: num(d, t, "disc_no"),
+        duration_ms: num(d, t, "duration_ms"),
+        author: s("author"),
+        narrator: s("narrator"),
+        series: s("series"),
+        series_index: s("series_index"),
+        published_at_ms: num(d, t, "published_at_ms"),
+        play_count: num(d, t, "play_count").unwrap_or(0),
+        rating: num(d, t, "rating"),
+    })
+}
+
+pub fn stats_to_json(map: &BTreeMap<String, LocalStat>) -> String {
+    let body: Vec<String> =
+        map.iter().map(|(id, s)| format!("{}:{{\"base\":{},\"plays\":{},\"last_played_ms\":{}}}", quote(id), s.base, s.plays, s.last_played_ms)).collect();
+    format!("{{{}}}\n", body.join(",\n"))
+}
+
+pub fn stats_from_json(text: &str) -> BTreeMap<String, LocalStat> {
+    let mut out = BTreeMap::new();
+    let Some(d) = Doc::parse(text) else { return out };
+    for (k, v) in d.members(d.root()) {
+        if let Some(id) = d.str(k) {
+            out.insert(id, LocalStat { base: d.obj_int(v, "base", 0), plays: d.obj_int(v, "plays", 0), last_played_ms: d.obj_int(v, "last_played_ms", 0) });
+        }
+    }
+    out
+}
+
+/// playlists.json: `GET /v1/playlists` as it came, the definitions kept as
+/// the proxy wrote them.
+pub fn playlists_to_json(p: &PlaylistSet) -> String {
+    let mut s = format!("{{\"version\":{},\"playlists\":[", quote(&p.version));
+    let rows: Vec<String> = p
+        .playlists
+        .iter()
+        .map(|pl| {
+            format!(
+                "\n{{\"subscription_id\":{},\"kind\":\"{}\",\"name\":{},\"provider_id\":{},\"source_id\":{},\"item_ids\":[{}],\"definition\":{}}}",
+                quote(&pl.subscription_id),
+                if pl.kind == PlaylistKind::Smart { "smart" } else { "playlist" },
+                quote(&pl.name),
+                quote(&pl.provider_id),
+                quote(&pl.source_id),
+                pl.item_ids.iter().map(|i| quote(i)).collect::<Vec<_>>().join(","),
+                pl.definition.as_deref().unwrap_or("null")
+            )
+        })
+        .collect();
+    s.push_str(&rows.join(","));
+    s.push_str("]}\n");
+    s
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalFile {
@@ -36,6 +142,8 @@ pub struct Record {
     /// The server's position not yet taken over (the book was playing, or
     /// not indexed yet).
     pub remote_progress: Option<Progress>,
+    /// For smart playlists; None for an item stored before the player kept it.
+    pub meta: Option<Meta>,
 }
 
 impl Record {
@@ -88,7 +196,7 @@ impl State {
             }
             first = false;
             s.push_str(&format!(
-                "\n{{\"id\":{},\"kind\":\"{}\",\"title\":{},\"has_cover\":{},\"remote_progress\":{},\"files\":[",
+                "\n{{\"id\":{},\"kind\":\"{}\",\"title\":{},\"has_cover\":{},\"remote_progress\":{},\"meta\":{},\"files\":[",
                 quote(&r.id),
                 r.kind.as_str(),
                 quote(&r.title),
@@ -96,7 +204,8 @@ impl State {
                 r.remote_progress.map_or("null".into(), |p| format!(
                     "{{\"position_ms\":{},\"finished\":{},\"updated_at_ms\":{}}}",
                     p.position_ms, p.finished, p.updated_at_ms
-                ))
+                )),
+                r.meta.as_ref().map_or("null".into(), meta_to_json)
             ));
             s.push_str(
                 &r.files
@@ -170,6 +279,7 @@ fn record_from(d: &Doc, it: TokId) -> Option<Record> {
         has_cover: d.obj_bool(it, "has_cover", false),
         files,
         remote_progress,
+        meta: d.get(it, "meta").and_then(|m| meta_from(d, m)),
     })
 }
 
@@ -245,6 +355,34 @@ impl Dir {
             crate::log_err!("sync: cannot write positions: {e}");
         }
     }
+
+    pub fn load_playlists(&self) -> PlaylistSet {
+        std::fs::read_to_string(self.0.join(PLAYLISTS_FILE)).ok().and_then(|t| playlists_from_json(&t)).unwrap_or_default()
+    }
+
+    pub fn save_playlists(&self, p: &PlaylistSet) -> bool {
+        match write_atomic(&self.0.join(PLAYLISTS_FILE), playlists_to_json(p).as_bytes()) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::log_err!("sync: cannot write the playlists: {e}");
+                false
+            }
+        }
+    }
+
+    pub fn load_stats(&self) -> BTreeMap<String, LocalStat> {
+        std::fs::read_to_string(self.0.join(STATS_FILE)).map(|t| stats_from_json(&t)).unwrap_or_default()
+    }
+
+    pub fn save_stats(&self, m: &BTreeMap<String, LocalStat>) {
+        if let Err(e) = write_atomic(&self.0.join(STATS_FILE), stats_to_json(m).as_bytes()) {
+            crate::log_err!("sync: cannot write play counts: {e}");
+        }
+    }
+}
+
+pub fn playlists_from_json(text: &str) -> Option<PlaylistSet> {
+    model::parse_playlists(text)
 }
 
 #[cfg(test)]
@@ -263,7 +401,12 @@ mod tests {
                 has_cover: true,
                 files: vec![LocalFile { index: 0, path: "/c/x.m4b".into(), size: Some(5), sha256: None, duration_ms: Some(1000), done: true }],
                 remote_progress: Some(Progress { position_ms: 5, finished: false, updated_at_ms: 9 }),
+                meta: Some(Meta { series: Some("Disc\"world".into()), series_index: Some("2.5".into()), year: Some(1990), play_count: 4, rating: Some(5), ..Meta::default() }),
             },
+        );
+        s.items.insert(
+            "itm_2".into(),
+            Record { id: "itm_2".into(), kind: Kind::Track, title: "Old".into(), has_cover: false, files: vec![], remote_progress: None, meta: None },
         );
         let back = State::from_json(&s.to_json()).unwrap();
         assert_eq!(back, s);
@@ -271,5 +414,38 @@ mod tests {
         let mut m = BTreeMap::new();
         m.insert("itm_1".to_string(), LocalProgress { position_ms: 3, finished: true, at_ms: 7 });
         assert_eq!(progress_from_json(&progress_to_json(&m)), m);
+        let mut st = BTreeMap::new();
+        st.insert("itm_1".to_string(), LocalStat { base: 4, plays: 2, last_played_ms: 99 });
+        assert_eq!(stats_from_json(&stats_to_json(&st)), st);
+        assert_eq!(st["itm_1"].play_count(4), 6);
+        assert_eq!(st["itm_1"].play_count(9), 9, "the proxy caught up: no double count");
+    }
+
+    #[test]
+    fn playlists_round_trip_keeps_the_definition() {
+        let p = PlaylistSet {
+            version: "v\"1".into(),
+            playlists: vec![
+                model::RemotePlaylist {
+                    subscription_id: "sub_1".into(),
+                    kind: PlaylistKind::Smart,
+                    name: "Fresh".into(),
+                    provider_id: "nd".into(),
+                    source_id: "spl_1".into(),
+                    item_ids: vec!["itm_a".into(), "itm_b".into()],
+                    definition: Some(r#"{"all":[{"is":{"title":"a \"b\""}}],"sort":"-year"}"#.into()),
+                },
+                model::RemotePlaylist {
+                    subscription_id: "sub_2".into(),
+                    kind: PlaylistKind::Playlist,
+                    name: "Road trip".into(),
+                    provider_id: "nd".into(),
+                    source_id: "col_1".into(),
+                    item_ids: vec![],
+                    definition: None,
+                },
+            ],
+        };
+        assert_eq!(playlists_from_json(&playlists_to_json(&p)).unwrap(), p);
     }
 }

@@ -61,6 +61,56 @@ pub struct Item {
     pub has_cover: bool,
     pub files: Vec<RemoteFile>,
     pub progress: Option<Progress>,
+    /// What the smart playlists are evaluated on.
+    pub meta: Meta,
+}
+
+/// The fields of an item that only matter to smart playlists.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Meta {
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub genre: Option<String>,
+    pub year: Option<i64>,
+    pub track_no: Option<i64>,
+    pub disc_no: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub author: Option<String>,
+    pub narrator: Option<String>,
+    pub series: Option<String>,
+    /// "3", "3.5": as the proxy sends it.
+    pub series_index: Option<String>,
+    pub published_at_ms: Option<i64>,
+    pub play_count: i64,
+    /// 1..5, None unrated.
+    pub rating: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaylistKind {
+    Playlist,
+    Smart,
+}
+
+/// One entry of `GET /v1/playlists`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemotePlaylist {
+    pub subscription_id: String,
+    pub kind: PlaylistKind,
+    pub name: String,
+    pub provider_id: String,
+    pub source_id: String,
+    /// In playlist order, only items meant for this device.
+    pub item_ids: Vec<String>,
+    /// The `.nsp` definition as JSON text (smart playlists).
+    pub definition: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlaylistSet {
+    pub version: String,
+    pub playlists: Vec<RemotePlaylist>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +134,8 @@ pub struct Changes {
     pub reset: bool,
     pub has_more: bool,
     pub changes: Vec<Change>,
+    /// `GET /v1/playlists` is fetched again only when this moved.
+    pub playlists_version: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -138,6 +190,28 @@ pub fn parse_item_tok(d: &Doc, t: TokId) -> Option<Item> {
     });
     let mut files: Vec<RemoteFile> = d.get(t, "files").map(|a| d.items(a).filter_map(|f| parse_file(d, f)).collect()).unwrap_or_default();
     files.sort_by_key(|f| f.index);
+    let series_index = d.get(t, "series_index").and_then(|v| match d.ty(v) {
+        Some(Type::String) => d.str(v).filter(|s| !s.is_empty()),
+        Some(Type::Number) => d.raw_json(v).map(str::to_string),
+        _ => None,
+    });
+    let meta = Meta {
+        artist: opt_str(d, t, "artist"),
+        album: opt_str(d, t, "album"),
+        album_artist: opt_str(d, t, "album_artist"),
+        genre: opt_str(d, t, "genre"),
+        year: opt_int(d, t, "year"),
+        track_no: opt_int(d, t, "track_no"),
+        disc_no: opt_int(d, t, "disc_no"),
+        duration_ms: opt_int(d, t, "duration_ms"),
+        author: opt_str(d, t, "author"),
+        narrator: opt_str(d, t, "narrator"),
+        series: opt_str(d, t, "series"),
+        series_index,
+        published_at_ms: opt_int(d, t, "published_at_ms"),
+        play_count: opt_int(d, t, "play_count").unwrap_or(0).max(0),
+        rating: opt_int(d, t, "rating").filter(|r| (1..=5).contains(r)),
+    };
     Some(Item {
         id: opt_str(d, t, "id")?,
         kind: Kind::parse(&d.obj_str(t, "kind")?)?,
@@ -151,6 +225,7 @@ pub fn parse_item_tok(d: &Doc, t: TokId) -> Option<Item> {
         has_cover: d.obj_bool(t, "has_cover", false),
         files,
         progress,
+        meta,
     })
 }
 
@@ -164,6 +239,7 @@ pub fn parse_changes(text: &str) -> Option<Changes> {
         reset: d.obj_bool(r, "reset", false),
         has_more: d.obj_bool(r, "has_more", false),
         changes: Vec::new(),
+        playlists_version: opt_str(&d, r, "playlists_version"),
     };
     for c in d.get(r, "changes").map(|a| d.items(a).collect::<Vec<_>>()).unwrap_or_default() {
         let Some(item_id) = opt_str(&d, c, "item_id") else { continue };
@@ -180,6 +256,33 @@ pub fn parse_changes(text: &str) -> Option<Changes> {
         out.changes.push(Change { seq: d.obj_int(c, "seq", 0), op, item_id, item });
     }
     Some(out)
+}
+
+/// One playlist of `GET /v1/playlists` (also how playlists.json keeps it).
+pub fn parse_playlist_tok(d: &Doc, p: TokId) -> Option<RemotePlaylist> {
+    let kind = match d.obj_str(p, "kind")?.as_str() {
+        "playlist" => PlaylistKind::Playlist,
+        "smart" => PlaylistKind::Smart,
+        _ => return None, // a kind this player does not know
+    };
+    let definition = d.get(p, "definition").filter(|&t| d.ty(t) == Some(Type::Object)).and_then(|t| d.raw_json(t)).map(str::to_string);
+    Some(RemotePlaylist {
+        subscription_id: opt_str(d, p, "subscription_id")?,
+        kind,
+        name: d.obj_str(p, "name").unwrap_or_default(),
+        provider_id: d.obj_str(p, "provider_id").unwrap_or_default(),
+        source_id: d.obj_str(p, "source_id").unwrap_or_default(),
+        item_ids: d.get(p, "item_ids").map(|a| d.items(a).filter_map(|t| d.str(t)).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
+        definition,
+    })
+}
+
+/// `GET /v1/playlists`.
+pub fn parse_playlists(text: &str) -> Option<PlaylistSet> {
+    let d = Doc::parse(text)?;
+    let r = d.root();
+    let list = d.get(r, "playlists").filter(|&a| d.ty(a) == Some(Type::Array))?;
+    Some(PlaylistSet { version: d.obj_str(r, "version").unwrap_or_default(), playlists: d.items(list).filter_map(|p| parse_playlist_tok(&d, p)).collect() })
 }
 
 pub fn parse_pairing_started(text: &str) -> Option<PairingStarted> {
@@ -299,6 +402,31 @@ mod tests {
         assert_eq!(i.files[0].index, 0);
         assert_eq!(i.files[0].sha256.as_deref(), Some("ab"));
         assert_eq!(c.changes[1].op, Op::Remove);
+    }
+
+    #[test]
+    fn playlists_and_meta_parse() {
+        let t = r#"{"version":"3f9a","playlists":[
+            {"subscription_id":"sub_1","kind":"smart","name":"Most played","provider_id":"navidrome","source_id":"spl_1",
+             "item_ids":["itm_a","itm_b"],"definition":{"all":[{"gt":{"playcount":3}}],"sort":"-playcount"}},
+            {"subscription_id":"sub_2","kind":"playlist","name":"Road trip","provider_id":"navidrome","source_id":"col_1","item_ids":[],"definition":null},
+            {"subscription_id":"sub_3","kind":"radio","name":"x","provider_id":"p","source_id":"s","item_ids":[]}]}"#;
+        let p = parse_playlists(t).unwrap();
+        assert_eq!(p.version, "3f9a");
+        assert_eq!(p.playlists.len(), 2, "an unknown kind is skipped");
+        assert_eq!(p.playlists[0].kind, PlaylistKind::Smart);
+        assert_eq!(p.playlists[0].definition.as_deref(), Some(r#"{"all":[{"gt":{"playcount":3}}],"sort":"-playcount"}"#));
+        assert_eq!(p.playlists[1].definition, None);
+        assert!(parse_playlists(r#"{"version":"x"}"#).is_none());
+
+        let c = parse_changes(r#"{"cursor":1,"reset":false,"has_more":false,"changes":[{"seq":1,"op":"add","item_id":"i","item":{"id":"i","kind":"audiobook","title":"B",
+            "year":2001,"genre":"Fantasy","narrator":"N","series":"S","series_index":2.5,"play_count":7,"rating":4,"published_at_ms":5,"duration_ms":9,"files":[]}}],
+            "playlists_version":"v7"}"#)
+        .unwrap();
+        assert_eq!(c.playlists_version.as_deref(), Some("v7"));
+        let m = &c.changes[0].item.as_ref().unwrap().meta;
+        assert_eq!((m.year, m.genre.as_deref(), m.series_index.as_deref(), m.play_count, m.rating), (Some(2001), Some("Fantasy"), Some("2.5"), 7, Some(4)));
+        assert_eq!(parse_changes(r#"{"cursor":0,"changes":[]}"#).unwrap().playlists_version, None);
     }
 
     #[test]

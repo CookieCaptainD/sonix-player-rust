@@ -4,9 +4,9 @@
 
 use super::download::{self, DlError, Target};
 use super::events::{EventKind, EventLog};
-use super::model::{self, Change, Item, Kind, Op, Progress};
+use super::model::{self, Change, Item, Kind, Op, PlaylistSet, Progress};
 use super::platform::{Applied, Changed, Platform};
-use super::store::{self, LocalFile, LocalProgress, Record, State};
+use super::store::{self, LocalFile, LocalProgress, LocalStat, Record, State};
 use super::transport::{NetError, Transport};
 use crate::streaming::podcastdl::safe_name;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,17 +30,26 @@ pub struct Core {
     /// item -> when its last progress event was queued (ms).
     pub last_progress_event: BTreeMap<String, i64>,
     pub last_started: Option<(String, i64)>,
+    /// The proxy's playlists for offline use (playlists.json).
+    pub playlists: PlaylistSet,
+    /// Plays the player counted itself (stats.json).
+    pub stats: BTreeMap<String, LocalStat>,
 }
 
 impl Core {
     pub fn new(dir: Option<store::Dir>, epoch: &str) -> Core {
-        let (state, progress, events) = match &dir {
-            Some(d) => (d.load_state(), d.load_progress(), EventLog::open(Some(d.0.join(super::events::FILE)), epoch)),
-            None => (State::default(), BTreeMap::new(), EventLog::open(None, epoch)),
+        let (state, progress, events, playlists, stats) = match &dir {
+            Some(d) => (d.load_state(), d.load_progress(), EventLog::open(Some(d.0.join(super::events::FILE)), epoch), d.load_playlists(), d.load_stats()),
+            None => (State::default(), BTreeMap::new(), EventLog::open(None, epoch), PlaylistSet::default(), BTreeMap::new()),
         };
-        let mut c = Core { dir, state, events, progress, index: BTreeMap::new(), last_progress_event: BTreeMap::new(), last_started: None };
+        let mut c = Core { dir, state, events, progress, index: BTreeMap::new(), last_progress_event: BTreeMap::new(), last_started: None, playlists, stats };
         c.rebuild_index();
         c
+    }
+
+    /// The playlists with their files on the card, smart ones evaluated again.
+    pub fn resolved_playlists(&self, now_ms: i64) -> Vec<super::playlists::Resolved> {
+        super::playlists::resolve(&self.playlists, &self.state, &self.progress, &self.stats, now_ms)
     }
 
     pub fn rebuild_index(&mut self) {
@@ -170,6 +179,8 @@ pub struct Summary {
     pub events_sent: u32,
     pub pending_files: u32,
     pub changed: Changed,
+    /// New playlists from the proxy.
+    pub playlists_changed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,7 +286,8 @@ impl Engine<'_> {
         self.upload_events(sum)?;
         let server_budget = self.server_budget()?;
         self.deferred_deletes(sum);
-        self.changes(sum)?;
+        let version = self.changes(sum)?;
+        self.playlists(version.as_deref(), sum)?;
         self.apply_progress();
         self.downloads(sum, server_budget)?;
         self.apply_progress();
@@ -339,13 +351,51 @@ impl Engine<'_> {
         }
     }
 
+    /// `GET /v1/playlists` when the delta said they changed. A proxy without
+    /// playlists (no version in the delta, or a 404) leaves them alone; a
+    /// failure here is logged and tried again next time, not the run's end.
+    pub fn playlists(&self, version: Option<&str>, sum: &mut Summary) -> Result<(), RunError> {
+        let Some(version) = version else { return Ok(()) };
+        if self.lock().playlists.version == version {
+            return Ok(());
+        }
+        self.check_stop()?;
+        let r = self.tr.get("/v1/playlists", "").map_err(net)?;
+        if r.status == 401 {
+            return Err(RunError::Unauthorized);
+        }
+        if !r.ok() {
+            crate::log_info!("sync: /v1/playlists answered {}", r.status);
+            return Ok(());
+        }
+        let Some(mut set) = model::parse_playlists(&r.body) else {
+            crate::log_err!("sync: /v1/playlists unreadable");
+            return Ok(());
+        };
+        // The version the delta named: a newer one in the reply comes round
+        // again with the next delta.
+        if set.version.is_empty() {
+            set.version = version.to_string();
+        }
+        let mut c = self.lock();
+        let saved = c.dir.as_ref().is_none_or(|d| d.save_playlists(&set));
+        crate::log_info!("sync: {} playlists (version {})", set.playlists.len(), set.version);
+        c.playlists = set;
+        if !saved {
+            c.playlists.version.clear(); // fetched again next time
+        }
+        sum.playlists_changed = true;
+        Ok(())
+    }
+
     /// The delta loop; a reset starts again from 0 and drops what the full
-    /// list no longer has.
-    pub fn changes(&self, sum: &mut Summary) -> Result<(), RunError> {
+    /// list no longer has. The playlists' version the last page carried.
+    pub fn changes(&self, sum: &mut Summary) -> Result<Option<String>, RunError> {
         let mut since = self.lock().state.cursor;
         let mut reset = false;
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut pages = 0u32;
+        let mut version = None;
         loop {
             self.check_stop()?;
             (self.report)(Phase::Changes, pages, 0);
@@ -354,6 +404,9 @@ impl Engine<'_> {
                 return Err(status_error(r.status));
             }
             let page = model::parse_changes(&r.body).ok_or(RunError::Protocol)?;
+            if page.playlists_version.is_some() {
+                version = page.playlists_version.clone();
+            }
             if page.reset && !reset {
                 crate::log_info!("sync: the proxy does not know cursor {since}: full reconcile");
                 reset = true;
@@ -391,7 +444,7 @@ impl Engine<'_> {
             c.rebuild_index();
             c.save_state();
         }
-        Ok(())
+        Ok(version)
     }
 
     fn apply_change(&self, c: &mut Core, ch: &Change, playing: Option<&str>, sum: &mut Summary) {
@@ -424,6 +477,7 @@ impl Engine<'_> {
             self.delete_or_defer(c, &f.path, rec.kind, playing, sum);
         }
         c.progress.remove(id);
+        c.stats.remove(id);
         sum.removed += 1;
     }
 
@@ -504,7 +558,7 @@ impl Engine<'_> {
         }
         c.state.items.insert(
             item.id.clone(),
-            Record { id: item.id.clone(), kind: item.kind, title: item.title.clone(), has_cover: item.has_cover, files, remote_progress },
+            Record { id: item.id.clone(), kind: item.kind, title: item.title.clone(), has_cover: item.has_cover, files, remote_progress, meta: Some(item.meta.clone()) },
         );
     }
 
@@ -657,7 +711,23 @@ impl Core {
         let Some((r, _)) = self.lookup(path) else { return };
         if r.kind == Kind::Track {
             let id = r.id.clone();
+            let server = r.meta.as_ref().map_or(0, |m| m.play_count);
             self.events.append(EventKind::PlayFinished, &id, now_ms);
+            self.count_play(&id, server, now_ms);
+        }
+    }
+
+    /// The player's own play count of an item, for the smart playlists.
+    fn count_play(&mut self, id: &str, server: i64, now_ms: i64) {
+        let s = self.stats.entry(id.to_string()).or_insert(LocalStat { base: server, plays: 0, last_played_ms: 0 });
+        // The proxy caught up with what was counted: start again from its count.
+        if server >= s.base + s.plays {
+            *s = LocalStat { base: server, plays: 0, last_played_ms: s.last_played_ms };
+        }
+        s.plays += 1;
+        s.last_played_ms = s.last_played_ms.max(now_ms);
+        if let Some(d) = &self.dir {
+            d.save_stats(&self.stats);
         }
     }
 

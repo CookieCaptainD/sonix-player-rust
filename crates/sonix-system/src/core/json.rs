@@ -367,6 +367,14 @@ impl<'a> Doc<'a> {
         (self.ty(tok)? == Type::Number).then(|| self.int(tok).map(|v| v != 0)).flatten()
     }
 
+    /// The value's JSON text exactly as it stands in the document (a string
+    /// with its quotes): how a nested object is kept to be parsed again later.
+    pub fn raw_json(&self, tok: TokId) -> Option<&'a str> {
+        let t = self.toks.get(tok)?;
+        let (start, end) = if t.ty == Type::String { (t.start - 1, t.end + 1) } else { (t.start, t.end) };
+        std::str::from_utf8(&self.text[start..end]).ok()
+    }
+
     // The lenient shorthands: a missing field or wrong type gives the fallback.
     pub fn obj_str(&self, obj: TokId, key: &str) -> Option<String> {
         self.get(obj, key).and_then(|t| self.str(t))

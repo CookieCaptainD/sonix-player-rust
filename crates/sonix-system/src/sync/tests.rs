@@ -39,6 +39,9 @@ struct ProxyState {
     forget_cursors: bool,
     pairing_polls: u32,
     auth_seen: Vec<String>,
+    /// (version, body of GET /v1/playlists); None: a proxy without playlists.
+    playlists: Option<(String, String)>,
+    playlist_gets: u32,
 }
 
 #[derive(Default)]
@@ -75,6 +78,24 @@ impl Proxy {
         let seq = s.seq;
         s.log.retain(|(_, _, i)| i != id);
         s.log.push((seq, op, id.into()));
+    }
+
+    /// `playlists`: (subscription, kind, name, item ids, definition JSON).
+    fn set_playlists(&self, version: &str, playlists: &[(&str, &str, &str, &[&str], Option<&str>)]) {
+        let rows: Vec<String> = playlists
+            .iter()
+            .map(|(sub, kind, name, ids, def)| {
+                format!(
+                    "{{\"subscription_id\":{},\"kind\":\"{kind}\",\"name\":{},\"provider_id\":\"nd\",\"source_id\":\"src_{sub}\",\"item_ids\":[{}],\"definition\":{}}}",
+                    quote(sub),
+                    quote(name),
+                    ids.iter().map(|i| quote(i)).collect::<Vec<_>>().join(","),
+                    def.unwrap_or("null")
+                )
+            })
+            .collect();
+        let body = format!("{{\"version\":{},\"playlists\":[{}]}}", quote(version), rows.join(","));
+        self.0.lock().unwrap().playlists = Some((version.to_string(), body));
     }
 
     fn remove(&self, id: &str) {
@@ -117,7 +138,13 @@ impl Proxy {
                     cursor = *seq;
                 }
                 let has_more = pending.len() > limit;
-                json(200, format!("{{\"cursor\":{cursor},\"reset\":false,\"has_more\":{has_more},\"changes\":[{}]}}", changes.join(",")))
+                let version = s.playlists.as_ref().map_or(String::new(), |(v, _)| format!(",\"playlists_version\":{}", quote(v)));
+                json(200, format!("{{\"cursor\":{cursor},\"reset\":false,\"has_more\":{has_more},\"changes\":[{}]{version}}}", changes.join(",")))
+            }
+            ("GET", "/v1/playlists") if s.playlists.is_some() => {
+                s.playlist_gets += 1;
+                let body = s.playlists.as_ref().unwrap().1.clone();
+                json(200, body)
             }
             ("POST", "/v1/events") => {
                 s.event_posts += 1;
@@ -552,6 +579,152 @@ fn schedule_rules() {
 }
 
 // ---------------------------------------------------------------------------
+// playlists
+// ---------------------------------------------------------------------------
+
+fn names(env: &Env, now: i64) -> Vec<(String, bool, Vec<String>)> {
+    env.core.lock().unwrap().resolved_playlists(now).into_iter().map(|p| (p.name, p.smart, p.entries.into_iter().map(|e| e.title).collect())).collect()
+}
+
+#[test]
+fn playlists_stored_with_version_and_resolved_to_card_files() {
+    let mut env = Env::new("playlists");
+    let px = Proxy::default();
+    track(&px, "itm_a", "Alpha", b"a");
+    track(&px, "itm_b", "Beta", b"b");
+    px.put("itm_book", "audiobook", "Book", "\"author\":\"Au\",", vec![b"p1".to_vec(), b"p2".to_vec()], None);
+    px.set_playlists("v1", &[("sub_1", "playlist", "Road trip", &["itm_b", "itm_gone", "itm_book", "itm_a"], None)]);
+
+    let (r, sum) = env.run(&px);
+    assert_eq!(r, Ok(()));
+    assert!(sum.playlists_changed);
+    assert!(env.root.join(".local/sync/playlists.json").exists());
+    let got = env.core.lock().unwrap().resolved_playlists(1);
+    assert_eq!(got.len(), 1);
+    let p = &got[0];
+    assert_eq!((p.name.as_str(), p.smart, p.left_out), ("Road trip", false, 1), "the item not on the device is left out");
+    let titles: Vec<_> = p.entries.iter().map(|e| e.title.as_str()).collect();
+    assert_eq!(titles, ["Beta", "Book", "Alpha"], "the proxy's order");
+    assert_eq!(p.entries[0].files, [env.p("Music/Art/Alb/01 Beta.mp3").to_string_lossy()]);
+    assert_eq!(p.entries[1].files.len(), 2, "every part of a book, in order");
+    assert!(p.entries[1].files[1].ends_with("002 Book.mp3"));
+
+    // The same version: not fetched again; a new one is.
+    let _ = env.run(&px);
+    assert_eq!(px.0.lock().unwrap().playlist_gets, 1);
+    px.set_playlists("v2", &[("sub_1", "playlist", "Road trip", &["itm_a"], None), ("sub_2", "playlist", "Other", &[], None)]);
+    let (_, sum) = env.run(&px);
+    assert!(sum.playlists_changed);
+    assert_eq!(px.0.lock().unwrap().playlist_gets, 2);
+
+    // Restarted, offline: read back from the card.
+    env.reload("t9");
+    assert_eq!(env.core.lock().unwrap().playlists.version, "v2");
+    assert_eq!(names(&env, 1), [("Road trip".to_string(), false, vec!["Alpha".to_string()]), ("Other".to_string(), false, vec![])]);
+    let _ = env.run(&px);
+    assert_eq!(px.0.lock().unwrap().playlist_gets, 2);
+}
+
+#[test]
+fn files_still_downloading_are_not_listed_yet() {
+    let env = Env::new("plpending");
+    let px = Proxy::default();
+    track(&px, "itm_a", "Alpha", b"a");
+    track(&px, "itm_b", "Beta", b"b");
+    px.set_playlists("v1", &[("sub_1", "playlist", "Mix", &["itm_a", "itm_b"], None)]);
+    px.0.lock().unwrap().fail_downloads_after = Some(1);
+    assert_eq!(env.run(&px).0, Err(RunError::Network));
+    assert_eq!(names(&env, 1)[0].2, ["Alpha"], "the playlist came before the downloads; only what is complete");
+}
+
+#[test]
+fn proxy_without_playlists_is_left_alone() {
+    let env = Env::new("noplaylists");
+    let px = Proxy::default();
+    track(&px, "itm_a", "Alpha", b"a");
+    let (r, sum) = env.run(&px);
+    assert_eq!(r, Ok(()));
+    assert!(!sum.playlists_changed);
+    assert!(env.core.lock().unwrap().resolved_playlists(1).is_empty());
+    assert!(!env.root.join(".local/sync/playlists.json").exists());
+}
+
+const NOW: i64 = 1_767_225_600_000; // 2026-01-01
+
+#[test]
+fn smart_playlists_follow_what_was_heard_offline() {
+    let env = Env::new("smart");
+    let px = Proxy::default();
+    for (id, title, year) in [("itm_1", "One", 1981), ("itm_2", "Two", 1985), ("itm_3", "Three", 1989)] {
+        px.put(id, "track", title, &format!("\"artist\":\"Art\",\"album\":\"Alb\",\"track_no\":1,\"year\":{year},\"genre\":\"Rock\","), vec![title.as_bytes().to_vec()], None);
+    }
+    px.put("itm_b1", "audiobook", "Book A", "\"author\":\"Au\",\"series\":\"Saga\",\"series_index\":\"2\",", vec![vec![1; 4]], None);
+    px.put("itm_b2", "audiobook", "Book B", "\"author\":\"Au\",\"series\":\"Saga\",\"series_index\":1,", vec![vec![2; 4]], None);
+    px.set_playlists(
+        "v1",
+        &[
+            ("sub_u", "smart", "Unplayed 80s", &["itm_3", "itm_2", "itm_1"], Some(r#"{"all":[{"is":{"playcount":0}},{"inTheRange":{"year":[1980,1989]}}],"sort":"-year"}"#)),
+            ("sub_k", "smart", "Keep listening", &["itm_b1", "itm_b2"], Some(r#"{"all":[{"is":{"kind":"audiobook"}},{"is":{"finished":false}}],"sort":"seriesindex"}"#)),
+            ("sub_l", "smart", "Loved", &["itm_1", "itm_2"], Some(r#"{"all":[{"is":{"loved":true}},{"notInTheLast":{"lastplayed":7}}],"sort":"-dateadded"}"#)),
+        ],
+    );
+    assert_eq!(env.run(&px).0, Ok(()));
+    let s = |v: &[&str]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+    let got = names(&env, NOW);
+    assert_eq!(got[0].2, s(&["Three", "Two", "One"]));
+    assert_eq!(got[1].2, s(&["Book B", "Book A"]), "re-sorted by series index");
+    assert_eq!(got[2].2, s(&["One", "Two"]), "loved is not known on the player: the proxy decided");
+
+    // Offline: Two is played, Book B heard to the end.
+    let two = env.p("Music/Art/Alb/01 Two.mp3").to_string_lossy().into_owned();
+    let book_b = env.p("Audiobooks/Au/Book B/Book B.mp3").to_string_lossy().into_owned();
+    {
+        let mut c = env.core.lock().unwrap();
+        c.note_counted(&two, NOW - 1000);
+        c.note_position(&book_b, 0.0, true, true, NOW - 500, 0);
+    }
+    let got = names(&env, NOW);
+    assert_eq!(got[0].2, s(&["Three", "One"]), "played offline: no longer unplayed");
+    assert_eq!(got[1].2, s(&["Book A"]), "finished offline");
+    assert_eq!(got[2].2, s(&["One"]), "played within the last 7 days");
+    assert!(env.root.join(".local/sync/stats.json").exists());
+
+    // The proxy has heard of the play (count 1): no double count.
+    px.put("itm_2", "track", "Two", "\"artist\":\"Art\",\"album\":\"Alb\",\"track_no\":1,\"year\":1985,", vec![b"Two".to_vec()], None);
+    {
+        let mut s = px.0.lock().unwrap();
+        let it = s.items.get_mut("itm_2").unwrap();
+        it.json = it.json.replace("\"play_count\":0", "\"play_count\":1");
+    }
+    assert_eq!(env.run(&px).0, Ok(()));
+    {
+        let c = env.core.lock().unwrap();
+        let st = c.stats["itm_2"];
+        assert_eq!(st.play_count(c.state.items["itm_2"].meta.as_ref().unwrap().play_count), 1);
+    }
+
+    // The clock is not set: the proxy's lists as they are.
+    assert_eq!(names(&env, 0)[0].2, s(&["Three", "Two", "One"]));
+
+    // An item synced before the player kept its fields: no evaluation.
+    env.core.lock().unwrap().state.items.get_mut("itm_3").unwrap().meta = None;
+    let r = env.core.lock().unwrap().resolved_playlists(NOW);
+    assert!(!r[0].reevaluated);
+    assert!(r[1].reevaluated);
+}
+
+#[test]
+fn a_broken_definition_keeps_the_proxys_list() {
+    let env = Env::new("smartbad");
+    let px = Proxy::default();
+    track(&px, "itm_a", "Alpha", b"a");
+    px.set_playlists("v1", &[("sub_x", "smart", "Odd", &["itm_a"], Some(r#"{"all":[{"inPlaylist":{"id":"x"}}]}"#))]);
+    assert_eq!(env.run(&px).0, Ok(()));
+    let r = env.core.lock().unwrap().resolved_playlists(NOW);
+    assert_eq!((r[0].smart, r[0].reevaluated, r[0].entries.len()), (true, false, 1));
+}
+
+// ---------------------------------------------------------------------------
 // over real HTTP
 // ---------------------------------------------------------------------------
 
@@ -606,6 +779,7 @@ fn end_to_end_over_http() {
     let px = std::sync::Arc::new(Proxy::default());
     track(&px, "itm_t", "Song", &vec![7u8; 100_000]);
     px.put("itm_b", "audiobook", "Book", "\"author\":\"Au\",", vec![vec![1; 5000], vec![2; 7000]], None);
+    px.set_playlists("h1", &[("sub_h", "smart", "Über \"HTTP\"", &["itm_b", "itm_t"], Some(r#"{"any":[{"is":{"kind":"track"}}]}"#))]);
     let base = serve(px.clone());
 
     let env = Env::new("http");
@@ -614,6 +788,7 @@ fn end_to_end_over_http() {
     let (r, sum) = env.run(&tr);
     assert_eq!(r, Ok(()));
     assert_eq!((sum.added, sum.files, sum.events_sent), (2, 3, 1));
+    assert_eq!(names(&env, NOW), [("Über \"HTTP\"".to_string(), true, vec!["Song".to_string()])]);
     assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Song.mp3")).unwrap().len(), 100_000);
     assert_eq!(std::fs::read(env.p("Audiobooks/Au/Book/002 Book.mp3")).unwrap(), vec![2; 7000]);
     assert!(px.0.lock().unwrap().auth_seen.iter().all(|a| a == "Bearer tok"));
