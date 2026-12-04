@@ -584,6 +584,37 @@ fn a_file_of_the_same_size_is_not_taken_and_an_identical_one_is_never_deleted() 
 }
 
 #[test]
+fn a_file_retagged_to_the_same_size_is_fetched_again() {
+    let env = Env::new("retag");
+    let px = Proxy::default();
+    track(&px, "itm_r", "R", b"old tags");
+    assert_eq!(env.run(&px).0, Ok(()));
+    let f = env.p("Music/Art/Alb/01 R.mp3");
+    assert_eq!(std::fs::read(&f).unwrap(), b"old tags");
+
+    // Rewritten upstream: same size, and the proxy has no hash for it yet.
+    track(&px, "itm_r", "R", b"new tags");
+    {
+        let mut s = px.0.lock().unwrap();
+        let it = s.items.get_mut("itm_r").unwrap();
+        it.json = it.json.replace(&format!("\"sha256\":\"{}\"", sha_hex(b"new tags")), "\"sha256\":null");
+    }
+    let (r, sum) = env.run(&px);
+    assert_eq!(r, Ok(()));
+    assert_eq!(sum.files, 1);
+    assert_eq!(std::fs::read(&f).unwrap(), b"new tags");
+
+    // Nothing new since: not fetched once more.
+    track(&px, "itm_r", "R", b"new tags");
+    {
+        let mut s = px.0.lock().unwrap();
+        let it = s.items.get_mut("itm_r").unwrap();
+        it.json = it.json.replace(&format!("\"sha256\":\"{}\"", sha_hex(b"new tags")), "\"sha256\":null");
+    }
+    assert_eq!(env.run(&px).1.files, 0);
+}
+
+#[test]
 fn a_path_waiting_to_be_deleted_is_not_given_out_again() {
     let env = Env::new("deferred-reuse");
     let px = Proxy::default();

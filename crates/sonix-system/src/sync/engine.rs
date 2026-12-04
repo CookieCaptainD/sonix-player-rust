@@ -556,7 +556,9 @@ impl Engine<'_> {
         let mut claimed: Vec<String> = Vec::new();
         for (f, want) in item.files.iter().zip(&wanted) {
             let old = existing.as_ref().and_then(|r| r.files.iter().find(|o| o.index == f.index));
-            let differs = |o: &LocalFile| o.size != f.size || matches!((&o.sha256, &f.sha256), (Some(a), Some(b)) if a != b);
+            // A hash the proxy no longer knows: the file was rewritten upstream (e.g.
+            // retagged to the same size) and its new bytes are not fetched yet.
+            let differs = |o: &LocalFile| o.size != f.size || matches!((&o.sha256, &f.sha256), (Some(a), Some(b)) if a != b) || (o.sha256.is_some() && f.sha256.is_none());
             match old {
                 // An adopted file is not written over: a new version gets a
                 // name of its own and the old file stays as it was.
