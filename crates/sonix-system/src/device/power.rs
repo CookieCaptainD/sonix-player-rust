@@ -580,6 +580,7 @@ fn wifi_in_use() -> bool {
         || podcastdl::busy()
         || crate::lastfm::network_wanted()
         || ota::busy()
+        || crate::sync::busy()
 }
 
 fn bluetooth_in_use() -> bool {
@@ -608,6 +609,8 @@ fn player_is_busy(playing: bool, input_idle: u32) -> bool {
         || tidalcache::downloading_id() > 0
         || podcastcache::downloading_id() > 0
         || ota::busy()
+        // A media sync holds the CPU and the Wi-Fi up (no mem, no auto-off).
+        || crate::sync::busy()
 }
 
 /// Off now, and the suspend pushed out: never `mem` mid-teardown.

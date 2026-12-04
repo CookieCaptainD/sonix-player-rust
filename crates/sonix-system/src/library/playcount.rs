@@ -69,11 +69,20 @@ fn step(p: &mut Play, now: &Playback, t: f64) -> Option<String> {
 
 /// GUI thread, about once a second.
 pub fn note_playback(now: &Playback) {
-    let counted = {
+    let t = now_seconds();
+    let (counted, started) = {
         let mut g = PLAY.lock().unwrap_or_else(|e| e.into_inner());
-        step(g.get_or_insert_with(Play::default), now, now_seconds())
+        let p = g.get_or_insert_with(Play::default);
+        let counted = step(p, now, t);
+        // step() opened a new play when it reset the record at this tick.
+        let started = now.playing && !p.file.is_empty() && p.listened == 0.0 && p.last_tick == t && !p.counted;
+        (counted, started.then(|| p.file.clone()))
     };
+    if let Some(file) = started {
+        crate::sync::on_play_started(&file);
+    }
     if let Some(file) = counted {
+        crate::sync::on_play_counted(&file);
         super::library::note_play(&file);
     }
 }

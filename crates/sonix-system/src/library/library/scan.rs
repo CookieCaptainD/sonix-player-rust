@@ -2291,6 +2291,21 @@ pub fn card_returned(root: &str) -> bool {
     true
 }
 
+/// New or gone files at known places (the media sync): compared with the
+/// index whether or not Detect changes is on. False when a scan runs.
+pub fn update_start(root: &str) -> bool {
+    if !super::is_open() || running() || super::track_count() == 0 {
+        // Nothing indexed yet: the user's first scan will find the files.
+        return false;
+    }
+    notify(UpdateEvent::Looking, 0, 0, 0);
+    if !launch(Some(root), Mode::Update) {
+        notify(UpdateEvent::Stopped, 0, 0, 0);
+        return false;
+    }
+    true
+}
+
 pub fn log_database() -> bool {
     cfg_bool("log_database", false)
 }

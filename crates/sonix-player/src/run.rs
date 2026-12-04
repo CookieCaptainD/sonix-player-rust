@@ -239,6 +239,8 @@ pub fn main(config_path: String) -> i32 {
     qobuz::init();
     tidal::init();
     lastfm::init();
+    // The media sync's switch and its scheduler thread.
+    sonix_system::sync::init();
 
     unsafe {
         lv::lv_init();
