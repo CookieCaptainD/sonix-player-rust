@@ -21,6 +21,7 @@ use sonix_system::core::thread;
 use sonix_system::library::library::{self, Filter, List};
 use sonix_system::library::playlists::{self, Candidate, ImportResult, Location};
 use sonix_system::streaming::{qobuzcache, qobuzsync, tidalcache, tidalsync};
+use sonix_system::sync;
 use std::sync::Mutex;
 
 const ROW_HEIGHT: i32 = 88;
@@ -265,6 +266,59 @@ enum RowKind {
     Local,
     Qobuz(i64),
     Tidal(String),
+    /// A playlist of the media-sync proxy, by its place in [`SYNCED`].
+    Synced(usize, bool),
+}
+
+// ---------------------------------------------------------------------------
+// The media-sync proxy's playlists: read-only, from the card, smart ones
+// evaluated again on the player. Played as a list of paths.
+// ---------------------------------------------------------------------------
+
+static SYNCED: UiRef<Vec<sync::playlists::Resolved>> = UiRef::new(Vec::new());
+
+/// The list's paths and row names: every part of a book or a multi-part item
+/// (a book in a playlist plays through), "Title (2/5)" for its parts.
+pub fn synced_rows(p: &sync::playlists::Resolved) -> (Vec<String>, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut names = Vec::new();
+    for e in &p.entries {
+        let n = e.files.len();
+        for (i, f) in e.files.iter().enumerate() {
+            paths.push(f.clone());
+            names.push(if n > 1 { format!("{} ({}/{n})", e.title, i + 1) } else { e.title.clone() });
+        }
+    }
+    (paths, names)
+}
+
+fn open_synced(index: usize) {
+    let Some(p) = SYNCED.with(|s| s.get(index).cloned()) else { return };
+    let (paths, names) = synced_rows(&p);
+    if paths.is_empty() {
+        gui::notify_popup("sync_playlist_nothing_here");
+        return;
+    }
+    medialist::open_paths(&p.name, &paths, Some(&names), None, None);
+}
+
+fn synced_subtitle(p: &sync::playlists::Resolved) -> String {
+    let n = p.entries.len() as i64;
+    let count = trf(if n == 1 { "sync_playlist_item" } else { "sync_playlist_items" }, &[&n]);
+    if p.smart {
+        format!("{} · {count}", tr("sync_playlist_smart"))
+    } else {
+        count
+    }
+}
+
+fn add_section_heading(list: Obj, key: &str) {
+    let l = Obj::label(list);
+    l.text(&tr(key));
+    l.add_style(&STYLE_TEXT_DIM, 0);
+    l.style_text_font(font::ui16(), 0);
+    l.style_pad_top(10, 0);
+    l.style_pad_left(4, 0);
 }
 
 fn add_row(list: Obj, name: &str, subtitle: &str, kind: RowKind) {
@@ -282,7 +336,13 @@ fn add_row(list: Obj, name: &str, subtitle: &str, kind: RowKind) {
     row.flex_align(LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     row.event_bubble(true); // the player sheet drags from here too
     let local = matches!(kind, RowKind::Local);
+    let smart = matches!(kind, RowKind::Synced(_, true));
     match kind {
+        RowKind::Synced(i, _) => row.on(LV_EVENT_CLICKED, move |_| {
+            if !dragging() {
+                open_synced(i);
+            }
+        }),
         RowKind::Local => {
             let n = name.to_owned();
             row.on(LV_EVENT_CLICKED, move |_| row_clicked(&n));
@@ -305,6 +365,9 @@ fn add_row(list: Obj, name: &str, subtitle: &str, kind: RowKind) {
     icon.src(&*ICON_LIST_MUSIC);
     icon.add_style(&STYLE_ICON, 0);
     icon.style_image_recolor_opa(OPA_COVER, 0);
+    if smart {
+        icon.style_image_recolor(theme::theme().accent, 0); // the smart ones stand out
+    }
 
     let texts = Obj::new_obj(row);
     texts.flex_grow(1);
@@ -465,6 +528,19 @@ fn rebuild_rows() {
             count += 1;
         }
     }
+    // The proxy's playlists below the card's own; not offered while picking:
+    // they are the server's to change.
+    let synced = if picking { Vec::new() } else { sync::offline_playlists() };
+    let shown = textmatch::filter_staged(&synced, &query, |p| p.name.as_str()).0;
+    if !shown.is_empty() {
+        add_section_heading(list, "sync_playlists_section");
+        for k in shown {
+            let p = &synced[k];
+            add_row(list, &p.name, &synced_subtitle(p), RowKind::Synced(k, p.smart));
+            count += 1;
+        }
+    }
+    SYNCED.with(|s| *s = synced);
     let empty = EMPTY.obj();
     empty.text(&tr(if query.is_empty() { "playlist_empty_note" } else { "no_results" }));
     empty.hidden(count > 0);
@@ -1125,4 +1201,27 @@ pub fn init(cfg: &GuiConfig) {
     });
     switcher::attach_back_gesture(Some(screen));
     player::sheet_attach_drag(screen, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::synced_rows;
+    use sonix_system::sync::model::Kind;
+    use sonix_system::sync::playlists::{Entry, Resolved};
+
+    #[test]
+    fn a_synced_playlist_plays_every_part_of_a_book() {
+        let e = |id: &str, kind, title: &str, files: &[&str]| Entry { item_id: id.into(), kind, title: title.into(), files: files.iter().map(|f| f.to_string()).collect() };
+        let p = Resolved {
+            subscription_id: "sub".into(),
+            name: "Mix".into(),
+            smart: true,
+            reevaluated: true,
+            entries: vec![e("a", Kind::Track, "Song", &["/s/a.flac"]), e("b", Kind::Audiobook, "Book", &["/s/1.mp3", "/s/2.mp3"])],
+            left_out: 0,
+        };
+        let (paths, names) = synced_rows(&p);
+        assert_eq!(paths, ["/s/a.flac", "/s/1.mp3", "/s/2.mp3"]);
+        assert_eq!(names, ["Song", "Book (1/2)", "Book (2/2)"]);
+    }
 }
