@@ -1302,6 +1302,7 @@ fn delete_episode_file(path: &str) -> bool {
     let _ = fs::remove_file(format!("{path}.tags"));
     let _ = fs::remove_file(format!("{path}.jpg"));
     podcaststate::forget(path);
+    sonix_system::sync::on_deleted(path);
     true
 }
 

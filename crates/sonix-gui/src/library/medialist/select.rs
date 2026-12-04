@@ -384,7 +384,10 @@ fn delete_confirmed(p: usize, pending: Vec<String>) {
             continue;
         }
         match std::fs::remove_file(&path) {
-            Ok(()) => gone.push(path),
+            Ok(()) => {
+                sonix_system::sync::on_deleted(&path);
+                gone.push(path)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone.push(path),
             Err(e) => log_err!("medialist: cannot delete {path}: {e}"),
         }

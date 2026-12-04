@@ -409,6 +409,11 @@ pub fn note(path: &str, seconds: f64, total: f64, force: bool) {
     if path.is_empty() || dbs().db_path.is_empty() {
         return;
     }
+    // The media sync's record (a no-op for episodes it did not bring).
+    if seconds > START_SECONDS || force {
+        let end_zone = if total > 2.0 * margin() as f64 { margin() as f64 } else { 3.0 };
+        crate::sync::on_position(path, seconds, total > 0.0 && seconds >= total - end_zone, force);
+    }
     if !cur(|c| c.valid && c.state.path == path) {
         // The track changed: the last word on the one before goes now.
         current_write(false);
@@ -536,6 +541,21 @@ pub fn set_played(path: &str, played: bool) {
     if played {
         s.position = 0.0;
     }
+    overlay_current(&key, &s);
+    writer_drain();
+    write_now(&key, &s);
+}
+
+/// A position heard elsewhere (the media sync): taken over as it is.
+pub fn adopt(path: &str, seconds: f64, played: bool) {
+    if path.is_empty() || dbs().db_path.is_empty() {
+        return;
+    }
+    let Some(key) = key_for(path, podcastcache::episode_id(path)) else { return };
+    let mut s = get_by_key(&key).unwrap_or_else(|| describe(path));
+    s.path = path.to_string();
+    s.played = played;
+    s.position = if played { 0.0 } else { seconds.max(0.0) };
     overlay_current(&key, &s);
     writer_drain();
     write_now(&key, &s);

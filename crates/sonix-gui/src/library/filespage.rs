@@ -232,7 +232,11 @@ fn read_folder(dir: &str) -> Vec<Entry> {
 fn remove_tree(target: &Path) -> bool {
     let Ok(m) = fs::symlink_metadata(target) else { return false };
     if !m.is_dir() {
-        return fs::remove_file(target).is_ok();
+        let ok = fs::remove_file(target).is_ok();
+        if ok {
+            sonix_system::sync::on_deleted(&target.to_string_lossy());
+        }
+        return ok;
     }
     let mut ok = true;
     if let Ok(rd) = fs::read_dir(target) {

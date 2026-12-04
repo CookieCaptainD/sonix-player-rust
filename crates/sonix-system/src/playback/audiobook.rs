@@ -263,7 +263,17 @@ pub fn saved_position(path: &str) -> f64 {
 
 /// How far playback has got. A book heard to the end goes onto the
 /// Finished shelf and back to its start; `force` writes now.
-pub fn note_position(mut seconds: f64, total: f64, mut force: bool) {
+pub fn note_position(seconds: f64, total: f64, force: bool) {
+    // The media sync's own record (a no-op for books it did not bring).
+    let book = cur().as_ref().filter(|c| c.is_book && seconds >= 0.0).map(|c| (c.path.clone(), c.parts.is_empty() || c.part_index == Some(c.parts.len() - 1)));
+    if let Some((path, last_part)) = book {
+        let finished = last_part && total > FINISHED_MARGIN && seconds >= total - FINISHED_MARGIN;
+        crate::sync::on_position(&path, seconds, finished, force);
+    }
+    note_position_inner(seconds, total, force);
+}
+
+fn note_position_inner(mut seconds: f64, total: f64, mut force: bool) {
     let mut g = cur();
     let Some(c) = g.as_mut().filter(|c| c.is_book && seconds >= 0.0) else { return };
     let last_part = c.parts.is_empty() || c.part_index == Some(c.parts.len() - 1);

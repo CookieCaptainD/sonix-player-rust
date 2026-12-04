@@ -248,7 +248,7 @@ fn auto_step(a: &mut Auto, playing: bool, now_minute: Option<i32>, idle_ms: u32,
 
 /// The minute of the local day, None while the clock is not set.
 #[cfg(unix)]
-fn local_minute() -> Option<i32> {
+pub fn local_minute() -> Option<i32> {
     if !crate::device::clock::is_set() {
         return None;
     }
@@ -261,7 +261,7 @@ fn local_minute() -> Option<i32> {
 }
 
 #[cfg(not(unix))]
-fn local_minute() -> Option<i32> {
+pub fn local_minute() -> Option<i32> {
     None
 }
 

@@ -540,6 +540,19 @@ pub fn mark_finished(path: &str) {
     s.bump();
 }
 
+/// Off the Finished shelf (listened to again elsewhere: the media sync).
+pub fn unmark_finished(path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let mut s = st();
+    if let Some(mut q) = s.db.as_ref().and_then(|d| d.prepare("DELETE FROM AUDIOBOOK_FINISHED WHERE path=?")) {
+        q.bind_text(1, path);
+        q.step();
+    }
+    s.bump();
+}
+
 pub fn is_finished(path: &str) -> bool {
     if path.is_empty() {
         return false;
