@@ -19,3 +19,4 @@ pub mod playback;
 #[cfg(target_os = "linux")]
 pub mod remote;
 pub mod streaming;
+pub mod sync;

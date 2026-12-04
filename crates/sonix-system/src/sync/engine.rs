@@ -1,0 +1,708 @@
+//! One sync run once the network is there: events up, the delta down and
+//! applied (cursor stored only after a page is applied), removals, then the
+//! files. Every step can stop anywhere and pick up next time.
+
+use super::download::{self, DlError, Target};
+use super::events::{EventKind, EventLog};
+use super::model::{self, Change, Item, Kind, Op, Progress};
+use super::platform::{Applied, Changed, Platform};
+use super::store::{self, LocalFile, LocalProgress, Record, State};
+use super::transport::{NetError, Transport};
+use crate::streaming::podcastdl::safe_name;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard};
+
+pub const PAGE_LIMIT: u32 = 200;
+pub const EVENT_BATCH: usize = 100;
+/// Positions noted while playing go up at most this often.
+pub const PROGRESS_EVERY_MS: i64 = 60_000;
+
+/// Everything shared between the sync thread and the player's hooks.
+pub struct Core {
+    pub dir: Option<store::Dir>,
+    pub state: State,
+    pub events: EventLog,
+    pub progress: BTreeMap<String, LocalProgress>,
+    /// path -> (item id, position in its file list).
+    pub index: BTreeMap<String, (String, usize)>,
+    /// item -> when its last progress event was queued (ms).
+    pub last_progress_event: BTreeMap<String, i64>,
+    pub last_started: Option<(String, i64)>,
+}
+
+impl Core {
+    pub fn new(dir: Option<store::Dir>, epoch: &str) -> Core {
+        let (state, progress, events) = match &dir {
+            Some(d) => (d.load_state(), d.load_progress(), EventLog::open(Some(d.0.join(super::events::FILE)), epoch)),
+            None => (State::default(), BTreeMap::new(), EventLog::open(None, epoch)),
+        };
+        let mut c = Core { dir, state, events, progress, index: BTreeMap::new(), last_progress_event: BTreeMap::new(), last_started: None };
+        c.rebuild_index();
+        c
+    }
+
+    pub fn rebuild_index(&mut self) {
+        self.index.clear();
+        for r in self.state.items.values() {
+            for (i, f) in r.files.iter().enumerate() {
+                self.index.insert(f.path.clone(), (r.id.clone(), i));
+            }
+        }
+    }
+
+    pub fn save_state(&self) -> bool {
+        self.dir.as_ref().is_none_or(|d| d.save_state(&self.state))
+    }
+
+    pub fn save_progress(&self) {
+        if let Some(d) = &self.dir {
+            d.save_progress(&self.progress);
+        }
+    }
+
+    pub fn lookup(&self, path: &str) -> Option<(&Record, usize)> {
+        let (id, i) = self.index.get(path)?;
+        Some((self.state.items.get(id)?, *i))
+    }
+}
+
+/// Where synced files go on the card.
+#[derive(Clone, Debug)]
+pub struct Layout {
+    pub root: PathBuf,
+    pub music: String,
+    pub audiobooks: String,
+    pub podcasts: String,
+}
+
+impl Layout {
+    pub fn new(root: &str, music: &str) -> Layout {
+        Layout {
+            root: PathBuf::from(root),
+            music: music.to_string(),
+            audiobooks: crate::library::audiobookdb::FOLDER.to_string(),
+            podcasts: crate::streaming::podcastdl::FOLDER.to_string(),
+        }
+    }
+
+    pub fn top(&self, kind: Kind) -> PathBuf {
+        self.root.join(match kind {
+            Kind::Track => &self.music,
+            Kind::Audiobook => &self.audiobooks,
+            Kind::PodcastEpisode => &self.podcasts,
+        })
+    }
+
+    /// The wished-for path of each file of `item` (made unique later).
+    pub fn paths(&self, item: &Item) -> Vec<PathBuf> {
+        let n = item.files.len();
+        let title = safe_name(&item.title, &item.id);
+        let ext = |f: &model::RemoteFile| f.suffix.as_deref().map(|s| s.trim_start_matches('.').to_ascii_lowercase()).filter(|s| !s.is_empty() && s.len() <= 5).unwrap_or_else(|| "mp3".into());
+        item.files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| match item.kind {
+                Kind::Track => {
+                    let artist = safe_name(item.album_artist.as_deref().or(item.artist.as_deref()).unwrap_or(""), "Unknown artist");
+                    let mut dir = self.top(Kind::Track).join(artist);
+                    if let Some(album) = &item.album {
+                        dir = dir.join(safe_name(album, "Unknown album"));
+                    }
+                    let num = match (item.disc_no, item.track_no) {
+                        (Some(d), Some(t)) if d > 1 => format!("{d}-{t:02} "),
+                        (_, Some(t)) => format!("{t:02} "),
+                        _ => String::new(),
+                    };
+                    let part = if n > 1 { format!(" ({})", i + 1) } else { String::new() };
+                    dir.join(format!("{num}{title}{part}.{}", ext(f)))
+                }
+                Kind::Audiobook => {
+                    let author = safe_name(item.author.as_deref().or(item.artist.as_deref()).unwrap_or(""), "Unknown author");
+                    let dir = self.top(Kind::Audiobook).join(author).join(&title);
+                    if n > 1 {
+                        dir.join(format!("{:03} {title}.{}", i + 1, ext(f)))
+                    } else {
+                        dir.join(format!("{title}.{}", ext(f)))
+                    }
+                }
+                Kind::PodcastEpisode => {
+                    let show = safe_name(item.album.as_deref().unwrap_or(""), "Podcast");
+                    let part = if n > 1 { format!(" ({})", i + 1) } else { String::new() };
+                    self.top(Kind::PodcastEpisode).join(show).join(format!("{title}{part}.{}", ext(f)))
+                }
+            })
+            .collect()
+    }
+
+    fn changed_for(kind: Kind) -> Changed {
+        Changed { music: kind == Kind::Track, audiobooks: kind == Kind::Audiobook, podcasts: kind == Kind::PodcastEpisode }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub verify_hash: bool,
+    /// The player's own cap; the proxy's is applied too.
+    pub budget_bytes: Option<u64>,
+    pub keep_free_bytes: u64,
+    /// Below this, not charging: stop.
+    pub critical_battery: i32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { verify_hash: true, budget_bytes: None, keep_free_bytes: 200 * 1024 * 1024, critical_battery: 15 }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub added: u32,
+    pub updated: u32,
+    pub removed: u32,
+    pub files: u32,
+    pub bytes: u64,
+    pub failed: u32,
+    pub skipped_space: u32,
+    pub deferred: u32,
+    pub events_sent: u32,
+    pub pending_files: u32,
+    pub changed: Changed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunError {
+    /// 401: the token was revoked; pairing again is needed.
+    Unauthorized,
+    Network,
+    Cancelled,
+    LowBattery,
+    Server(i32),
+    Protocol,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Events,
+    Changes,
+    Downloads,
+}
+
+pub struct Engine<'a> {
+    pub tr: &'a dyn Transport,
+    pub p: &'a dyn Platform,
+    pub core: &'a Mutex<Core>,
+    pub layout: &'a Layout,
+    pub cfg: &'a Settings,
+    pub cancel: &'a AtomicBool,
+    pub report: &'a dyn Fn(Phase, u32, u32),
+}
+
+fn net(e: NetError) -> RunError {
+    match e {
+        NetError::Stopped => RunError::Cancelled,
+        _ => RunError::Network,
+    }
+}
+
+fn status_error(status: i32) -> RunError {
+    if status == 401 {
+        RunError::Unauthorized
+    } else {
+        RunError::Server(status)
+    }
+}
+
+/// The proxy's position is taken over only when it is newer than what the
+/// player itself last heard; a stale one never undoes "finished".
+pub fn adopt_remote(local: Option<&LocalProgress>, remote: &Progress) -> bool {
+    local.is_none_or(|l| remote.updated_at_ms > l.at_ms)
+}
+
+fn remove_quiet(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let part = download::part_path(path);
+    let _ = std::fs::remove_file(&part);
+    let mut etag = part.into_os_string();
+    etag.push(".etag");
+    let _ = std::fs::remove_file(etag);
+}
+
+/// Empty folders (or holding only a cover) go, up to the kind's top folder.
+fn prune_dirs(from: &Path, stop: &Path) {
+    let mut dir = from.to_path_buf();
+    while dir.starts_with(stop) && dir != stop {
+        let names: Vec<String> = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect(),
+            Err(_) => return,
+        };
+        if names.iter().any(|n| !n.eq_ignore_ascii_case("cover.jpg")) {
+            return;
+        }
+        for n in &names {
+            let _ = std::fs::remove_file(dir.join(n));
+        }
+        if std::fs::remove_dir(&dir).is_err() {
+            return;
+        }
+        let Some(up) = dir.parent() else { return };
+        dir = up.to_path_buf();
+    }
+}
+
+impl Engine<'_> {
+    fn lock(&self) -> MutexGuard<'_, Core> {
+        self.core.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn check_stop(&self) -> Result<(), RunError> {
+        if self.cancel.load(Relaxed) {
+            return Err(RunError::Cancelled);
+        }
+        if self.battery_critical() {
+            return Err(RunError::LowBattery);
+        }
+        Ok(())
+    }
+
+    fn battery_critical(&self) -> bool {
+        !self.p.charging() && self.p.battery_percent().is_some_and(|b| b < self.cfg.critical_battery)
+    }
+
+    pub fn run(&self, sum: &mut Summary) -> Result<(), RunError> {
+        self.upload_events(sum)?;
+        let server_budget = self.server_budget()?;
+        self.deferred_deletes(sum);
+        self.changes(sum)?;
+        self.apply_progress();
+        self.downloads(sum, server_budget)?;
+        self.apply_progress();
+        Ok(())
+    }
+
+    /// Batches until the queue is empty.
+    pub fn upload_events(&self, sum: &mut Summary) -> Result<(), RunError> {
+        let total = self.lock().events.len() as u32;
+        loop {
+            self.check_stop()?;
+            let batch = self.lock().events.batch(EVENT_BATCH).to_vec();
+            if batch.is_empty() {
+                return Ok(());
+            }
+            (self.report)(Phase::Events, sum.events_sent, total);
+            let r = self.tr.post("/v1/events", &EventLog::body(&batch)).map_err(net)?;
+            if !r.ok() {
+                return Err(status_error(r.status));
+            }
+            let res = model::parse_ingest(&r.body).ok_or(RunError::Protocol)?;
+            let n = self.lock().events.ack(&res.done);
+            if n == 0 {
+                return Err(RunError::Protocol); // no progress: do not loop
+            }
+            sum.events_sent += n as u32;
+        }
+    }
+
+    fn server_budget(&self) -> Result<Option<u64>, RunError> {
+        match self.tr.get("/v1/device", "") {
+            Ok(r) if r.status == 401 => Err(RunError::Unauthorized),
+            Ok(r) if r.ok() => Ok(model::parse_device_budget(&r.body).flatten()),
+            Ok(_) => Ok(None),
+            Err(e) => Err(net(e)),
+        }
+    }
+
+    /// Removals put off while the file was playing.
+    pub fn deferred_deletes(&self, sum: &mut Summary) {
+        let playing = self.p.playing_file();
+        let mut c = self.lock();
+        let before = c.state.deferred_deletes.len();
+        let mut keep = Vec::new();
+        for path in std::mem::take(&mut c.state.deferred_deletes) {
+            if playing.as_deref() == Some(path.as_str()) {
+                keep.push(path);
+                continue;
+            }
+            remove_quiet(Path::new(&path));
+            if let Some(kind) = [Kind::Track, Kind::Audiobook, Kind::PodcastEpisode].into_iter().find(|k| Path::new(&path).starts_with(self.layout.top(*k))) {
+                if let Some(d) = Path::new(&path).parent() {
+                    prune_dirs(d, &self.layout.top(kind));
+                }
+                sum.changed.merge(Layout::changed_for(kind));
+            }
+        }
+        c.state.deferred_deletes = keep;
+        if c.state.deferred_deletes.len() != before {
+            c.save_state();
+        }
+    }
+
+    /// The delta loop; a reset starts again from 0 and drops what the full
+    /// list no longer has.
+    pub fn changes(&self, sum: &mut Summary) -> Result<(), RunError> {
+        let mut since = self.lock().state.cursor;
+        let mut reset = false;
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut pages = 0u32;
+        loop {
+            self.check_stop()?;
+            (self.report)(Phase::Changes, pages, 0);
+            let r = self.tr.get(&format!("/v1/changes?since={since}&limit={PAGE_LIMIT}"), "").map_err(net)?;
+            if !r.ok() {
+                return Err(status_error(r.status));
+            }
+            let page = model::parse_changes(&r.body).ok_or(RunError::Protocol)?;
+            if page.reset && !reset {
+                crate::log_info!("sync: the proxy does not know cursor {since}: full reconcile");
+                reset = true;
+                if since != 0 {
+                    since = 0;
+                    continue;
+                }
+            }
+            {
+                let playing = self.p.playing_file();
+                let mut c = self.lock();
+                for ch in &page.changes {
+                    if reset {
+                        seen.insert(ch.item_id.clone());
+                    }
+                    self.apply_change(&mut c, ch, playing.as_deref(), sum);
+                }
+                c.state.cursor = page.cursor;
+                c.rebuild_index();
+                c.save_state();
+            }
+            pages += 1;
+            if !page.has_more || page.cursor == since {
+                break;
+            }
+            since = page.cursor;
+        }
+        if reset {
+            let playing = self.p.playing_file();
+            let mut c = self.lock();
+            let gone: Vec<String> = c.state.items.keys().filter(|id| !seen.contains(*id)).cloned().collect();
+            for id in gone {
+                self.remove_item(&mut c, &id, playing.as_deref(), sum);
+            }
+            c.rebuild_index();
+            c.save_state();
+        }
+        Ok(())
+    }
+
+    fn apply_change(&self, c: &mut Core, ch: &Change, playing: Option<&str>, sum: &mut Summary) {
+        match (&ch.op, &ch.item) {
+            (Op::Remove, _) => self.remove_item(c, &ch.item_id, playing, sum),
+            (_, Some(item)) => self.upsert(c, item, playing, sum),
+            _ => {}
+        }
+    }
+
+    fn delete_or_defer(&self, c: &mut Core, path: &str, kind: Kind, playing: Option<&str>, sum: &mut Summary) {
+        if playing == Some(path) {
+            crate::log_info!("sync: {path} is playing; removed later");
+            if !c.state.deferred_deletes.iter().any(|p| p == path) {
+                c.state.deferred_deletes.push(path.to_string());
+            }
+            sum.deferred += 1;
+            return;
+        }
+        remove_quiet(Path::new(path));
+        if let Some(d) = Path::new(path).parent() {
+            prune_dirs(d, &self.layout.top(kind));
+        }
+        sum.changed.merge(Layout::changed_for(kind));
+    }
+
+    fn remove_item(&self, c: &mut Core, id: &str, playing: Option<&str>, sum: &mut Summary) {
+        let Some(rec) = c.state.items.remove(id) else { return };
+        for f in &rec.files {
+            self.delete_or_defer(c, &f.path, rec.kind, playing, sum);
+        }
+        c.progress.remove(id);
+        sum.removed += 1;
+    }
+
+    /// A free name: ours already, or on the card and not ours, is taken. A
+    /// file of the expected size there already (a lost state) is adopted.
+    fn unique(&self, c: &Core, wanted: &Path, size: Option<u64>, claimed: &[String]) -> (String, bool) {
+        let stem = wanted.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let ext = wanted.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let mut cand = wanted.to_path_buf();
+        for n in 2..1000 {
+            let s = cand.to_string_lossy().into_owned();
+            if !c.state.path_taken(&s) && !claimed.contains(&s) {
+                match std::fs::metadata(&cand) {
+                    Err(_) => return (s, false),
+                    Ok(m) if size.is_some_and(|z| z == m.len()) => return (s, true),
+                    Ok(_) => {}
+                }
+            }
+            cand = wanted.with_file_name(format!("{stem} ({n}){ext}"));
+        }
+        (cand.to_string_lossy().into_owned(), false)
+    }
+
+    fn upsert(&self, c: &mut Core, item: &Item, playing: Option<&str>, sum: &mut Summary) {
+        let wanted = self.layout.paths(item);
+        let mut drop_paths: Vec<String> = Vec::new();
+        let existing = c.state.items.get(&item.id).cloned();
+        let mut files: Vec<LocalFile> = Vec::new();
+        let mut claimed: Vec<String> = Vec::new();
+        for (f, want) in item.files.iter().zip(&wanted) {
+            let old = existing.as_ref().and_then(|r| r.files.iter().find(|o| o.index == f.index));
+            match old {
+                Some(o) => {
+                    let differs = o.size != f.size || matches!((&o.sha256, &f.sha256), (Some(a), Some(b)) if a != b);
+                    files.push(LocalFile {
+                        index: f.index,
+                        path: o.path.clone(),
+                        size: f.size,
+                        sha256: f.sha256.clone().or_else(|| if differs { None } else { o.sha256.clone() }),
+                        duration_ms: f.duration_ms,
+                        done: o.done && !differs,
+                    });
+                }
+                None => {
+                    let (path, adopt) = self.unique(c, want, f.size, &claimed);
+                    claimed.push(path.clone());
+                    files.push(LocalFile { index: f.index, path, size: f.size, sha256: f.sha256.clone(), duration_ms: f.duration_ms, done: adopt });
+                }
+            }
+        }
+        if let Some(r) = &existing {
+            for o in &r.files {
+                if !files.iter().any(|n| n.index == o.index) {
+                    drop_paths.push(o.path.clone());
+                }
+            }
+        }
+        for p in drop_paths {
+            self.delete_or_defer(c, &p, item.kind, playing, sum);
+        }
+        let remote_progress = match (item.kind, item.progress) {
+            (Kind::Track, _) | (_, None) => existing.as_ref().and_then(|r| r.remote_progress),
+            (_, Some(rp)) => {
+                if adopt_remote(c.progress.get(&item.id), &rp) {
+                    Some(rp)
+                } else {
+                    existing.as_ref().and_then(|r| r.remote_progress)
+                }
+            }
+        };
+        if existing.is_some() {
+            sum.updated += 1;
+        } else {
+            sum.added += 1;
+        }
+        if files.iter().any(|f| f.done) && existing.is_none() {
+            sum.changed.merge(Layout::changed_for(item.kind));
+        }
+        c.state.items.insert(
+            item.id.clone(),
+            Record { id: item.id.clone(), kind: item.kind, title: item.title.clone(), has_cover: item.has_cover, files, remote_progress },
+        );
+    }
+
+    /// Positions from the proxy into the player's own stores.
+    pub fn apply_progress(&self) {
+        let pending: Vec<Record> = self.lock().state.items.values().filter(|r| r.remote_progress.is_some()).cloned().collect();
+        if pending.is_empty() {
+            return;
+        }
+        let mut done: Vec<(String, Progress)> = Vec::new();
+        for r in &pending {
+            let rp = r.remote_progress.unwrap();
+            // Files not on the card yet: nothing to set a position in.
+            if r.kind != Kind::Track && !r.files.iter().all(|f| f.done) {
+                continue;
+            }
+            match self.p.apply_progress(r, &rp) {
+                Applied::Done | Applied::Ignored => done.push((r.id.clone(), rp)),
+                Applied::Later => {}
+            }
+        }
+        if done.is_empty() {
+            return;
+        }
+        let mut c = self.lock();
+        for (id, rp) in done {
+            // A position the player heard since: the newer one stays.
+            if c.progress.get(&id).is_some_and(|l| l.at_ms >= rp.updated_at_ms) {
+                if let Some(r) = c.state.items.get_mut(&id) {
+                    r.remote_progress = None;
+                }
+                continue;
+            }
+            c.progress.insert(id.clone(), LocalProgress { position_ms: rp.position_ms, finished: rp.finished, at_ms: rp.updated_at_ms });
+            if let Some(r) = c.state.items.get_mut(&id) {
+                r.remote_progress = None;
+            }
+        }
+        c.save_state();
+        c.save_progress();
+    }
+
+    /// The files not on the card yet, within the budgets and the free space.
+    pub fn downloads(&self, sum: &mut Summary, server_budget: Option<u64>) -> Result<(), RunError> {
+        let queue: Vec<(String, usize)> = {
+            let c = self.lock();
+            c.state.items.values().flat_map(|r| r.files.iter().enumerate().filter(|(_, f)| !f.done).map(|(i, _)| (r.id.clone(), i))).collect()
+        };
+        let total = queue.len() as u32;
+        let budget = match (self.cfg.budget_bytes, server_budget) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let mut items_touched: BTreeSet<String> = BTreeSet::new();
+        for (n, (id, i)) in queue.iter().enumerate() {
+            self.check_stop()?;
+            (self.report)(Phase::Downloads, n as u32, total);
+            let (lf, kind, done_bytes) = {
+                let c = self.lock();
+                let Some(r) = c.state.items.get(id) else { continue };
+                let Some(lf) = r.files.get(*i).cloned() else { continue };
+                let done_bytes: u64 = c.state.items.values().flat_map(|r| r.files.iter()).filter(|f| f.done).filter_map(|f| f.size).sum();
+                (lf, r.kind, done_bytes)
+            };
+            if self.p.playing_file().as_deref() == Some(lf.path.as_str()) {
+                sum.deferred += 1; // a new version of what is playing: later
+                sum.pending_files += 1;
+                continue;
+            }
+            let size = lf.size.unwrap_or(0);
+            let dir = Path::new(&lf.path).parent().map(|d| d.to_path_buf()).unwrap_or_default();
+            let free = self.p.free_bytes(&self.layout.root.to_string_lossy());
+            if budget.is_some_and(|b| done_bytes + size > b) || free.is_some_and(|f| f < size + self.cfg.keep_free_bytes) {
+                sum.skipped_space += 1;
+                sum.pending_files += 1;
+                continue;
+            }
+            let url = format!("/v1/items/{id}/files/{}", lf.index);
+            let target = Target { url_path: &url, final_path: Path::new(&lf.path), size: lf.size, sha256: lf.sha256.as_deref(), verify_hash: self.cfg.verify_hash };
+            let _ = std::fs::create_dir_all(&dir);
+            match download::fetch(self.tr, &target, &|| !self.cancel.load(Relaxed) && !self.battery_critical()) {
+                Ok(bytes) => {
+                    sum.files += 1;
+                    sum.bytes += bytes;
+                    sum.changed.merge(Layout::changed_for(kind));
+                    items_touched.insert(id.clone());
+                    let mut c = self.lock();
+                    if let Some(f) = c.state.items.get_mut(id).and_then(|r| r.files.get_mut(*i)) {
+                        f.done = true;
+                        if f.size.is_none() {
+                            f.size = std::fs::metadata(&f.path).ok().map(|m| m.len());
+                        }
+                    }
+                    c.save_state();
+                }
+                Err(DlError::Stopped) => return Err(if self.cancel.load(Relaxed) { RunError::Cancelled } else { RunError::LowBattery }),
+                Err(DlError::Network) => return Err(RunError::Network),
+                Err(DlError::Status(401)) => return Err(RunError::Unauthorized),
+                Err(e) => {
+                    crate::log_err!("sync: {url} -> {}: {e:?}", lf.path);
+                    sum.failed += 1;
+                    sum.pending_files += 1;
+                }
+            }
+        }
+        for id in items_touched {
+            self.cover(&id);
+        }
+        Ok(())
+    }
+
+    /// cover.jpg beside a complete item, once per folder.
+    fn cover(&self, id: &str) {
+        let (dir, ok) = {
+            let c = self.lock();
+            let Some(r) = c.state.items.get(id) else { return };
+            (r.dir(), r.has_cover && r.files.iter().all(|f| f.done))
+        };
+        let Some(dir) = dir.filter(|_| ok) else { return };
+        let cover = Path::new(&dir).join("cover.jpg");
+        if cover.exists() {
+            return;
+        }
+        let url = format!("/v1/items/{id}/cover");
+        let t = Target { url_path: &url, final_path: &cover, size: None, sha256: None, verify_hash: false };
+        if let Err(e) = download::fetch(self.tr, &t, &|| !self.cancel.load(Relaxed)) {
+            crate::log_info!("sync: no cover for {id}: {e:?}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// what the player tells the sync while it plays
+// ---------------------------------------------------------------------------
+
+impl Core {
+    /// A new play of a synced file: play_started, once per item and minute.
+    pub fn note_started(&mut self, path: &str, now_ms: i64, mono_ms: i64) {
+        let Some((r, _)) = self.lookup(path) else { return };
+        let id = r.id.clone();
+        if self.last_started.as_ref().is_some_and(|(i, t)| *i == id && mono_ms - t < 60_000) {
+            return;
+        }
+        self.last_started = Some((id.clone(), mono_ms));
+        self.events.append(EventKind::PlayStarted, &id, now_ms);
+    }
+
+    /// A counted play of a track (the Last.fm rule).
+    pub fn note_counted(&mut self, path: &str, now_ms: i64) {
+        let Some((r, _)) = self.lookup(path) else { return };
+        if r.kind == Kind::Track {
+            let id = r.id.clone();
+            self.events.append(EventKind::PlayFinished, &id, now_ms);
+        }
+    }
+
+    /// Where a book or episode is: `seconds` into `path`; `finished` once
+    /// heard to the end. Queued every minute, at once on `force` (pause,
+    /// stop) and when it is finished.
+    pub fn note_position(&mut self, path: &str, seconds: f64, finished: bool, force: bool, now_ms: i64, mono_ms: i64) {
+        let Some((r, i)) = self.lookup(path) else { return };
+        if r.kind == Kind::Track {
+            return;
+        }
+        let id = r.id.clone();
+        let durations: Vec<Option<i64>> = r.files.iter().map(|f| f.duration_ms).collect();
+        let position_ms = if finished { 0 } else { super::platform::book_position(&durations, i, seconds) };
+        let was = self.progress.get(&id).copied();
+        let newly_finished = finished && !was.is_some_and(|w| w.finished);
+        if was.is_some_and(|w| w.finished == finished && (w.position_ms - position_ms).abs() < 1000) && !newly_finished {
+            return;
+        }
+        let due = force || newly_finished || self.last_progress_event.get(&id).is_none_or(|t| mono_ms - t >= PROGRESS_EVERY_MS);
+        if !due {
+            return;
+        }
+        self.last_progress_event.insert(id.clone(), mono_ms);
+        self.progress.insert(id.clone(), LocalProgress { position_ms, finished, at_ms: now_ms });
+        self.events.append(EventKind::Progress { position_ms, finished }, &id, now_ms);
+        if newly_finished {
+            self.events.append(EventKind::PlayFinished, &id, now_ms);
+        }
+        self.save_progress();
+    }
+
+    /// The user deleted a synced file on the player: the proxy excludes it
+    /// from its subscriptions; the item leaves the local state.
+    pub fn note_deleted(&mut self, path: &str, now_ms: i64) {
+        let Some((r, _)) = self.lookup(path) else { return };
+        let id = r.id.clone();
+        if let Some(rec) = self.state.items.remove(&id) {
+            for f in rec.files.iter().filter(|f| f.path != path) {
+                remove_quiet(Path::new(&f.path));
+            }
+        }
+        self.progress.remove(&id);
+        self.events.append(EventKind::RemovedLocally, &id, now_ms);
+        self.rebuild_index();
+        self.save_state();
+    }
+}

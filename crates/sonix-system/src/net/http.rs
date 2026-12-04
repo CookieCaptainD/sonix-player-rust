@@ -512,6 +512,85 @@ pub fn get(url: &str, limit: usize, timeout_secs: u32) -> Option<Vec<u8>> {
     get_ex(url, None, false, limit, timeout_secs).0
 }
 
+/// What `fetch` saw of a response before its body.
+#[derive(Clone, Debug, Default)]
+pub struct Head {
+    pub status: i32,
+    pub headers: String,
+    /// The body's length when the server said, else None.
+    pub content_length: Option<u64>,
+}
+
+/// Why `fetch` ended early.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchError {
+    /// No connection, no answer, or a malformed one.
+    Network,
+    /// The body ended before the promised length (a dropped link).
+    Truncated,
+    /// The sink asked to stop.
+    Stopped,
+}
+
+/// A GET (no redirects) whose body goes to `sink` piece by piece instead of
+/// into memory: large downloads, resumable with a Range header. `on_head`
+/// sees status and headers first and may refuse the body (false: Ok with no
+/// body read). The sink returns false to stop.
+pub fn fetch(
+    url: &str,
+    extra_headers: &str,
+    timeout_secs: u32,
+    on_head: &mut dyn FnMut(&Head) -> bool,
+    sink: &mut dyn FnMut(&[u8]) -> bool,
+) -> Result<Head, FetchError> {
+    set_last_error(String::new());
+    let Some(u) = parse_url(url) else {
+        set_last_error(lang::trf("http_bad_address", &[&url]));
+        return Err(FetchError::Network);
+    };
+    let mut conn = Conn::open(&u, timeout_secs).ok_or(FetchError::Network)?;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {USER_AGENT}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n{extra_headers}\r\n",
+        u.path,
+        host_header(&u)
+    );
+    if !conn.write_all(request.as_bytes()) {
+        return Err(FetchError::Network);
+    }
+    let (status, headers, lead) = read_headers(&mut conn).ok_or(FetchError::Network)?;
+    let content_length = header_value(&headers, "Content-Length").and_then(|l| l.trim().parse::<u64>().ok());
+    let head = Head { status, headers, content_length };
+    if !on_head(&head) {
+        return Ok(head);
+    }
+    let chunked = header_value(&head.headers, "Transfer-Encoding").is_some_and(|e| e.to_ascii_lowercase().contains("chunked"));
+    if chunked {
+        // Rare for files; collected through the same framing as `request`.
+        let mut body = Body { data: Vec::new(), limit: usize::MAX };
+        Source { conn: &mut conn, lead: &lead, pos: 0 }.read_chunked(&mut body);
+        return if sink(&body.data) { Ok(head) } else { Err(FetchError::Stopped) };
+    }
+    let mut got = lead.len() as u64;
+    if !lead.is_empty() && !sink(&lead) {
+        return Err(FetchError::Stopped);
+    }
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        if head.content_length.is_some_and(|l| got >= l) {
+            return Ok(head);
+        }
+        let want = head.content_length.map_or(buf.len(), |l| ((l - got) as usize).min(buf.len()));
+        let n = conn.read(&mut buf[..want]);
+        if n <= 0 {
+            return if head.content_length.is_some() { Err(FetchError::Truncated) } else { Ok(head) };
+        }
+        got += n as u64;
+        if !sink(&buf[..n as usize]) {
+            return Err(FetchError::Stopped);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Streaming
 // ---------------------------------------------------------------------------
