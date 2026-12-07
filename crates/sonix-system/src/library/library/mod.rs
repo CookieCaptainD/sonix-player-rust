@@ -1749,16 +1749,17 @@ mod tests {
     fn scan_detect_changes_playlists_queue() {
         with_index(|dir| {
             let root = format!("{dir}/card");
-            for d in ["A", "B/Deep", "Audiobooks", "__MACOSX"] {
+            for d in ["A", "B/Deep", "Audiobooks", "__MACOSX", "Sync/Music/X", "Sync/Audiobooks/Y", "Sync/Podcasts/Z"] {
                 std::fs::create_dir_all(format!("{root}/{d}")).unwrap();
             }
-            for f in ["A/One.wav", "A/Two.wav", "B/Deep/Three.wav", "Audiobooks/Book.wav", "__MACOSX/Junk.wav", "A/._One.wav"] {
+            for f in ["A/One.wav", "A/Two.wav", "B/Deep/Three.wav", "Audiobooks/Book.wav", "__MACOSX/Junk.wav", "A/._One.wav", "Sync/Music/X/S [p-i].wav", "Sync/Audiobooks/Y/B.wav", "Sync/Podcasts/Z/E.wav"] {
                 wav(std::path::Path::new(&format!("{root}/{f}")));
             }
             assert!(scan::scan_start(&root));
             wait_scan();
-            assert_eq!(track_count(), 3);
-            assert_eq!(scan::found(), 3);
+            // The sync's music counts; its books and episodes do not.
+            assert_eq!(track_count(), 4);
+            assert_eq!(scan::found(), 4);
             assert_eq!(track_title(&format!("{root}/A/One.wav")).as_deref(), Some("One"));
             assert_eq!(track_quality(&format!("{root}/A/One.wav")).1, 44100);
             assert!(scan::organized_as_set());
@@ -1799,11 +1800,12 @@ mod tests {
             std::fs::remove_file(format!("{root}/A/Two.wav")).unwrap();
             std::fs::remove_dir_all(format!("{root}/B")).unwrap();
             wav(std::path::Path::new(&format!("{root}/A/Four.wav")));
+            wav(std::path::Path::new(&format!("{root}/Sync/Audiobooks/Y/C.wav")));
             config::main().set_bool("library", "detect_changes", true);
             assert!(scan::card_returned(&root));
             wait_scan();
             config::main().set("library", "detect_changes", "");
-            assert_eq!(track_count(), 2);
+            assert_eq!(track_count(), 3);
             assert!(track_title(&format!("{root}/A/Four.wav")).is_some());
             assert!(track_title(&format!("{root}/B/Deep/Three.wav")).is_none());
             // The playlist's entry of a file gone is hidden.
@@ -1812,7 +1814,7 @@ mod tests {
             assert_eq!(scan::forget_deleted(&[format!("{root}/A/One.wav")]), 0);
             std::fs::remove_file(format!("{root}/A/One.wav")).unwrap();
             assert_eq!(scan::forget_deleted(&[format!("{root}/A/One.wav")]), 1);
-            assert_eq!(track_count(), 1);
+            assert_eq!(track_count(), 2);
         });
     }
 }

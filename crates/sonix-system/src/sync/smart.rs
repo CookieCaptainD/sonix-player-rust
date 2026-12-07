@@ -294,22 +294,41 @@ fn parse_expr(d: &Doc, t: TokId) -> Result<Expr, String> {
     if d.ty(t) != Some(Type::Object) {
         return Err("a rule must be an object".into());
     }
+    // The long form protocol.md writes: {"field": "lastplayed",
+    // "operator": "notInTheLast", "value": 1}.
+    if let (Some(f), Some(o)) = (d.get(t, "field"), d.get(t, "operator")) {
+        let (Some(fname), Some(op_name)) = (d.str(f), d.str(o)) else {
+            return Err("\"field\" and \"operator\" must be text".into());
+        };
+        let arg = d.get(t, "value").ok_or_else(|| format!("\"{op_name}\" on \"{fname}\": missing \"value\""))?;
+        return cond_expr(d, &op_name, &fname, arg);
+    }
     let (op_name, body) = single(d, t)?;
     match op_name.as_str() {
         "all" => return Ok(Expr::All(parse_list(d, body)?)),
         "any" => return Ok(Expr::Any(parse_list(d, body)?)),
         _ => {}
     }
-    let lower = op_name.to_ascii_lowercase();
-    if lower == "inplaylist" || lower == "notinplaylist" {
-        return Err(format!("operator \"{op_name}\" is not supported"));
-    }
-    let op = OPS.iter().find(|(n, _)| *n == lower).map(|(_, o)| *o).ok_or_else(|| format!("unknown operator \"{op_name}\""))?;
+    operator(&op_name)?;
     if d.ty(body) != Some(Type::Object) {
         return Err(format!("\"{op_name}\" expects {{\"field\": value}}"));
     }
     let (fname, arg) = single(d, body)?;
-    let (field, ft) = Field::parse(&fname).ok_or_else(|| format!("unknown field \"{fname}\""))?;
+    cond_expr(d, &op_name, &fname, arg)
+}
+
+fn operator(op_name: &str) -> Result<Op, String> {
+    let lower = op_name.to_ascii_lowercase();
+    if lower == "inplaylist" || lower == "notinplaylist" {
+        return Err(format!("operator \"{op_name}\" is not supported"));
+    }
+    OPS.iter().find(|(n, _)| *n == lower).map(|(_, o)| *o).ok_or_else(|| format!("unknown operator \"{op_name}\""))
+}
+
+/// One condition: operator, field and its argument.
+fn cond_expr(d: &Doc, op_name: &str, fname: &str, arg: TokId) -> Result<Expr, String> {
+    let op = operator(op_name)?;
+    let (field, ft) = Field::parse(fname).ok_or_else(|| format!("unknown field \"{fname}\""))?;
     let bad = |what: &str| format!("\"{op_name}\" on \"{fname}\": {what}");
     let one = |ft: FieldType| arg_value(d, arg, ft).map(|v| vec![v]).ok_or_else(|| bad("wrong value type"));
     let args = match op {
@@ -578,6 +597,17 @@ mod tests {
         assert!(at(r#"{"after":{"lastplayed":"2025-12-31"}}"#, old));
         assert!(at(r#"{"is":{"lastplayed":"2025-12-31"}}"#, old));
         assert!(!at(r#"{"is":{"lastplayed":"2025-06-01"}}"#, old));
+    }
+
+    #[test]
+    fn the_long_rule_form_of_the_protocol_reads_the_same() {
+        let long = SmartPlaylist::parse(r#"{"all":[{"field":"lastplayed","operator":"notInTheLast","value":1}],"sort":"-playcount"}"#).unwrap();
+        let short = SmartPlaylist::parse(r#"{"all":[{"notInTheLast":{"lastplayed":1}}],"sort":"-playcount"}"#).unwrap();
+        assert_eq!(long, short);
+        assert!(cond_of(r#"{"field":"lastplayed","operator":"notInTheLast","value":1}"#, Value::DateAtLeast(NOW - 2 * DAY_MS)));
+        assert!(!cond_of(r#"{"field":"lastplayed","operator":"notInTheLast","value":1}"#, Value::DateAtLeast(NOW - 60_000)), "just played: out");
+        let e = SmartPlaylist::parse(r#"{"all":[{"field":"year","operator":"gt"}]}"#).unwrap_err();
+        assert!(e.contains("missing \"value\""), "{e}");
     }
 
     fn cond_of(rule: &str, v: Value) -> bool {

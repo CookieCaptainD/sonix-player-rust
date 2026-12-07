@@ -18,6 +18,7 @@ pub mod model;
 pub mod network;
 pub mod platform;
 pub mod playlists;
+pub mod remote;
 pub mod smart;
 pub mod store;
 pub mod transport;
@@ -27,6 +28,7 @@ mod tests;
 use crate::core::config;
 use engine::{Core, Engine, Layout, RunError, Settings, Summary};
 use platform::{Changed, Device, Platform};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -34,7 +36,10 @@ use transport::{HttpTransport, Transport};
 
 const SECTION: &str = "sync";
 const STATE_DIR: &str = ".local/sync";
-const PAIRING_TIMEOUT_MS: u64 = 15 * 60 * 1000;
+/// Digits of the code the web UI shows.
+pub const PAIR_CODE_LEN: usize = 6;
+/// How long the content view keeps the Wi-Fi after its last call.
+const BROWSE_LINGER_MS: u64 = 60_000;
 const SCHEDULER_TICK: Duration = Duration::from_secs(30);
 /// The nightly window after the set time.
 const SCHEDULE_WINDOW_MINUTES: i32 = 180;
@@ -51,7 +56,10 @@ pub struct Config {
     pub enabled: bool,
     /// "http://192.168.1.10:8086"
     pub url: String,
+    /// The name the web UI gave this player when it was paired.
     pub device_name: String,
+    /// Whose device it is (the proxy's user name).
+    pub owner: String,
     pub token: String,
     /// The nightly run on.
     pub schedule: bool,
@@ -64,8 +72,6 @@ pub struct Config {
     /// The player's own cap in MB, 0 none.
     pub budget_mb: i64,
     pub verify_hash: bool,
-    /// Folder at the card's root for music.
-    pub music_folder: String,
 }
 
 pub fn config() -> Config {
@@ -73,7 +79,8 @@ pub fn config() -> Config {
     Config {
         enabled: c.get_bool(SECTION, "enabled", false),
         url: c.get_or(SECTION, "url", "").to_string(),
-        device_name: c.get_or(SECTION, "device_name", "Sonix Player").to_string(),
+        device_name: c.get_or(SECTION, "device_name", "").to_string(),
+        owner: c.get_or(SECTION, "owner", "").to_string(),
         token: c.get_or(SECTION, "token", "").to_string(),
         schedule: c.get_bool(SECTION, "schedule", false),
         schedule_minute: (c.get_int(SECTION, "schedule_minute", 3 * 60) as i32).clamp(0, 24 * 60 - 1),
@@ -81,7 +88,6 @@ pub fn config() -> Config {
         min_battery: (c.get_int(SECTION, "min_battery", 30) as i32).clamp(0, 100),
         budget_mb: c.get_int(SECTION, "budget_mb", 0).max(0),
         verify_hash: c.get_bool(SECTION, "verify_hash", true),
-        music_folder: c.get_or(SECTION, "music_folder", "Music").to_string(),
     }
 }
 
@@ -108,7 +114,7 @@ pub fn set_url(url: &str) {
     let url = normalize_url(url);
     if url != config().url {
         set_str("url", &url);
-        set_str("token", "");
+        forget_pairing();
         if let Some(core) = core() {
             let mut c = lock(&core);
             // The new server's full list decides what stays.
@@ -120,10 +126,14 @@ pub fn set_url(url: &str) {
     bump();
 }
 
-pub fn set_device_name(name: &str) {
-    let n: String = name.trim().chars().take(64).collect();
-    set_str("device_name", if n.is_empty() { "Sonix Player" } else { &n });
-    bump();
+fn forget_pairing() {
+    let mut c = config::main();
+    for k in ["token", "device_name", "owner"] {
+        c.set(SECTION, k, "");
+    }
+    c.save();
+    drop(c);
+    browse_reset();
 }
 
 pub fn set_schedule(on: bool) {
@@ -219,9 +229,14 @@ pub enum Outcome {
     Cancelled,
     ServerError,
     Paired,
+    /// 401: the code was wrong or ran out; another try may follow.
     PairingRejected,
+    /// 409: this device belongs to another user of the proxy.
     PairingConflict,
-    PairingTimeout,
+    /// 429: too many wrong codes; wait a minute.
+    PairingWait,
+    /// The provider is locked on the proxy until its owner signs in.
+    ProviderLocked,
 }
 
 impl Outcome {
@@ -242,7 +257,8 @@ impl Outcome {
             Outcome::Paired => "sync_result_paired",
             Outcome::PairingRejected => "sync_result_pairing_rejected",
             Outcome::PairingConflict => "sync_result_pairing_conflict",
-            Outcome::PairingTimeout => "sync_result_pairing_timeout",
+            Outcome::PairingWait => "sync_result_pairing_wait",
+            Outcome::ProviderLocked => "sync_result_provider_locked",
         }
     }
 
@@ -251,7 +267,7 @@ impl Outcome {
     }
 }
 
-const ALL_OUTCOMES: [Outcome; 15] = [
+const ALL_OUTCOMES: [Outcome; 16] = [
     Outcome::None,
     Outcome::Ok,
     Outcome::Partial,
@@ -266,7 +282,8 @@ const ALL_OUTCOMES: [Outcome; 15] = [
     Outcome::Paired,
     Outcome::PairingRejected,
     Outcome::PairingConflict,
-    Outcome::PairingTimeout,
+    Outcome::PairingWait,
+    Outcome::ProviderLocked,
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -275,8 +292,8 @@ pub struct Status {
     pub activity: Activity,
     pub done: u32,
     pub total: u32,
-    /// Shown while pairing: the admin compares it in the proxy's web UI.
-    pub pairing_code: String,
+    /// The provider whose sync runs; None for all.
+    pub provider: Option<String>,
     pub paired: bool,
     /// Wall-clock ms of the last complete sync, 0 never.
     pub last_sync_ms: i64,
@@ -474,40 +491,63 @@ fn finish(outcome: Outcome, sum: Summary) {
     with_status(|s| {
         s.running = false;
         s.activity = Activity::Idle;
-        s.pairing_code.clear();
+        s.provider = None;
         s.last_outcome = outcome;
         s.last = sum;
     });
 }
 
-/// The whole run on the calling thread; true when it ran at all.
-fn run_sync() -> bool {
+/// A sync asked for while one ran: Some(None) all, Some(Some(p)) one provider.
+static PENDING_SYNC: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+fn queue_sync(only: Option<String>) {
+    let mut g = PENDING_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(match (g.take(), only) {
+        (None, o) => o,
+        (Some(Some(a)), Some(b)) if a == b => Some(a),
+        _ => None, // two providers, or one and all: all
+    });
+}
+
+/// The whole run on the calling thread, then what was asked for meanwhile;
+/// true when it ran at all.
+fn run_sync(only: Option<String>) -> bool {
     if RUNNING.swap(true, SeqCst) {
+        queue_sync(only);
         return false;
     }
-    CANCEL.store(false, SeqCst);
     crate::core::thread::be_background(Some("sync"));
-    with_status(|s| {
-        s.running = true;
-        s.activity = Activity::Connecting;
-        s.done = 0;
-        s.total = 0;
-    });
-    let mut sum = Summary::default();
-    let outcome = sync_body(&mut sum);
-    if outcome == Outcome::NotPaired {
-        set_str("token", "");
-    }
-    let changed = sum.changed;
-    finish(outcome, sum);
-    if changed.any() {
-        Device.rescan(changed);
+    let mut next = Some(only);
+    while let Some(only) = next.take() {
+        CANCEL.store(false, SeqCst);
+        with_status(|s| {
+            s.running = true;
+            s.activity = Activity::Connecting;
+            s.provider = only.clone();
+            s.done = 0;
+            s.total = 0;
+        });
+        let mut sum = Summary::default();
+        let outcome = sync_body(&mut sum, only);
+        if outcome == Outcome::NotPaired {
+            set_str("token", "");
+        }
+        let changed = sum.changed;
+        let cancelled = outcome == Outcome::Cancelled;
+        finish(outcome, sum);
+        if changed.any() {
+            Device.rescan(changed);
+        }
+        let queued = PENDING_SYNC.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if !cancelled {
+            next = queued;
+        }
     }
     RUNNING.store(false, SeqCst);
     true
 }
 
-fn sync_body(sum: &mut Summary) -> Outcome {
+fn sync_body(sum: &mut Summary, only: Option<String>) -> Outcome {
     let cfg = config();
     if cfg.url.is_empty() {
         return Outcome::NotConfigured;
@@ -522,10 +562,11 @@ fn sync_body(sum: &mut Summary) -> Outcome {
         return Outcome::LowBattery;
     }
     let tr = HttpTransport::new(&cfg.url, Some(&cfg.token));
-    let layout = Layout::new(&root, &cfg.music_folder);
+    let layout = Layout::new(&root);
     let settings = Settings {
         verify_hash: cfg.verify_hash,
         budget_bytes: (cfg.budget_mb > 0).then(|| cfg.budget_mb as u64 * 1024 * 1024),
+        only_provider: only,
         ..Settings::default()
     };
     let report = |phase: engine::Phase, done: u32, total: u32| {
@@ -542,46 +583,67 @@ fn sync_body(sum: &mut Summary) -> Outcome {
     let eng = Engine { tr: &tr, p: &p, core: &core, layout: &layout, cfg: &settings, cancel: &CANCEL, report: &report };
     match network::with_network(&p, &CANCEL, network::CONNECT_TIMEOUT_MS, &mut || reachable(&tr), || eng.run(sum)) {
         Err(e) => outcome_of_net(e),
+        Ok(Ok(())) if sum.provider_locked => Outcome::ProviderLocked,
         Ok(Ok(())) if sum.pending_files > 0 => Outcome::Partial,
         Ok(Ok(())) => Outcome::Ok,
         Ok(Err(e)) => outcome_of(e),
     }
 }
 
-/// "Sync now": on a thread of its own; false when one is running.
+fn spawn_sync(only: Option<String>) -> bool {
+    if busy() {
+        queue_sync(only);
+        return true;
+    }
+    std::thread::Builder::new()
+        .name("sync".into())
+        .spawn(move || {
+            run_sync(only);
+        })
+        .is_ok()
+}
+
+/// "Sync everything": on a thread of its own; false when one is running.
 pub fn sync_now() -> bool {
     if busy() {
         return false;
     }
-    std::thread::Builder::new()
-        .name("sync".into())
-        .spawn(|| {
-            run_sync();
-        })
-        .is_ok()
+    spawn_sync(None)
+}
+
+/// A provider's sync button, and the sync after a change of its selection:
+/// only its files are fetched. Queued behind a sync that runs.
+pub fn sync_provider(provider: &str) -> bool {
+    spawn_sync(Some(provider.to_string()))
 }
 
 // ---------------------------------------------------------------------------
 // pairing
 // ---------------------------------------------------------------------------
 
-/// Asks the proxy for a token: the code is shown, the admin approves it in
-/// the web UI, the token is stored. On a thread of its own.
-pub fn pair() -> bool {
-    if RUNNING.swap(true, SeqCst) {
+/// The code the web UI shows: six digits, nothing else.
+pub fn valid_code(code: &str) -> bool {
+    code.len() == PAIR_CODE_LEN && code.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Pairs with the 6-digit code from the web UI, on a thread of its own. The
+/// outcome comes as the status' `last_outcome` (Paired, PairingRejected,
+/// PairingConflict, PairingWait, ...).
+pub fn pair_code(code: &str) -> bool {
+    if !valid_code(code) || RUNNING.swap(true, SeqCst) {
         return false;
     }
     CANCEL.store(false, SeqCst);
+    let code = code.to_string();
     let spawned = std::thread::Builder::new()
         .name("sync-pair".into())
-        .spawn(|| {
+        .spawn(move || {
             crate::core::thread::be_background(Some("sync-pair"));
             with_status(|s| {
                 s.running = true;
-                s.activity = Activity::Connecting;
-                s.pairing_code.clear();
+                s.activity = Activity::Pairing;
             });
-            let outcome = pair_body();
+            let outcome = pair_body(&code);
             finish(outcome, Summary::default());
             RUNNING.store(false, SeqCst);
         })
@@ -592,13 +654,13 @@ pub fn pair() -> bool {
     spawned
 }
 
-/// Forgets the token (the proxy's web UI revokes the device).
+/// Forgets the token (the proxy's web UI removes the device).
 pub fn unpair() {
-    set_str("token", "");
+    forget_pairing();
     bump();
 }
 
-fn pair_body() -> Outcome {
+fn pair_body(code: &str) -> Outcome {
     let cfg = config();
     if cfg.url.is_empty() {
         return Outcome::NotConfigured;
@@ -606,105 +668,262 @@ fn pair_body() -> Outcome {
     let p = Device;
     let tr = HttpTransport::new(&cfg.url, None);
     let id = device_id();
-    match network::with_network(&p, &CANCEL, network::CONNECT_TIMEOUT_MS, &mut || reachable(&tr), || {
-        pairing_flow(&tr, &p, &CANCEL, &id, &cfg.device_name, &mut |code| with_status(|s| {
-            s.activity = Activity::Pairing;
-            s.pairing_code = code.to_string();
-        }))
-    }) {
+    match network::with_network(&p, &CANCEL, network::CONNECT_TIMEOUT_MS, &mut || reachable(&tr), || pair_with_code(&tr, code, &id)) {
         Err(e) => outcome_of_net(e),
-        Ok(Ok(token)) => {
-            set_str("token", &token);
+        Ok(Ok(paired)) => {
+            let mut c = config::main();
+            c.set(SECTION, "token", &paired.token);
+            c.set(SECTION, "device_name", &paired.name);
+            c.set(SECTION, "owner", &paired.owner);
+            c.save();
+            drop(c);
+            browse_reset();
+            // Maybe another owner, maybe another selection: the full list decides.
+            if let Some(core) = core() {
+                let mut c = lock(&core);
+                c.state.cursor = 0;
+                c.state.reconcile = true;
+                c.save_state();
+            }
+            crate::log_info!("sync: paired as \"{}\" for {}", paired.name, paired.owner);
             Outcome::Paired
         }
         Ok(Err(o)) => o,
     }
 }
 
-/// register -> pending -> poll until approved -> first authenticated call
-/// (which ends the pairing on the proxy). The token on success.
-pub fn pairing_flow(
-    tr: &dyn Transport,
-    p: &dyn Platform,
-    cancel: &AtomicBool,
-    device_id: &str,
-    name: &str,
-    show_code: &mut dyn FnMut(&str),
-) -> Result<String, Outcome> {
-    let r = tr.post("/v1/pairing", &model::pairing_request(device_id, name, CLIENT_VERSION)).map_err(|_| Outcome::NoNetwork)?;
-    if r.status == 409 {
-        return Err(Outcome::PairingConflict);
+/// `POST /v1/pair {code, device_id, model, client_version}` (no token).
+pub fn pair_with_code(tr: &dyn Transport, code: &str, device_id: &str) -> Result<model::Paired, Outcome> {
+    let r = tr.post("/v1/pair", &model::pair_request(code, device_id, CLIENT_VERSION)).map_err(|_| Outcome::NoNetwork)?;
+    match r.status {
+        200..=299 => model::parse_paired(&r.body).ok_or(Outcome::ServerError),
+        // 400: not six digits -- the same to the user as a wrong code.
+        400 | 401 => Err(Outcome::PairingRejected),
+        409 => Err(Outcome::PairingConflict),
+        429 => Err(Outcome::PairingWait),
+        _ => Err(Outcome::ServerError),
     }
-    if !r.ok() {
-        return Err(Outcome::ServerError);
+}
+
+// ---------------------------------------------------------------------------
+// the content view: providers, playlist checkboxes, search, virtual list
+// ---------------------------------------------------------------------------
+
+/// What the content view shows; filled by a worker thread, polled by the
+/// page (`serial` moves on every change).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Browse {
+    /// A call is under way.
+    pub busy: bool,
+    /// The last call failed: the language key saying why.
+    pub error: Option<&'static str>,
+    pub providers: Vec<remote::Provider>,
+    pub providers_loaded: bool,
+    /// Per provider: its playlists with the checkbox, its virtual list.
+    pub playlists: BTreeMap<String, Vec<remote::ProviderPlaylist>>,
+    pub virtual_items: BTreeMap<String, Vec<remote::Hit>>,
+    /// The provider, the words and the result of the last search.
+    pub provider: String,
+    pub query: String,
+    pub hits: Vec<remote::Hit>,
+    pub searched: bool,
+    pub serial: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Job {
+    /// The providers, and the playlists and virtual list of each usable one.
+    Providers,
+    /// Playlists and virtual list of one provider again.
+    Open(String),
+    /// (provider, playlist, selected)
+    Select(String, String, bool),
+    /// (provider, query)
+    Search(String, String),
+    /// (provider, item or collection, add)
+    Virtual(String, String, bool),
+}
+
+static BROWSE: Mutex<Option<Browse>> = Mutex::new(None);
+static JOBS: Mutex<Vec<Job>> = Mutex::new(Vec::new());
+static BROWSE_WORKER: AtomicBool = AtomicBool::new(false);
+
+fn with_browse(f: impl FnOnce(&mut Browse)) {
+    let mut g = BROWSE.lock().unwrap_or_else(|e| e.into_inner());
+    let b = g.get_or_insert_with(Browse::default);
+    f(b);
+    b.serial = b.serial.wrapping_add(1);
+}
+
+pub fn browse() -> Browse {
+    BROWSE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+fn browse_reset() {
+    JOBS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    with_browse(|b| {
+        let serial = b.serial;
+        *b = Browse { serial, ..Browse::default() };
+    });
+}
+
+/// Queues a call of the content view; the worker runs them in order with
+/// the Wi-Fi up. A change (Select, Virtual) goes to the proxy first, then a
+/// sync of that provider follows.
+pub fn browse_request(job: Job) {
+    {
+        let mut q = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        // A newer search or reload makes a waiting one pointless.
+        q.retain(|j| !matches!((j, &job), (Job::Search(..), Job::Search(..)) | (Job::Providers, Job::Providers) | (Job::Open(_), Job::Open(_))));
+        q.push(job);
     }
-    let started = model::parse_pairing_started(&r.body).ok_or(Outcome::ServerError)?;
-    crate::log_info!("sync: pairing pending, code {}", started.pairing_code);
-    show_code(&started.pairing_code);
-    let header = format!("X-Pairing-Secret: {}\r\n", started.pairing_secret);
-    let mut waited = 0u64;
-    loop {
-        let mut slept = 0;
-        while slept < started.poll_interval_secs.max(1) as u64 * 1000 {
-            if cancel.load(SeqCst) {
-                return Err(Outcome::Cancelled);
+    with_browse(|b| b.busy = true);
+    if !BROWSE_WORKER.swap(true, SeqCst) {
+        let ok = std::thread::Builder::new().name("sync-browse".into()).spawn(browse_worker).is_ok();
+        if !ok {
+            BROWSE_WORKER.store(false, SeqCst);
+            with_browse(|b| b.busy = false);
+        }
+    }
+}
+
+fn api_error_key(e: remote::ApiError) -> &'static str {
+    match e {
+        remote::ApiError::Unauthorized => Outcome::NotPaired.key(),
+        remote::ApiError::Locked => Outcome::ProviderLocked.key(),
+        remote::ApiError::NotFound => "sync_browse_not_found",
+        remote::ApiError::Network => Outcome::NoNetwork.key(),
+        remote::ApiError::Server(_) | remote::ApiError::Protocol => Outcome::ServerError.key(),
+    }
+}
+
+fn browse_worker() {
+    crate::core::thread::be_background(Some("sync-browse"));
+    let cfg = config();
+    let never = AtomicBool::new(false);
+    let p = Device;
+    let tr = HttpTransport::new(&cfg.url, Some(&cfg.token));
+    let net = if cfg.url.is_empty() || cfg.token.is_empty() {
+        Err(if cfg.url.is_empty() { Outcome::NotConfigured } else { Outcome::NotPaired })
+    } else {
+        network::with_network(&p, &never, network::CONNECT_TIMEOUT_MS, &mut || reachable(&tr), || {
+            run_jobs(&tr);
+            // The Wi-Fi stays a little for the next tap, and while the sync
+            // a change started still runs.
+            let mut idle = 0;
+            while idle < BROWSE_LINGER_MS || busy() {
+                if !JOBS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    run_jobs(&tr);
+                    idle = 0;
+                }
+                p.sleep_ms(500);
+                idle += 500;
             }
-            p.sleep_ms(500);
-            slept += 500;
+        })
+        .map_err(outcome_of_net)
+    };
+    BROWSE_WORKER.store(false, SeqCst);
+    let left = std::mem::take(&mut *JOBS.lock().unwrap_or_else(|e| e.into_inner()));
+    with_browse(|b| {
+        b.busy = false;
+        if let Err(o) = net {
+            b.error = Some(o.key());
         }
-        waited += slept;
-        if waited > PAIRING_TIMEOUT_MS {
-            return Err(Outcome::PairingTimeout);
+    });
+    // Asked for in the instant the worker gave up: a new one takes it.
+    for j in left {
+        if net.is_ok() {
+            browse_request(j);
         }
-        let Ok(r) = tr.get(&format!("/v1/pairing/{device_id}"), &header) else { continue };
-        if !r.ok() {
-            return Err(if r.status == 401 { Outcome::PairingRejected } else { Outcome::ServerError });
+    }
+}
+
+fn run_jobs(tr: &dyn Transport) {
+    loop {
+        let job = {
+            let mut q = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if q.is_empty() {
+                with_browse(|b| b.busy = false);
+                return;
+            }
+            q.remove(0)
+        };
+        with_browse(|b| b.busy = true);
+        let r = run_job(tr, &job, &|p| {
+            sync_provider(p);
+        });
+        if r == Err(remote::ApiError::Unauthorized) {
+            set_str("token", "");
         }
-        match model::parse_pairing_status(&r.body) {
-            Some((model::PairingState::Pending, _)) | None => continue,
-            Some((model::PairingState::Approved, Some(token))) => {
-                // The first authenticated request fixes this token.
-                // The link may drop right here: the token is only good
-                // once this went through, so keep trying until the timeout.
-                let authed = HttpTransportLike { inner: tr, token: &token };
-                loop {
-                    match authed.get_device() {
-                        Some(true) => return Ok(token),
-                        Some(false) => return Err(Outcome::PairingRejected),
-                        None => {}
-                    }
-                    let mut slept = 0;
-                    while slept < started.poll_interval_secs.max(1) as u64 * 1000 {
-                        if cancel.load(SeqCst) {
-                            return Err(Outcome::Cancelled);
-                        }
-                        p.sleep_ms(500);
-                        slept += 500;
-                    }
-                    waited += slept;
-                    if waited > PAIRING_TIMEOUT_MS {
-                        return Err(Outcome::NoNetwork);
-                    }
+        with_browse(|b| b.error = r.err().map(api_error_key));
+    }
+}
+
+/// One call; the page's state follows the proxy's answer.
+pub fn run_job(tr: &dyn Transport, job: &Job, sync: &dyn Fn(&str)) -> Result<(), remote::ApiError> {
+    match job {
+        Job::Providers => {
+            let list = remote::providers(tr)?;
+            let usable: Vec<String> = list.iter().filter(|p| !p.locked).map(|p| p.id.clone()).collect();
+            with_browse(|b| {
+                b.playlists.retain(|id, _| usable.contains(id));
+                b.virtual_items.retain(|id, _| usable.contains(id));
+                b.providers = list;
+                b.providers_loaded = true;
+            });
+            for p in &usable {
+                // One that became locked meanwhile is shown without its lists.
+                match run_job(tr, &Job::Open(p.clone()), sync) {
+                    Err(remote::ApiError::Locked | remote::ApiError::NotFound) => {}
+                    r => r?,
                 }
             }
-            Some((model::PairingState::Approved, None)) => continue,
-            Some(_) => return Err(Outcome::PairingRejected),
+        }
+        Job::Open(p) => {
+            let lists = remote::playlists(tr, p)?;
+            let virt = remote::virtual_items(tr, p)?;
+            with_browse(|b| {
+                b.playlists.insert(p.clone(), lists);
+                b.virtual_items.insert(p.clone(), virt);
+            });
+        }
+        Job::Select(p, list, on) => {
+            let now = remote::set_selected(tr, p, list, *on)?;
+            with_browse(|b| {
+                if let Some(x) = b.playlists.get_mut(p).and_then(|l| l.iter_mut().find(|x| x.id == *list)) {
+                    x.selected = now;
+                }
+                if let Some(x) = b.providers.iter_mut().find(|x| x.id == *p) {
+                    x.selected_playlists = (x.selected_playlists + if now { 1 } else { -1 }).max(0);
+                }
+            });
+            sync(p);
+        }
+        Job::Search(p, q) => {
+            let hits = remote::search(tr, p, q, 50)?;
+            with_browse(|b| {
+                b.provider = p.clone();
+                b.query = q.clone();
+                b.hits = hits;
+                b.searched = true;
+            });
+        }
+        Job::Virtual(p, item, add) => {
+            remote::set_virtual(tr, p, item, *add)?;
+            let virt = remote::virtual_items(tr, p)?;
+            with_browse(|b| {
+                for h in b.hits.iter_mut().filter(|h| h.id == *item) {
+                    h.in_virtual = *add;
+                }
+                if let Some(x) = b.providers.iter_mut().find(|x| x.id == *p) {
+                    x.virtual_items = virt.len() as i64;
+                }
+                b.virtual_items.insert(p.clone(), virt);
+            });
+            sync(p);
         }
     }
-}
-
-/// GET /v1/device with a token over any transport (the real one is
-/// rebuilt with the token; a fake sees the header).
-struct HttpTransportLike<'a> {
-    inner: &'a dyn Transport,
-    token: &'a str,
-}
-
-impl HttpTransportLike<'_> {
-    fn get_device(&self) -> Option<bool> {
-        let r = self.inner.get("/v1/device", &format!("Authorization: Bearer {}\r\n", self.token)).ok()?;
-        Some(r.ok())
-    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -763,7 +982,7 @@ fn idle_work() {
     let Some(root) = crate::device::sd_root() else { return };
     let cfg = config();
     let tr = HttpTransport::new(&cfg.url, None); // not used: no network here
-    let layout = Layout::new(&root, &cfg.music_folder);
+    let layout = Layout::new(&root);
     let settings = Settings::default();
     let never = AtomicBool::new(false);
     let eng = Engine { tr: &tr, p: &Device, core: &core, layout: &layout, cfg: &settings, cancel: &never, report: &|_, _, _| {} };
@@ -793,7 +1012,7 @@ fn scheduler() {
         if schedule_due(&cfg, crate::playback::sleeptimer::local_minute(), p.now_ms(), last_ok, p.charging(), p.battery_percent()) {
             crate::log_info!("sync: the scheduled run starts");
             last_try = Some(Instant::now());
-            run_sync();
+            run_sync(None);
         }
     }
 }

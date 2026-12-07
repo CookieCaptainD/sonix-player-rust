@@ -37,7 +37,6 @@ struct ProxyState {
     fail_downloads_after: Option<u32>,
     budget: Option<u64>,
     forget_cursors: bool,
-    pairing_polls: u32,
     auth_seen: Vec<String>,
     /// (version, body of GET /v1/playlists); None: a proxy without playlists.
     playlists: Option<(String, String)>,
@@ -47,7 +46,22 @@ struct ProxyState {
     fail_changes_at: Option<u32>,
     /// A batch holding an event for this item is refused with 400.
     bad_event_item: Option<String>,
+    /// Bodies of POST /v1/sync.
+    sync_posts: Vec<String>,
+    /// This provider answers 409 (locked until its owner signs in).
+    locked: Option<String>,
+    /// Bodies of POST /v1/pair; wrong codes so far.
+    pair_bodies: Vec<String>,
+    pair_fails: u32,
+    /// The device id is paired to another user.
+    pair_owned_elsewhere: bool,
+    /// Playlist checkboxes of the content view.
+    selected: BTreeMap<String, bool>,
+    /// The virtual list (provider "p").
+    virtual_ids: Vec<String>,
 }
+
+const PAIR_CODE: &str = "610249";
 
 #[derive(Default)]
 struct Proxy(Mutex<ProxyState>);
@@ -75,9 +89,15 @@ fn item_json(id: &str, kind: &str, title: &str, extra: &str, files: &[Vec<u8>], 
 
 impl Proxy {
     fn put(&self, id: &str, kind: &str, title: &str, extra: &str, files: Vec<Vec<u8>>, progress: Option<Progress>) {
+        self.put_in("p", id, kind, title, extra, files, progress);
+    }
+
+    /// An item of another provider.
+    #[allow(clippy::too_many_arguments)]
+    fn put_in(&self, provider: &str, id: &str, kind: &str, title: &str, extra: &str, files: Vec<Vec<u8>>, progress: Option<Progress>) {
         let mut s = self.0.lock().unwrap();
         let op = if s.items.contains_key(id) { "update" } else { "add" };
-        let json = item_json(id, kind, title, extra, &files, progress);
+        let json = item_json(id, kind, title, extra, &files, progress).replace("\"provider_id\":\"p\"", &format!("\"provider_id\":{}", quote(provider)));
         s.items.insert(id.into(), PItem { json, files });
         s.seq += 1;
         let seq = s.seq;
@@ -85,14 +105,22 @@ impl Proxy {
         s.log.push((seq, op, id.into()));
     }
 
-    /// `playlists`: (subscription, kind, name, item ids, definition JSON).
+    /// The proxy's `files[].file_name` for the (single) file of `id`.
+    fn set_file_name(&self, id: &str, name: &str) {
+        let mut s = self.0.lock().unwrap();
+        let it = s.items.get_mut(id).unwrap();
+        it.json = it.json.replacen("\"suffix\":\"mp3\"", &format!("\"suffix\":\"mp3\",\"file_name\":{}", quote(name)), 1);
+    }
+
+    /// `playlists`: (subscription, kind, name, item ids, definition JSON);
+    /// an empty subscription is sent as null (a virtual list).
     fn set_playlists(&self, version: &str, playlists: &[(&str, &str, &str, &[&str], Option<&str>)]) {
         let rows: Vec<String> = playlists
             .iter()
             .map(|(sub, kind, name, ids, def)| {
                 format!(
                     "{{\"subscription_id\":{},\"kind\":\"{kind}\",\"name\":{},\"provider_id\":\"nd\",\"source_id\":\"src_{sub}\",\"item_ids\":[{}],\"definition\":{}}}",
-                    quote(sub),
+                    if sub.is_empty() { "null".to_string() } else { quote(sub) },
                     quote(name),
                     ids.iter().map(|i| quote(i)).collect::<Vec<_>>().join(","),
                     def.unwrap_or("null")
@@ -178,16 +206,81 @@ impl Proxy {
                 }
                 json(200, format!("{{\"accepted\":[{}],\"duplicates\":[{}],\"rejected\":[]}}", acc.join(","), dup.join(",")))
             }
-            ("POST", "/v1/pairing") => json(202, "{\"device_id\":\"d\",\"status\":\"pending\",\"pairing_code\":\"123456\",\"pairing_secret\":\"sec\",\"poll_interval_secs\":1}".into()),
-            ("GET", r) if r.starts_with("/v1/pairing/") => {
-                if Self::header(headers, "X-Pairing-Secret").as_deref() != Some("sec") {
+            ("POST", "/v1/pair") => {
+                s.pair_bodies.push(body.to_string());
+                if s.pair_fails >= 3 {
+                    return json(429, "{\"error\":{\"code\":\"rate_limited\",\"message\":\"x\"}}".into());
+                }
+                let d = crate::core::json::Doc::parse(body).unwrap();
+                if d.obj_str(d.root(), "code").as_deref() != Some(PAIR_CODE) {
+                    s.pair_fails += 1;
                     return json(401, "{\"error\":{\"code\":\"unauthorized\",\"message\":\"x\"}}".into());
                 }
-                s.pairing_polls += 1;
-                if s.pairing_polls < 3 {
-                    json(200, "{\"status\":\"pending\"}".into())
-                } else {
-                    json(200, "{\"status\":\"approved\",\"token\":\"tok-1\"}".into())
+                if s.pair_owned_elsewhere {
+                    return json(409, "{\"error\":{\"code\":\"conflict\",\"message\":\"x\"}}".into());
+                }
+                let id = d.obj_str(d.root(), "device_id").unwrap();
+                json(200, format!("{{\"device_id\":{},\"name\":\"Peters HiBy R1\",\"device_type\":\"hiby-r1\",\"owner\":\"peter\",\"token\":\"tok-1\"}}", quote(&id)))
+            }
+            ("POST", "/v1/sync") => {
+                s.sync_posts.push(body.to_string());
+                if s.locked.as_ref().is_some_and(|l| body.contains(&quote(l))) {
+                    return json(409, "{\"error\":{\"code\":\"conflict\",\"message\":\"locked\"}}".into());
+                }
+                let version = s.playlists.as_ref().map_or("null".into(), |(v, _)| quote(v));
+                json(200, format!("{{\"resolved\":1,\"errors\":[],\"playlists_version\":{version}}}"))
+            }
+            ("GET", "/v1/providers") => json(
+                200,
+                r#"{"providers":[{"id":"p","type":"navidrome","name":"Home music","media_kinds":["music"],"locked":false,"last_error":null,"selected_playlists":0,"virtual_items":0},
+                {"id":"q","type":"audiobookshelf","name":"Books","media_kinds":["audiobook","podcast"],"locked":true,"last_error":null,"selected_playlists":0,"virtual_items":0}]}"#
+                    .into(),
+            ),
+            (m, r) if r.starts_with("/v1/providers/") => {
+                let parts: Vec<&str> = r.split('/').collect(); // "", v1, providers, id, what, sub
+                let (prov, what, sub) = (parts.get(3).copied().unwrap_or(""), parts.get(4).copied().unwrap_or(""), parts.get(5).copied());
+                if s.locked.as_deref() == Some(prov) || prov == "q" {
+                    return json(409, "{\"error\":{\"code\":\"conflict\",\"message\":\"locked\"}}".into());
+                }
+                let in_v = |s: &ProxyState, id: &str, j: &str| format!("{},\"in_virtual\":{}}}", &j[..j.len() - 1], s.virtual_ids.iter().any(|v| v == id));
+                match (m, what, sub) {
+                    ("GET", "playlists", None) => {
+                        let sel = |id: &str| s.selected.get(id).copied().unwrap_or(false);
+                        json(200, format!(
+                            "{{\"playlists\":[{{\"id\":\"col_1\",\"kind\":\"playlist\",\"name\":\"Road trip\",\"item_count\":40,\"selected\":{}}},{{\"id\":\"spl_1\",\"kind\":\"smart\",\"name\":\"Fresh\",\"item_count\":null,\"selected\":{}}}]}}",
+                            sel("col_1"),
+                            sel("spl_1")
+                        ))
+                    }
+                    ("PUT", "playlists", Some(pl)) => {
+                        let on = body.contains("true");
+                        s.selected.insert(pl.to_string(), on);
+                        json(200, format!("{{\"selected\":{on}}}"))
+                    }
+                    ("GET", "search", None) => {
+                        let q = query.split('&').find_map(|kv| kv.strip_prefix("q=")).unwrap_or("").to_lowercase();
+                        let hits: Vec<String> = s.items.iter().filter(|(_, i)| i.json.to_lowercase().contains(&q)).map(|(id, i)| in_v(&s, id, &i.json)).collect();
+                        json(200, format!("{{\"items\":[{}],\"collections\":[]}}", hits.join(",")))
+                    }
+                    ("GET", "virtual", None) => {
+                        let items: Vec<String> = s.virtual_ids.iter().filter_map(|id| s.items.get(id)).map(|i| i.json.clone()).collect();
+                        json(200, format!("{{\"items\":[{}],\"entries\":[]}}", items.join(",")))
+                    }
+                    ("PUT", "virtual", Some(id)) => {
+                        if !s.virtual_ids.iter().any(|v| v == id) {
+                            s.virtual_ids.push(id.to_string());
+                        }
+                        json(204, String::new())
+                    }
+                    ("DELETE", "virtual", Some(id)) => {
+                        let before = s.virtual_ids.len();
+                        s.virtual_ids.retain(|v| v != id);
+                        if before == s.virtual_ids.len() {
+                            return json(404, "{\"error\":{\"code\":\"not_found\",\"message\":\"x\"}}".into());
+                        }
+                        json(204, String::new())
+                    }
+                    _ => json(404, "{\"error\":{\"code\":\"not_found\",\"message\":\"x\"}}".into()),
                 }
             }
             ("GET", r) if r.starts_with("/v1/items/") => {
@@ -228,6 +321,10 @@ impl Transport for Proxy {
         }
         Ok(Reply { status: st, body: String::from_utf8(b).unwrap() })
     }
+    fn send(&self, method: &str, path: &str, body: Option<&str>) -> Result<Reply, NetError> {
+        let (st, _, b) = self.handle(method, path, "", body.unwrap_or(""));
+        Ok(Reply { status: st, body: String::from_utf8(b).unwrap() })
+    }
     fn download(&self, path: &str, from: u64, _: Option<&str>, sink: &mut dyn FnMut(&DlHead, &[u8]) -> bool) -> Result<DlHead, NetError> {
         let h = if from > 0 { format!("Range: bytes={from}-\r\n") } else { String::new() };
         let (st, hdr, body) = self.handle("GET", path, &h, "");
@@ -264,13 +361,22 @@ struct Env {
 impl Env {
     fn new(name: &str) -> Env {
         let root = tmpdir(name);
-        let layout = Layout { root: root.clone(), music: "Music".into(), audiobooks: "Audiobooks".into(), podcasts: "Podcast".into() };
+        let layout = Layout::new(&root.to_string_lossy());
         let core = Mutex::new(Core::new(Some(Dir(root.join(".local/sync"))), "t1"));
         Env { root, layout, core, dev: FakeDevice::new(true), cancel: AtomicBool::new(false), cfg: Settings { keep_free_bytes: 0, ..Settings::default() } }
     }
 
     fn run(&self, tr: &dyn Transport) -> (Result<(), RunError>, Summary) {
-        let eng = Engine { tr, p: &self.dev, core: &self.core, layout: &self.layout, cfg: &self.cfg, cancel: &self.cancel, report: &|_, _, _| {} };
+        self.run_with(tr, &self.cfg)
+    }
+
+    /// A provider's own sync button.
+    fn run_only(&self, tr: &dyn Transport, provider: &str) -> (Result<(), RunError>, Summary) {
+        self.run_with(tr, &Settings { only_provider: Some(provider.into()), ..self.cfg.clone() })
+    }
+
+    fn run_with(&self, tr: &dyn Transport, cfg: &Settings) -> (Result<(), RunError>, Summary) {
+        let eng = Engine { tr, p: &self.dev, core: &self.core, layout: &self.layout, cfg, cancel: &self.cancel, report: &|_, _, _| {} };
         let mut sum = Summary::default();
         let r = eng.run(&mut sum);
         (r, sum)
@@ -312,10 +418,10 @@ fn delta_applies_downloads_and_persists_cursor() {
     assert_eq!(r, Ok(()));
     assert_eq!((sum.added, sum.files), (3, 4));
     assert!(sum.changed.music && sum.changed.audiobooks && sum.changed.podcasts);
-    assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Song.mp3")).unwrap(), b"music-bytes");
-    assert_eq!(std::fs::read(env.p("Audiobooks/Au/Book/001 Book.mp3")).unwrap(), b"part-one");
-    assert_eq!(std::fs::read(env.p("Audiobooks/Au/Book/002 Book.mp3")).unwrap(), b"part-two!");
-    assert_eq!(std::fs::read(env.p("Podcast/Show/Ep 1.mp3")).unwrap(), b"pod");
+    assert_eq!(std::fs::read(env.p("Sync/Music/Art/Alb/01 Song [p-itm_t].mp3")).unwrap(), b"music-bytes");
+    assert_eq!(std::fs::read(env.p("Sync/Audiobooks/Au/Book/001 Book [p-itm_b-0].mp3")).unwrap(), b"part-one");
+    assert_eq!(std::fs::read(env.p("Sync/Audiobooks/Au/Book/002 Book [p-itm_b-1].mp3")).unwrap(), b"part-two!");
+    assert_eq!(std::fs::read(env.p("Sync/Podcasts/Show/Ep 1 [p-itm_p].mp3")).unwrap(), b"pod");
     assert_eq!(env.core.lock().unwrap().state.cursor, 3);
 
     // Restarted: cursor and files known; nothing again.
@@ -337,14 +443,14 @@ fn update_remove_and_playing_file_is_deferred() {
     assert_eq!(env.run(&px).0, Ok(()));
 
     // A new version of A; B gone; while A plays.
-    let a = env.p("Music/Art/Alb/01 A.mp3");
+    let a = env.p("Sync/Music/Art/Alb/01 A [p-itm_a].mp3");
     *env.dev.playing.lock().unwrap() = Some(a.to_string_lossy().into());
     track(&px, "itm_a", "A", b"one-v2");
     px.remove("itm_b");
     let (r, sum) = env.run(&px);
     assert_eq!(r, Ok(()));
     assert_eq!(sum.removed, 1);
-    assert!(!env.p("Music/Art/Alb/01 B.mp3").exists());
+    assert!(!env.p("Sync/Music/Art/Alb/01 B [p-itm_b].mp3").exists());
     assert_eq!(std::fs::read(&a).unwrap(), b"one", "the playing file is not replaced");
     assert_eq!(sum.deferred, 1);
 
@@ -363,8 +469,8 @@ fn update_remove_and_playing_file_is_deferred() {
     *env.dev.playing.lock().unwrap() = None;
     let _ = env.run(&px);
     assert!(!a.exists());
-    assert!(!env.p("Music/Art").exists(), "empty folders pruned");
-    assert!(env.p("Music").exists(), "the top folder stays");
+    assert!(!env.p("Sync/Music/Art").exists(), "empty folders pruned");
+    assert!(env.p("Sync/Music").exists(), "the top folder stays");
 }
 
 #[test]
@@ -390,8 +496,8 @@ fn paging_and_reset_reconcile() {
     let (r, sum) = env.run(&px);
     assert_eq!(r, Ok(()));
     assert_eq!(sum.removed, 1);
-    assert!(!env.p("Music/Art/Alb/01 T000.mp3").exists());
-    assert!(env.p("Music/Art/Alb/01 T001.mp3").exists());
+    assert!(!env.p("Sync/Music/Art/Alb/01 T000 [p-itm_000].mp3").exists());
+    assert!(env.p("Sync/Music/Art/Alb/01 T001 [p-itm_001].mp3").exists());
     assert_eq!(sum.files, 0, "known files are not fetched again");
 }
 
@@ -414,7 +520,7 @@ fn network_drop_keeps_cursor_and_resumes() {
     assert_eq!(r, Ok(()));
     assert_eq!(sum.files, 2);
     for i in 0..4 {
-        assert!(env.p(&format!("Music/Art/Alb/01 S{i}.mp3")).exists());
+        assert!(env.p(&format!("Sync/Music/Art/Alb/01 S{i} [p-itm_{i}].mp3")).exists());
     }
 }
 
@@ -425,8 +531,8 @@ fn events_upload_batched_and_idempotent() {
     track(&px, "itm_t", "Song", b"x");
     px.put("itm_b", "audiobook", "Book", "\"author\":\"Au\",", vec![vec![1; 4], vec![2; 4]], None);
     assert_eq!(env.run(&px).0, Ok(()));
-    let song = env.p("Music/Art/Alb/01 Song.mp3").to_string_lossy().into_owned();
-    let part2 = env.p("Audiobooks/Au/Book/002 Book.mp3").to_string_lossy().into_owned();
+    let song = env.p("Sync/Music/Art/Alb/01 Song [p-itm_t].mp3").to_string_lossy().into_owned();
+    let part2 = env.p("Sync/Audiobooks/Au/Book/002 Book [p-itm_b-1].mp3").to_string_lossy().into_owned();
     {
         let mut c = env.core.lock().unwrap();
         c.note_started(&song, 1000, 0);
@@ -531,56 +637,100 @@ fn deleted_on_player_is_reported_and_forgotten() {
     let px = Proxy::default();
     px.put("itm_b", "audiobook", "Book", "\"author\":\"Au\",", vec![vec![1; 3], vec![2; 3]], None);
     let _ = env.run(&px);
-    let p1 = env.p("Audiobooks/Au/Book/001 Book.mp3");
+    let p1 = env.p("Sync/Audiobooks/Au/Book/001 Book [p-itm_b-0].mp3");
     std::fs::remove_file(&p1).unwrap();
     env.core.lock().unwrap().note_deleted(&p1.to_string_lossy(), 77);
-    assert!(!env.p("Audiobooks/Au/Book/002 Book.mp3").exists(), "the whole item goes");
+    assert!(!env.p("Sync/Audiobooks/Au/Book/002 Book [p-itm_b-1].mp3").exists(), "the whole item goes");
     let c = env.core.lock().unwrap();
     assert!(c.state.items.is_empty());
     assert_eq!(c.events.pending().last().unwrap().kind, EventKind::RemovedLocally);
 }
 
 #[test]
-fn foreign_file_at_the_target_is_never_overwritten() {
+fn the_users_own_files_outside_the_sync_folder_are_never_touched() {
     let env = Env::new("foreign");
     std::fs::create_dir_all(env.p("Music/Art/Alb")).unwrap();
-    std::fs::write(env.p("Music/Art/Alb/01 Song.mp3"), b"the user's own, longer").unwrap();
+    std::fs::write(env.p("Music/Art/Alb/01 Song.mp3"), b"the user's own").unwrap();
+    std::fs::write(env.p("Music/Art/Alb/01 Copy.mp3"), b"synced").unwrap();
     let px = Proxy::default();
     track(&px, "itm_t", "Song", b"synced");
+    let (r, sum) = env.run(&px);
+    assert_eq!(r, Ok(()));
+    assert_eq!(sum.files, 1, "an equal file outside Sync is not taken over");
+    assert_eq!(std::fs::read(env.p("Sync/Music/Art/Alb/01 Song [p-itm_t].mp3")).unwrap(), b"synced");
+    px.remove("itm_t");
     assert_eq!(env.run(&px).0, Ok(()));
-    assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Song.mp3")).unwrap(), b"the user's own, longer");
-    assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Song (2).mp3")).unwrap(), b"synced");
+    assert!(!env.p("Sync/Music/Art").exists());
+    assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Song.mp3")).unwrap(), b"the user's own");
+    assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Copy.mp3")).unwrap(), b"synced");
 }
 
 #[test]
-fn a_file_of_the_same_size_is_not_taken_and_an_identical_one_is_never_deleted() {
-    let env = Env::new("adopt");
-    std::fs::create_dir_all(env.p("Music/Art/Alb")).unwrap();
-    // Same size, other bytes: the user's file, left alone.
-    std::fs::write(env.p("Music/Art/Alb/01 Same.mp3"), b"user").unwrap();
-    // The very bytes the proxy has: used as it is.
-    std::fs::write(env.p("Music/Art/Alb/01 Copy.mp3"), b"exact-bytes").unwrap();
+fn equal_titles_of_two_providers_do_not_collide_and_the_proxys_name_is_used() {
+    let env = Env::new("names");
     let px = Proxy::default();
-    track(&px, "itm_s", "Same", b"sync");
-    track(&px, "itm_c", "Copy", b"exact-bytes");
+    track(&px, "itm_1", "Same", b"from p");
+    px.put_in("q", "itm_2", "track", "Same", "\"artist\":\"Art\",\"album\":\"Alb\",\"track_no\":1,", vec![b"from q".to_vec()], None);
+    px.put("itm_f", "track", "Ignored", "\"artist\":\"Air\",\"album\":\"Moon Safari\",", vec![b"f".to_vec()], None);
+    px.set_file_name("itm_f", "01 La femme d'argent [p-itm_f].flac");
+    px.put("itm_g", "track", "G", "\"artist\":\"Air\",", vec![b"g".to_vec()], None);
+    px.set_file_name("itm_g", "Bad:Name?.ogg");
+    let (r, _) = env.run(&px);
+    assert_eq!(r, Ok(()));
+    assert_eq!(std::fs::read(env.p("Sync/Music/Art/Alb/01 Same [p-itm_1].mp3")).unwrap(), b"from p");
+    assert_eq!(std::fs::read(env.p("Sync/Music/Art/Alb/01 Same [q-itm_2].mp3")).unwrap(), b"from q");
+    assert_eq!(std::fs::read(env.p("Sync/Music/Air/Moon Safari/01 La femme d'argent [p-itm_f].flac")).unwrap(), b"f");
+    assert_eq!(std::fs::read(env.p("Sync/Music/Air/Bad-Name [p-itm_g].ogg")).unwrap(), b"g", "the tag is added, the name made safe");
+}
+
+#[test]
+fn files_of_the_old_layout_are_moved_not_fetched_again() {
+    let mut env = Env::new("migrate");
+    // What the sync before the Sync folder left: two of its files and one
+    // the user had (adopted).
+    for (f, b) in [("Music/Art/Alb/01 Keep.mp3", &b"keep-bytes"[..]), ("Music/Art/Alb/01 Gone.mp3", b"gone"), ("Music/Mine/01 Mine.mp3", b"mine")] {
+        std::fs::create_dir_all(env.p(f).parent().unwrap()).unwrap();
+        std::fs::write(env.p(f), b).unwrap();
+    }
+    let file = |p: &str, b: &[u8], adopted: bool| {
+        format!(
+            "{{\"index\":0,\"path\":{},\"size\":{},\"sha256\":\"{}\",\"duration_ms\":null,\"done\":true{}}}",
+            quote(&env.p(p).to_string_lossy()),
+            b.len(),
+            sha_hex(b),
+            if adopted { ",\"adopted\":true" } else { "" }
+        )
+    };
+    let old = format!(
+        r#"{{"version":1,"cursor":9,"reconcile":false,"deferred_deletes":[],"items":[
+        {{"id":"itm_k","kind":"track","title":"Keep","has_cover":false,"remote_progress":null,"meta":null,"files":[{}]}},
+        {{"id":"itm_g","kind":"track","title":"Gone","has_cover":false,"remote_progress":null,"meta":null,"files":[{}]}},
+        {{"id":"itm_m","kind":"track","title":"Mine","has_cover":false,"remote_progress":null,"meta":null,"files":[{}]}}]}}"#,
+        file("Music/Art/Alb/01 Keep.mp3", b"keep-bytes", false),
+        file("Music/Art/Alb/01 Gone.mp3", b"gone", false),
+        file("Music/Mine/01 Mine.mp3", b"mine", true)
+    );
+    std::fs::create_dir_all(env.root.join(".local/sync")).unwrap();
+    std::fs::write(env.root.join(".local/sync/state.json"), old).unwrap();
+    env.reload("m1");
+    assert_eq!(env.core.lock().unwrap().state.legacy.len(), 3);
+
+    let px = Proxy::default();
+    track(&px, "itm_k", "Keep", b"keep-bytes");
+    track(&px, "itm_m", "Mine", b"mine");
     let (r, sum) = env.run(&px);
     assert_eq!(r, Ok(()));
-    assert_eq!(sum.files, 1, "only the one that differed was fetched");
-    assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Same.mp3")).unwrap(), b"user");
-    assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Same (2).mp3")).unwrap(), b"sync");
-    assert!(env.core.lock().unwrap().state.items["itm_c"].files[0].adopted);
-
-    // A new version of the adopted file does not overwrite it.
-    track(&px, "itm_c", "Copy", b"exact-bytes-v2");
-    assert_eq!(env.run(&px).0, Ok(()));
-    assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Copy.mp3")).unwrap(), b"exact-bytes");
-    assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Copy (2).mp3")).unwrap(), b"exact-bytes-v2");
-
-    // Gone from the proxy: the synced copy goes, the user's file stays.
-    px.remove("itm_c");
-    assert_eq!(env.run(&px).0, Ok(()));
-    assert!(env.p("Music/Art/Alb/01 Copy.mp3").exists(), "an adopted file is only forgotten");
-    assert!(!env.p("Music/Art/Alb/01 Copy (2).mp3").exists());
+    assert_eq!((sum.migrated, sum.files), (1, 1), "Keep moved; Mine (the user's) fetched anew");
+    assert_eq!(px.0.lock().unwrap().downloads, 1);
+    assert_eq!(std::fs::read(env.p("Sync/Music/Art/Alb/01 Keep [p-itm_k].mp3")).unwrap(), b"keep-bytes");
+    assert!(!env.p("Music/Art/Alb/01 Gone.mp3").exists(), "not delivered again: deleted");
+    assert!(!env.p("Music/Art").exists(), "its emptied folders too");
+    assert_eq!(std::fs::read(env.p("Music/Mine/01 Mine.mp3")).unwrap(), b"mine", "an adopted file is only forgotten");
+    let c = env.core.lock().unwrap();
+    assert!(c.state.legacy.is_empty() && !c.state.reconcile);
+    drop(c);
+    env.reload("m2");
+    assert!(env.core.lock().unwrap().state.legacy.is_empty(), "written as version 2");
 }
 
 #[test]
@@ -589,7 +739,7 @@ fn a_file_retagged_to_the_same_size_is_fetched_again() {
     let px = Proxy::default();
     track(&px, "itm_r", "R", b"old tags");
     assert_eq!(env.run(&px).0, Ok(()));
-    let f = env.p("Music/Art/Alb/01 R.mp3");
+    let f = env.p("Sync/Music/Art/Alb/01 R [p-itm_r].mp3");
     assert_eq!(std::fs::read(&f).unwrap(), b"old tags");
 
     // Rewritten upstream: same size, and the proxy has no hash for it yet.
@@ -615,19 +765,19 @@ fn a_file_retagged_to_the_same_size_is_fetched_again() {
 }
 
 #[test]
-fn a_path_waiting_to_be_deleted_is_not_given_out_again() {
-    let env = Env::new("deferred-reuse");
+fn a_file_removed_while_playing_goes_once_it_stops() {
+    let env = Env::new("deferred");
     let px = Proxy::default();
     track(&px, "itm_a", "A", b"old");
     assert_eq!(env.run(&px).0, Ok(()));
-    let a = env.p("Music/Art/Alb/01 A.mp3");
+    let a = env.p("Sync/Music/Art/Alb/01 A [p-itm_a].mp3");
     *env.dev.playing.lock().unwrap() = Some(a.to_string_lossy().into());
     px.remove("itm_a");
     track(&px, "itm_a2", "A", b"new one");
     assert_eq!(env.run(&px).0, Ok(()));
     assert_eq!(std::fs::read(&a).unwrap(), b"old", "still playing");
-    let a2 = env.p("Music/Art/Alb/01 A (2).mp3");
-    assert_eq!(std::fs::read(&a2).unwrap(), b"new one");
+    let a2 = env.p("Sync/Music/Art/Alb/01 A [p-itm_a2].mp3");
+    assert_eq!(std::fs::read(&a2).unwrap(), b"new one", "a name of its own, no (2)");
 
     // Playback stops: the old file goes, the new one stays.
     *env.dev.playing.lock().unwrap() = None;
@@ -635,7 +785,6 @@ fn a_path_waiting_to_be_deleted_is_not_given_out_again() {
     assert!(!a.exists());
     assert_eq!(std::fs::read(&a2).unwrap(), b"new one");
 }
-
 #[test]
 fn an_interrupted_full_list_is_read_again_from_the_start() {
     let mut env = Env::new("reconcile-cut");
@@ -663,7 +812,7 @@ fn an_interrupted_full_list_is_read_again_from_the_start() {
     let (r, sum) = env.run(&px);
     assert_eq!(r, Ok(()));
     assert_eq!(sum.removed, 1);
-    assert!(!env.p("Music/Art/Alb/01 T204.mp3").exists());
+    assert!(!env.p("Sync/Music/Art/Alb/01 T204 [p-itm_204].mp3").exists());
     let c = env.core.lock().unwrap();
     assert!(!c.state.reconcile);
     assert_eq!(c.state.cursor, PAGE_LIMIT as i64 + 4, "the last page's cursor");
@@ -687,8 +836,8 @@ fn a_new_address_reads_the_full_list() {
     let (r, sum) = env.run(&other);
     assert_eq!(r, Ok(()));
     assert_eq!(sum.removed, 1);
-    assert!(!env.p("Music/Art/Alb/01 One.mp3").exists());
-    assert!(env.p("Music/Art/Alb/01 Two.mp3").exists());
+    assert!(!env.p("Sync/Music/Art/Alb/01 One [p-itm_1].mp3").exists());
+    assert!(env.p("Sync/Music/Art/Alb/01 Two [p-itm_2].mp3").exists());
 }
 
 #[test]
@@ -720,7 +869,7 @@ fn a_file_removed_over_usb_is_fetched_again() {
     let px = Proxy::default();
     track(&px, "itm_1", "One", b"one!");
     assert_eq!(env.run(&px).0, Ok(()));
-    let f = env.p("Music/Art/Alb/01 One.mp3");
+    let f = env.p("Sync/Music/Art/Alb/01 One [p-itm_1].mp3");
     std::fs::remove_file(&f).unwrap();
     let (r, sum) = env.run(&px);
     assert_eq!(r, Ok(()));
@@ -757,8 +906,8 @@ fn deleting_on_the_player_writes_the_state_once_quiet() {
     assert_eq!(env.run(&px).0, Ok(()));
     {
         let mut c = env.core.lock().unwrap();
-        c.note_deleted(&env.p("Music/Art/Alb/01 One.mp3").to_string_lossy(), 5);
-        c.note_deleted(&env.p("Music/Art/Alb/01 Two.mp3").to_string_lossy(), 6);
+        c.note_deleted(&env.p("Sync/Music/Art/Alb/01 One [p-itm_1].mp3").to_string_lossy(), 5);
+        c.note_deleted(&env.p("Sync/Music/Art/Alb/01 Two [p-itm_2].mp3").to_string_lossy(), 6);
         assert!(c.dirty);
         c.flush();
         assert!(!c.dirty);
@@ -768,25 +917,33 @@ fn deleting_on_the_player_writes_the_state_once_quiet() {
 }
 
 #[test]
-fn pairing_flow_polls_until_approved() {
+fn pairing_with_the_code_and_its_failures() {
+    use super::{pair_with_code, valid_code, Outcome};
+    assert!(valid_code("012345") && !valid_code("12345") && !valid_code("12345a") && !valid_code("1234567"));
     let px = Proxy::default();
-    let dev = FakeDevice::new(true);
-    let cancel = AtomicBool::new(false);
-    let mut shown = String::new();
-    let token = super::pairing_flow(&px, &dev, &cancel, "sonix-abc", "R1", &mut |c| shown = c.to_string());
-    assert_eq!(token, Ok("tok-1".to_string()));
-    assert_eq!(shown, "123456");
-    let s = px.0.lock().unwrap();
-    assert_eq!(s.pairing_polls, 3);
-    assert_eq!(s.auth_seen.last().map(String::as_str), Some("Bearer tok-1"), "the token used once ends the pairing");
+    assert_eq!(pair_with_code(&px, "111111", "sonix-abc"), Err(Outcome::PairingRejected), "wrong or expired: ask again");
+    let p = pair_with_code(&px, PAIR_CODE, "sonix-abc").unwrap();
+    assert_eq!((p.name.as_str(), p.owner.as_str(), p.token.as_str(), p.device_id.as_str()), ("Peters HiBy R1", "peter", "tok-1", "sonix-abc"));
+    {
+        let s = px.0.lock().unwrap();
+        assert_eq!(s.pair_bodies.last().unwrap(), &format!(r#"{{"code":"{PAIR_CODE}","device_id":"sonix-abc","model":"HiBy R1","client_version":"{}"}}"#, super::CLIENT_VERSION));
+        assert!(s.auth_seen.is_empty(), "no token before pairing");
+    }
+    px.0.lock().unwrap().pair_owned_elsewhere = true;
+    assert_eq!(pair_with_code(&px, PAIR_CODE, "sonix-abc"), Err(Outcome::PairingConflict), "another user's device");
+    for _ in 0..2 {
+        assert_eq!(pair_with_code(&px, "000000", "sonix-abc"), Err(Outcome::PairingRejected));
+    }
+    assert_eq!(pair_with_code(&px, PAIR_CODE, "sonix-abc"), Err(Outcome::PairingWait), "too many wrong codes: wait");
+    assert_eq!(Outcome::PairingWait.key(), "sync_result_pairing_wait");
 }
-
 #[test]
 fn schedule_rules() {
     let cfg = super::Config {
         enabled: true,
         url: "http://x".into(),
         device_name: "n".into(),
+        owner: "o".into(),
         token: "t".into(),
         schedule: true,
         schedule_minute: 23 * 60,
@@ -794,7 +951,6 @@ fn schedule_rules() {
         min_battery: 30,
         budget_mb: 0,
         verify_hash: true,
-        music_folder: "Music".into(),
     };
     let now = 1_700_000_000_000;
     assert!(super::schedule_due(&cfg, Some(23 * 60 + 5), now, 0, true, Some(10)));
@@ -837,9 +993,9 @@ fn playlists_stored_with_version_and_resolved_to_card_files() {
     assert_eq!((p.name.as_str(), p.smart, p.left_out), ("Road trip", false, 1), "the item not on the device is left out");
     let titles: Vec<_> = p.entries.iter().map(|e| e.title.as_str()).collect();
     assert_eq!(titles, ["Beta", "Book", "Alpha"], "the proxy's order");
-    assert_eq!(p.entries[0].files, [env.p("Music/Art/Alb/01 Beta.mp3").to_string_lossy()]);
+    assert_eq!(p.entries[0].files, [env.p("Sync/Music/Art/Alb/01 Beta [p-itm_b].mp3").to_string_lossy()]);
     assert_eq!(p.entries[1].files.len(), 2, "every part of a book, in order");
-    assert!(p.entries[1].files[1].ends_with("002 Book.mp3"));
+    assert!(p.entries[1].files[1].ends_with("002 Book [p-itm_book-1].mp3"));
 
     // The same version: not fetched again; a new one is.
     let _ = env.run(&px);
@@ -908,8 +1064,8 @@ fn smart_playlists_follow_what_was_heard_offline() {
     assert_eq!(got[2].2, s(&["One", "Two"]), "loved is not known on the player: the proxy decided");
 
     // Offline: Two is played, Book B heard to the end.
-    let two = env.p("Music/Art/Alb/01 Two.mp3").to_string_lossy().into_owned();
-    let book_b = env.p("Audiobooks/Au/Book B/Book B.mp3").to_string_lossy().into_owned();
+    let two = env.p("Sync/Music/Art/Alb/01 Two [p-itm_2].mp3").to_string_lossy().into_owned();
+    let book_b = env.p("Sync/Audiobooks/Au/Book B/Book B [p-itm_b2].mp3").to_string_lossy().into_owned();
     {
         let mut c = env.core.lock().unwrap();
         c.note_counted(&two, NOW - 1000);
@@ -954,6 +1110,117 @@ fn a_broken_definition_keeps_the_proxys_list() {
     assert_eq!(env.run(&px).0, Ok(()));
     let r = env.core.lock().unwrap().resolved_playlists(NOW);
     assert_eq!((r[0].smart, r[0].reevaluated, r[0].entries.len()), (true, false, 1));
+}
+
+#[test]
+fn smart_lists_are_evaluated_again_on_every_open_and_virtual_lists_come_along() {
+    let env = Env::new("smart-lastplayed");
+    let px = Proxy::default();
+    track(&px, "itm_1", "One", b"1");
+    track(&px, "itm_2", "Two", b"2");
+    px.set_playlists(
+        "v1",
+        &[
+            // The rule as protocol.md writes it.
+            ("sub_r", "smart", "Not today", &["itm_1", "itm_2"], Some(r#"{"all":[{"field":"lastplayed","operator":"notInTheLast","value":1}]}"#)),
+            ("", "virtual", "Single items", &["itm_2"], None),
+        ],
+    );
+    assert_eq!(env.run(&px).0, Ok(()));
+    let s = |v: &[&str]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+    assert_eq!(names(&env, NOW), [("Not today".to_string(), true, s(&["One", "Two"])), ("Single items".to_string(), false, s(&["Two"]))]);
+    assert_eq!(env.core.lock().unwrap().playlists.playlists[1].subscription_id, "virtual:nd");
+
+    // Played offline: out at once, on the next open.
+    let one = env.p("Sync/Music/Art/Alb/01 One [p-itm_1].mp3").to_string_lossy().into_owned();
+    env.core.lock().unwrap().note_counted(&one, NOW - 1000);
+    assert_eq!(names(&env, NOW)[0].2, s(&["Two"]));
+    // A day later it is back.
+    assert_eq!(names(&env, NOW + super::smart::DAY_MS)[0].2, s(&["One", "Two"]));
+}
+
+#[test]
+fn a_providers_sync_fetches_only_its_files_but_applies_every_removal() {
+    let env = Env::new("provider-sync");
+    let px = Proxy::default();
+    track(&px, "itm_p1", "P1", b"p1");
+    px.put_in("q", "itm_q1", "audiobook", "Q1", "\"author\":\"Au\",", vec![b"q1".to_vec()], None);
+    assert_eq!(env.run(&px).0, Ok(()));
+    assert_eq!(px.0.lock().unwrap().sync_posts.last().map(String::as_str), Some("{}"), "all providers");
+    let p1 = env.p("Sync/Music/Art/Alb/01 P1 [p-itm_p1].mp3");
+    assert!(p1.exists() && env.p("Sync/Audiobooks/Au/Q1/Q1 [q-itm_q1].mp3").exists());
+    assert_eq!(env.core.lock().unwrap().state.items["itm_q1"].provider_id, "q");
+
+    // New items of both, and one of p goes; q's button is pressed.
+    track(&px, "itm_p2", "P2", b"p2");
+    px.put_in("q", "itm_q2", "audiobook", "Q2", "\"author\":\"Au\",", vec![b"q2".to_vec()], None);
+    px.remove("itm_p1");
+    let (r, sum) = env.run_only(&px, "q");
+    assert_eq!(r, Ok(()));
+    assert_eq!(px.0.lock().unwrap().sync_posts.last().map(String::as_str), Some(r#"{"provider_id":"q"}"#));
+    assert_eq!(sum.files, 1);
+    assert!(env.p("Sync/Audiobooks/Au/Q2/Q2 [q-itm_q2].mp3").exists());
+    let p2 = env.p("Sync/Music/Art/Alb/01 P2 [p-itm_p2].mp3");
+    assert!(!p2.exists(), "p's file waits for p's or the global sync");
+    assert!(!p1.exists(), "removals apply whatever the provider");
+    assert_eq!(env.core.lock().unwrap().state.items.len(), 3, "p2 is known, only not fetched");
+
+    // The global sync brings the rest.
+    let (r, sum) = env.run(&px);
+    assert_eq!((r, sum.files), (Ok(()), 1));
+    assert!(p2.exists());
+
+    // A locked provider: the run goes on, the user is told.
+    px.0.lock().unwrap().locked = Some("q".into());
+    let (r, sum) = env.run_only(&px, "q");
+    assert_eq!(r, Ok(()));
+    assert!(sum.provider_locked);
+}
+
+#[test]
+fn the_content_view_changes_the_server_first_then_syncs_the_provider() {
+    use super::remote::ApiError;
+    use super::{browse, run_job, Job};
+    let px = Proxy::default();
+    track(&px, "itm_1", "Two Tribes", b"x");
+    track(&px, "itm_2", "Relax", b"y");
+    let synced = std::cell::RefCell::new(Vec::<String>::new());
+    let sync = |p: &str| synced.borrow_mut().push(p.to_string());
+
+    run_job(&px, &Job::Providers, &sync).unwrap();
+    let b = browse();
+    assert!(b.providers_loaded);
+    assert_eq!(b.providers.iter().map(|p| (p.name.as_str(), p.locked)).collect::<Vec<_>>(), [("Home music", false), ("Books", true)]);
+
+    // The usable provider's lists came along; the locked one has none.
+    assert!(!b.playlists.contains_key("q"));
+    run_job(&px, &Job::Open("p".into()), &sync).unwrap();
+    assert_eq!(browse().playlists["p"].iter().map(|p| (p.name.as_str(), p.smart, p.selected)).collect::<Vec<_>>(), [("Road trip", false, false), ("Fresh", true, false)]);
+
+    // The checkbox: the server first, then the provider's sync.
+    run_job(&px, &Job::Select("p".into(), "col_1".into(), true), &sync).unwrap();
+    assert_eq!(px.0.lock().unwrap().selected.get("col_1"), Some(&true));
+    assert!(browse().playlists["p"][0].selected);
+    assert_eq!(browse().providers[0].selected_playlists, 1);
+    assert_eq!(*synced.borrow(), ["p"]);
+
+    // "Search new media", then into the virtual list and out again.
+    run_job(&px, &Job::Search("p".into(), "tribes".into()), &sync).unwrap();
+    let b = browse();
+    assert_eq!((b.hits.len(), b.hits[0].title.as_str(), b.hits[0].in_virtual), (1, "Two Tribes", false));
+    run_job(&px, &Job::Virtual("p".into(), "itm_1".into(), true), &sync).unwrap();
+    let b = browse();
+    assert!(b.hits[0].in_virtual);
+    assert_eq!(b.virtual_items["p"].iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["itm_1"]);
+    assert_eq!(px.0.lock().unwrap().virtual_ids, ["itm_1"]);
+    run_job(&px, &Job::Virtual("p".into(), "itm_1".into(), false), &sync).unwrap();
+    assert!(browse().virtual_items["p"].is_empty() && !browse().hits[0].in_virtual);
+    assert_eq!(synced.borrow().len(), 3);
+
+    // A locked provider says so; nothing is synced for it.
+    assert_eq!(run_job(&px, &Job::Open("q".into()), &sync), Err(ApiError::Locked));
+    assert_eq!(run_job(&px, &Job::Select("q".into(), "col_1".into(), true), &sync), Err(ApiError::Locked));
+    assert_eq!(synced.borrow().len(), 3);
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,12 +1288,17 @@ fn end_to_end_over_http() {
     assert_eq!(r, Ok(()));
     assert_eq!((sum.added, sum.files, sum.events_sent), (2, 3, 1));
     assert_eq!(names(&env, NOW), [("Über \"HTTP\"".to_string(), true, vec!["Song".to_string()])]);
-    assert_eq!(std::fs::read(env.p("Music/Art/Alb/01 Song.mp3")).unwrap().len(), 100_000);
-    assert_eq!(std::fs::read(env.p("Audiobooks/Au/Book/002 Book.mp3")).unwrap(), vec![2; 7000]);
+    assert_eq!(std::fs::read(env.p("Sync/Music/Art/Alb/01 Song [p-itm_t].mp3")).unwrap().len(), 100_000);
+    assert_eq!(std::fs::read(env.p("Sync/Audiobooks/Au/Book/002 Book [p-itm_b-1].mp3")).unwrap(), vec![2; 7000]);
     assert!(px.0.lock().unwrap().auth_seen.iter().all(|a| a == "Bearer tok"));
+    // PUT and DELETE of the content view over the wire.
+    assert_eq!(super::remote::set_virtual(&tr, "p", "itm_t", true), Ok(()));
+    assert_eq!(px.0.lock().unwrap().virtual_ids, ["itm_t"]);
+    assert_eq!(super::remote::set_virtual(&tr, "p", "itm_t", false), Ok(()));
+    assert!(super::remote::set_selected(&tr, "p", "spl_1", true).unwrap());
 
     // A partial left from before resumes with a Range request over HTTP.
-    let fin = env.p("Music/Art/Alb/01 Next.mp3");
+    let fin = env.p("Sync/Music/Art/Alb/01 Next [p-itm_n].mp3");
     track(&px, "itm_n", "Next", &(0..50_000u32).map(|i| i as u8).collect::<Vec<_>>());
     std::fs::write(super::download::part_path(&fin), (0..20_000u32).map(|i| i as u8).collect::<Vec<_>>()).unwrap();
     let (r, sum) = env.run(&tr);

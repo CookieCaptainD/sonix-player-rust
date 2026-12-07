@@ -1151,6 +1151,11 @@ fn scan_thread(scan: Scan) {
     }
     let root = scan.root.clone();
     scan_directory(&scan, &root, 0);
+    // The media sync's books live in a folder of their own beside it.
+    if let Some(synced) = sync_folder_of(&root).filter(|d| std::path::Path::new(d).is_dir()) {
+        crate::log_info!("audiobooks: scanning {synced}");
+        scan_directory(&Scan { root: synced.clone() }, &synced, 0);
+    }
     {
         let mut s = st();
         s.exec("COMMIT");
@@ -1167,7 +1172,13 @@ fn scan_thread(scan: Scan) {
     SCAN_RUNNING.store(false, SeqCst);
 }
 
-/// `root` is the Audiobooks folder.
+/// `<card>/Sync/Audiobooks` for `<card>/Audiobooks`.
+pub fn sync_folder_of(root: &str) -> Option<String> {
+    let (card, _) = root.trim_end_matches('/').rsplit_once('/')?;
+    Some(format!("{card}/{}/{}", super::library::scan::SYNC_FOLDER, super::library::scan::SYNC_NOT_MUSIC[0]))
+}
+
+/// `root` is the Audiobooks folder; the Sync folder's books come along.
 pub fn scan_start(root: &str) -> bool {
     if st().db.is_none() || root.is_empty() || SCAN_RUNNING.swap(true, SeqCst) {
         return false;

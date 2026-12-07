@@ -48,6 +48,11 @@ pub trait Transport {
     /// The body goes to `sink` (with the response head, so the ETag can be
     /// kept before the link may drop) only on a 200 or 206.
     fn download(&self, path: &str, from: u64, if_range: Option<&str>, sink: &mut dyn FnMut(&DlHead, &[u8]) -> bool) -> Result<DlHead, NetError>;
+    /// PUT / DELETE of the content view; a body only when given.
+    fn send(&self, method: &str, path: &str, body: Option<&str>) -> Result<Reply, NetError> {
+        let _ = (method, path, body);
+        Err(NetError::Network)
+    }
 }
 
 /// "bytes 100-199/1000" -> 1000.
@@ -96,6 +101,10 @@ impl Transport for HttpTransport {
 
     fn post(&self, path: &str, body: &str) -> Result<Reply, NetError> {
         self.call(path, "POST", "", Some(body))
+    }
+
+    fn send(&self, method: &str, path: &str, body: Option<&str>) -> Result<Reply, NetError> {
+        self.call(path, method, "", body)
     }
 
     fn download(&self, path: &str, from: u64, if_range: Option<&str>, sink: &mut dyn FnMut(&DlHead, &[u8]) -> bool) -> Result<DlHead, NetError> {

@@ -44,6 +44,13 @@ pub fn root() -> String {
     crate::device::sd_root().map(|sd| format!("{sd}/{FOLDER}")).unwrap_or_default()
 }
 
+/// The media sync's episodes: `<card>/Sync/Podcasts`, one folder per show.
+pub fn sync_root() -> String {
+    let s = crate::library::library::scan::SYNC_FOLDER;
+    let p = crate::library::library::scan::SYNC_NOT_MUSIC[1];
+    crate::device::sd_root().map(|sd| format!("{sd}/{s}/{p}")).unwrap_or_default()
+}
+
 /// The same mapping as podcastcache's.
 fn extension_for(mime: &str) -> &'static str {
     if mime.is_empty() {

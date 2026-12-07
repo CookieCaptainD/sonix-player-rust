@@ -6,7 +6,7 @@
 //!
 //! BTreeMap, not HashMap: RandomState pulls getrandom, which glibc 2.22 lacks.
 
-use super::model::{self, opt_num, opt_quote, quote, Kind, Meta, PlaylistKind, PlaylistSet, Progress};
+use super::model::{self, opt_num, opt_quote, quote, Kind, Meta, PlaylistSet, Progress};
 use crate::core::json::{Doc, TokId, Type};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -106,7 +106,7 @@ pub fn playlists_to_json(p: &PlaylistSet) -> String {
             format!(
                 "\n{{\"subscription_id\":{},\"kind\":\"{}\",\"name\":{},\"provider_id\":{},\"source_id\":{},\"item_ids\":[{}],\"definition\":{}}}",
                 quote(&pl.subscription_id),
-                if pl.kind == PlaylistKind::Smart { "smart" } else { "playlist" },
+                pl.kind.as_str(),
                 quote(&pl.name),
                 quote(&pl.provider_id),
                 quote(&pl.source_id),
@@ -139,6 +139,8 @@ pub struct LocalFile {
 pub struct Record {
     pub id: String,
     pub kind: Kind,
+    /// Which provider it comes from: a provider's sync fetches only its own.
+    pub provider_id: String,
     pub title: String,
     pub has_cover: bool,
     pub files: Vec<LocalFile>,
@@ -175,7 +177,16 @@ pub struct State {
     /// address): the cursor stays at 0 until it is through, so an
     /// interrupted run starts the list again instead of losing it.
     pub reconcile: bool,
+    /// Items of a state written before the `Sync` folder (version 1): files
+    /// in the card's own Music / Audiobooks / Podcast folders. A file the
+    /// proxy still delivers is moved into the Sync folder instead of being
+    /// fetched again; what is left once the full list is through is deleted
+    /// (never an adopted file: that one was the user's).
+    pub legacy: BTreeMap<String, Record>,
 }
+
+/// state.json's layout: 2 = everything below `<card>/Sync`, tagged names.
+pub const STATE_VERSION: i64 = 2;
 
 impl State {
     /// item id, file index of a path.
@@ -195,51 +206,18 @@ impl State {
     }
 
     pub fn to_json(&self) -> String {
-        let mut s = format!("{{\"version\":1,\"cursor\":{},\"reconcile\":{},\"deferred_deletes\":[", self.cursor, self.reconcile);
+        let mut s = format!("{{\"version\":{STATE_VERSION},\"cursor\":{},\"reconcile\":{},\"deferred_deletes\":[", self.cursor, self.reconcile);
         s.push_str(&self.deferred_deletes.iter().map(|p| quote(p)).collect::<Vec<_>>().join(","));
         s.push_str("],\"items\":[");
-        let mut first = true;
-        for r in self.items.values() {
-            if !first {
-                s.push(',');
-            }
-            first = false;
-            s.push_str(&format!(
-                "\n{{\"id\":{},\"kind\":\"{}\",\"title\":{},\"has_cover\":{},\"remote_progress\":{},\"meta\":{},\"files\":[",
-                quote(&r.id),
-                r.kind.as_str(),
-                quote(&r.title),
-                r.has_cover,
-                r.remote_progress.map_or("null".into(), |p| format!(
-                    "{{\"position_ms\":{},\"finished\":{},\"updated_at_ms\":{}}}",
-                    p.position_ms, p.finished, p.updated_at_ms
-                )),
-                r.meta.as_ref().map_or("null".into(), meta_to_json)
-            ));
-            s.push_str(
-                &r.files
-                    .iter()
-                    .map(|f| {
-                        format!(
-                            "{{\"index\":{},\"path\":{},\"size\":{},\"sha256\":{},\"duration_ms\":{},\"done\":{}{}}}",
-                            f.index,
-                            quote(&f.path),
-                            opt_num(f.size),
-                            opt_quote(&f.sha256),
-                            opt_num(f.duration_ms),
-                            f.done,
-                            if f.adopted { ",\"adopted\":true" } else { "" }
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
-            s.push_str("]}");
-        }
+        s.push_str(&self.items.values().map(record_to_json).collect::<Vec<_>>().join(","));
+        s.push_str("],\"legacy\":[");
+        s.push_str(&self.legacy.values().map(record_to_json).collect::<Vec<_>>().join(","));
         s.push_str("]}\n");
         s
     }
 
+    /// A state of the layout before the Sync folder becomes legacy: its
+    /// items are read again from the proxy (full list from cursor 0).
     pub fn from_json(text: &str) -> Option<State> {
         let d = Doc::parse(text)?;
         let r = d.root();
@@ -247,12 +225,49 @@ impl State {
         if let Some(a) = d.get(r, "deferred_deletes") {
             st.deferred_deletes = d.items(a).filter_map(|t| d.str(t)).collect();
         }
-        for it in d.get(r, "items").map(|a| d.items(a).collect::<Vec<_>>()).unwrap_or_default() {
-            let Some(rec) = record_from(&d, it) else { continue };
-            st.items.insert(rec.id.clone(), rec);
+        let records = |key: &str| -> BTreeMap<String, Record> {
+            d.get(r, key).map(|a| d.items(a).filter_map(|it| record_from(&d, it)).map(|rec| (rec.id.clone(), rec)).collect()).unwrap_or_default()
+        };
+        st.items = records("items");
+        st.legacy = records("legacy");
+        if d.obj_int(r, "version", 1) < STATE_VERSION {
+            st.legacy.append(&mut st.items);
+            st.cursor = 0;
+            st.reconcile = true;
         }
         Some(st)
     }
+}
+
+fn record_to_json(r: &Record) -> String {
+    let files: Vec<String> = r
+        .files
+        .iter()
+        .map(|f| {
+            format!(
+                "{{\"index\":{},\"path\":{},\"size\":{},\"sha256\":{},\"duration_ms\":{},\"done\":{}{}}}",
+                f.index,
+                quote(&f.path),
+                opt_num(f.size),
+                opt_quote(&f.sha256),
+                opt_num(f.duration_ms),
+                f.done,
+                if f.adopted { ",\"adopted\":true" } else { "" }
+            )
+        })
+        .collect();
+    format!(
+        "\n{{\"id\":{},\"kind\":\"{}\",\"provider_id\":{},\"title\":{},\"has_cover\":{},\"remote_progress\":{},\"meta\":{},\"files\":[{}]}}",
+        quote(&r.id),
+        r.kind.as_str(),
+        quote(&r.provider_id),
+        quote(&r.title),
+        r.has_cover,
+        r.remote_progress
+            .map_or("null".into(), |p| format!("{{\"position_ms\":{},\"finished\":{},\"updated_at_ms\":{}}}", p.position_ms, p.finished, p.updated_at_ms)),
+        r.meta.as_ref().map_or("null".into(), meta_to_json),
+        files.join(",")
+    )
 }
 
 fn num(d: &Doc, o: TokId, k: &str) -> Option<i64> {
@@ -286,6 +301,7 @@ fn record_from(d: &Doc, it: TokId) -> Option<Record> {
     Some(Record {
         id: d.obj_str(it, "id")?,
         kind: Kind::parse(&d.obj_str(it, "kind")?)?,
+        provider_id: d.obj_str(it, "provider_id").unwrap_or_default(),
         title: d.obj_str(it, "title").unwrap_or_default(),
         has_cover: d.obj_bool(it, "has_cover", false),
         files,
@@ -399,6 +415,7 @@ pub fn playlists_from_json(text: &str) -> Option<PlaylistSet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::model::PlaylistKind;
 
     #[test]
     fn state_round_trip() {
@@ -408,6 +425,7 @@ mod tests {
             Record {
                 id: "itm_1".into(),
                 kind: Kind::Audiobook,
+                provider_id: "p1".into(),
                 title: "Bü\nch".into(),
                 has_cover: true,
                 files: vec![LocalFile { index: 0, path: "/c/x.m4b".into(), size: Some(5), sha256: None, duration_ms: Some(1000), done: true, adopted: true }],
@@ -417,7 +435,11 @@ mod tests {
         );
         s.items.insert(
             "itm_2".into(),
-            Record { id: "itm_2".into(), kind: Kind::Track, title: "Old".into(), has_cover: false, files: vec![], remote_progress: None, meta: None },
+            Record { id: "itm_2".into(), kind: Kind::Track, provider_id: String::new(), title: "Old".into(), has_cover: false, files: vec![], remote_progress: None, meta: None },
+        );
+        s.legacy.insert(
+            "itm_9".into(),
+            Record { id: "itm_9".into(), kind: Kind::Track, provider_id: String::new(), title: "L".into(), has_cover: false, files: vec![], remote_progress: None, meta: None },
         );
         let back = State::from_json(&s.to_json()).unwrap();
         assert_eq!(back, s);
@@ -434,6 +456,21 @@ mod tests {
         assert_eq!(stats_from_json(&stats_to_json(&st)), st);
         assert_eq!(st["itm_1"].play_count(4), 6);
         assert_eq!(st["itm_1"].play_count(9), 9, "the proxy caught up: no double count");
+    }
+
+    #[test]
+    fn a_state_of_the_old_layout_becomes_legacy() {
+        let old = r#"{"version":1,"cursor":42,"reconcile":false,"deferred_deletes":["/c/x.mp3"],"items":[
+            {"id":"itm_1","kind":"track","title":"A","has_cover":false,"remote_progress":null,"meta":null,
+             "files":[{"index":0,"path":"/c/Music/A/01 A.mp3","size":3,"sha256":"ab","duration_ms":null,"done":true}]}]}"#;
+        let s = State::from_json(old).unwrap();
+        assert!(s.items.is_empty());
+        assert_eq!(s.legacy["itm_1"].files[0].path, "/c/Music/A/01 A.mp3");
+        assert_eq!((s.cursor, s.reconcile), (0, true), "the full list decides what stays");
+        assert_eq!(s.deferred_deletes, vec!["/c/x.mp3".to_string()]);
+        // Written again it is version 2 and stays legacy.
+        let again = State::from_json(&s.to_json()).unwrap();
+        assert_eq!(again, s);
     }
 
     #[test]
@@ -457,6 +494,15 @@ mod tests {
                     provider_id: "nd".into(),
                     source_id: "col_1".into(),
                     item_ids: vec![],
+                    definition: None,
+                },
+                model::RemotePlaylist {
+                    subscription_id: "virtual:p3".into(),
+                    kind: PlaylistKind::Virtual,
+                    name: "Single items".into(),
+                    provider_id: "p3".into(),
+                    source_id: String::new(),
+                    item_ids: vec!["itm_c".into()],
                     definition: None,
                 },
             ],

@@ -235,10 +235,22 @@ pub fn shows(max: usize) -> Vec<Show> {
     if max == 0 || root.is_empty() {
         return Vec::new();
     }
-    let heard = heard_read(&root);
-    let Ok(rd) = fs::read_dir(&root) else { return Vec::new() };
     let mut out = Vec::new();
     let mut loose = Show { folder: root.clone(), ..Default::default() };
+    // The card's own Podcast folder, then the media sync's shows.
+    for (n, dir) in [root.clone(), podcastdl::sync_root()].into_iter().enumerate() {
+        let heard = heard_read(&dir);
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        shows_in(rd, &dir, n == 0, &heard, &mut out, &mut loose, max);
+    }
+    if loose.episodes > 0 && out.len() < max {
+        out.push(loose);
+    }
+    out.sort_by(show_cmp);
+    out
+}
+
+fn shows_in(rd: fs::ReadDir, root: &str, own: bool, heard: &[EpisodeState], out: &mut Vec<Show>, loose: &mut Show, max: usize) {
     for de in rd.flatten() {
         if out.len() >= max {
             break;
@@ -250,23 +262,20 @@ pub fn shows(max: usize) -> Vec<Show> {
         let path = format!("{root}/{name}");
         let kind = de.file_type().ok();
         if is_episode_name(&name) && entry_is(kind.clone(), &path, false) {
-            count_file(&path, &mut loose, &heard);
+            if own {
+                count_file(&path, loose, heard);
+            }
             continue;
         }
         if !entry_is(kind, &path, true) {
             continue;
         }
         let mut show = Show { name, folder: path.clone(), ..Default::default() };
-        count_folder(&path, &mut show, &heard);
+        count_folder(&path, &mut show, heard);
         if show.episodes > 0 {
             out.push(show);
         }
     }
-    if loose.episodes > 0 && out.len() < max {
-        out.push(loose);
-    }
-    out.sort_by(show_cmp);
-    out
 }
 
 /// The name a show is listed under: its folder's, or "Other episodes".

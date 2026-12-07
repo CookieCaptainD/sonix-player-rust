@@ -670,6 +670,11 @@ const CUE_STATE_VERSION: i32 = 1;
 const RETAG_SLICE: i64 = 64;
 /// audiobookdb's folder at the root of the card.
 pub const AUDIOBOOKS_FOLDER: &str = "Audiobooks";
+/// The media sync's folder at the root of the card: always walked (its Music
+/// part), whatever folders were chosen.
+pub const SYNC_FOLDER: &str = "Sync";
+/// Below the Sync folder: the books and episodes, indexed by their own pages.
+pub const SYNC_NOT_MUSIC: [&str; 2] = ["Audiobooks", "Podcasts"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -773,14 +778,31 @@ impl Run {
 
     /// The audiobooks and downloaded podcasts have indexes of their own.
     fn walked_at_root(&self, name: &str) -> bool {
-        !name.eq_ignore_ascii_case(AUDIOBOOKS_FOLDER) && !name.eq_ignore_ascii_case(crate::streaming::podcastdl::FOLDER) && (self.folders.is_empty() || self.chosen(name))
+        !name.eq_ignore_ascii_case(AUDIOBOOKS_FOLDER)
+            && !name.eq_ignore_ascii_case(crate::streaming::podcastdl::FOLDER)
+            && (self.folders.is_empty() || self.chosen(name) || name.eq_ignore_ascii_case(SYNC_FOLDER))
+    }
+
+    /// Whether the folder `name` in `parent` (`depth` below the root) is walked.
+    fn walks(&self, depth: i32, parent: &str, name: &str) -> bool {
+        match depth {
+            0 => self.walked_at_root(name),
+            1 => !(SYNC_NOT_MUSIC.iter().any(|n| n.eq_ignore_ascii_case(name)) && is_sync_folder(&self.root, parent)),
+            _ => true,
+        }
     }
 
     /// Whether a track's path lies in what the walk covered.
     fn in_walked_folders(&self, path: &str) -> bool {
         let Some(rest) = path.strip_prefix(self.root.as_str()).and_then(|r| r.strip_prefix('/')) else { return false };
-        self.folders.is_empty() || self.folders.iter().any(|f| rest.len() > f.len() && rest.as_bytes()[f.len()] == b'/' && rest[..f.len()].eq_ignore_ascii_case(f))
+        let under = |f: &str| rest.len() > f.len() && rest.as_bytes()[f.len()] == b'/' && rest[..f.len()].eq_ignore_ascii_case(f);
+        self.folders.is_empty() || self.folders.iter().any(|f| under(f)) || under(SYNC_FOLDER)
     }
+}
+
+/// `<root>/Sync`, in any letter case (FAT).
+fn is_sync_folder(root: &str, path: &str) -> bool {
+    path.strip_prefix(root).and_then(|r| r.strip_prefix('/')).is_some_and(|r| r.eq_ignore_ascii_case(SYNC_FOLDER))
 }
 
 fn is_junk(name: &str) -> bool {
@@ -973,7 +995,7 @@ fn collect_subdirs(run: &Run, path: &str, depth: i32, skip: usize) -> (Vec<Strin
         if child.len() >= PATH_MAX {
             continue;
         }
-        if !classify(&e, &child).0 || (depth == 0 && !run.walked_at_root(&name)) {
+        if !classify(&e, &child).0 || !run.walks(depth, path, &name) {
             continue;
         }
         seen += 1;
@@ -1026,7 +1048,7 @@ fn scan_directory(run: &mut Run, path: &str, depth: i32) {
         let (is_dir, is_file) = classify(&e, &child);
         if is_dir {
             sig.add(&name, true);
-            if depth == 0 && !run.walked_at_root(&name) {
+            if !run.walks(depth, path, &name) {
                 continue;
             }
             if !more {
@@ -1534,7 +1556,7 @@ fn update_folder(run: &Run, path: &str, depth: i32, w: &mut Walk) {
                     dirs_listed = false;
                 }
             }
-            if depth == 0 && !run.walked_at_root(&name) {
+            if !run.walks(depth, path, &name) {
                 continue;
             }
             if !more {

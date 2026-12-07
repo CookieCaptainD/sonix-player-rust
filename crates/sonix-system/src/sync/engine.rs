@@ -89,72 +89,129 @@ impl Core {
     }
 }
 
-/// Where synced files go on the card.
+/// Where synced files go on the card: everything below `<card>/Sync`, kept
+/// apart from the user's own files, the only place the sync deletes from
+/// (besides what an older version of it put elsewhere, see
+/// [`State::legacy`]).
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub root: PathBuf,
-    pub music: String,
-    pub audiobooks: String,
-    pub podcasts: String,
+    /// `<card>/Sync`.
+    pub sync: PathBuf,
+}
+
+/// Below the card's root.
+pub const SYNC_FOLDER: &str = crate::library::library::scan::SYNC_FOLDER;
+pub const MUSIC_DIR: &str = "Music";
+pub const AUDIOBOOKS_DIR: &str = "Audiobooks";
+pub const PODCASTS_DIR: &str = "Podcasts";
+
+/// `[<provider_id>-<file_id>]`: `file_id` is the item id, with `-<index>`
+/// for an item of several files.
+pub fn file_tag(item: &Item, index: u32) -> String {
+    let file_id = if item.files.len() > 1 { format!("{}-{index}", item.id) } else { item.id.clone() };
+    let tag: String = if item.provider_id.is_empty() { file_id } else { format!("{}-{file_id}", item.provider_id) };
+    // The tag goes into a file name as it is: nothing a card cannot hold.
+    let tag: String = tag.chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '_' } else { c }).collect();
+    format!("[{tag}]")
+}
+
+/// The name on the card of file `f` of `item`: the proxy's `file_name` when
+/// it sent one, else number and title; the tag always before the extension.
+pub fn file_name(item: &Item, f: &model::RemoteFile) -> String {
+    let tag = file_tag(item, f.index);
+    let good_ext = |s: &str| {
+        let s = s.trim_start_matches('.').to_ascii_lowercase();
+        (!s.is_empty() && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(s)
+    };
+    let suffix_ext = f.suffix.as_deref().and_then(good_ext);
+    let (base, ext) = match f.file_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+            let (stem, ext) = match name.rsplit_once('.') {
+                Some((s, e)) if good_ext(e).is_some() => (s, good_ext(e)),
+                _ => (name, None),
+            };
+            (stem.replace(&tag, "").trim().to_string(), ext.or(suffix_ext))
+        }
+        None => {
+            let n = item.files.len();
+            let num = match (item.kind, item.disc_no, item.track_no) {
+                _ if n > 1 => format!("{:03} ", f.index + 1),
+                (Kind::Track, Some(d), Some(t)) if d > 1 => format!("{d}-{t:02} "),
+                (Kind::Track, _, Some(t)) => format!("{t:02} "),
+                _ => String::new(),
+            };
+            (format!("{num}{}", item.title), suffix_ext)
+        }
+    };
+    let base = safe_name(&base, &item.id);
+    format!("{base} {tag}.{}", ext.unwrap_or_else(|| "mp3".into()))
 }
 
 impl Layout {
-    pub fn new(root: &str, music: &str) -> Layout {
-        Layout {
-            root: PathBuf::from(root),
-            music: music.to_string(),
-            audiobooks: crate::library::audiobookdb::FOLDER.to_string(),
-            podcasts: crate::streaming::podcastdl::FOLDER.to_string(),
-        }
+    pub fn new(root: &str) -> Layout {
+        let root = PathBuf::from(root);
+        Layout { sync: root.join(SYNC_FOLDER), root }
     }
 
     pub fn top(&self, kind: Kind) -> PathBuf {
-        self.root.join(match kind {
-            Kind::Track => &self.music,
-            Kind::Audiobook => &self.audiobooks,
-            Kind::PodcastEpisode => &self.podcasts,
+        self.sync.join(match kind {
+            Kind::Track => MUSIC_DIR,
+            Kind::Audiobook => AUDIOBOOKS_DIR,
+            Kind::PodcastEpisode => PODCASTS_DIR,
         })
     }
 
-    /// The wished-for path of each file of `item` (made unique later).
+    /// Where each file of `item` goes: Sync/Music/<artist>/<album>/,
+    /// Sync/Audiobooks/<author>/<title>/, Sync/Podcasts/<show>/. The tag
+    /// in the name makes it unique: no "(2)", nothing of the user's is taken.
     pub fn paths(&self, item: &Item) -> Vec<PathBuf> {
-        let n = item.files.len();
-        let title = safe_name(&item.title, &item.id);
-        let ext = |f: &model::RemoteFile| f.suffix.as_deref().map(|s| s.trim_start_matches('.').to_ascii_lowercase()).filter(|s| !s.is_empty() && s.len() <= 5).unwrap_or_else(|| "mp3".into());
-        item.files
-            .iter()
-            .enumerate()
-            .map(|(i, f)| match item.kind {
-                Kind::Track => {
-                    let artist = safe_name(item.album_artist.as_deref().or(item.artist.as_deref()).unwrap_or(""), "Unknown artist");
-                    let mut dir = self.top(Kind::Track).join(artist);
-                    if let Some(album) = &item.album {
-                        dir = dir.join(safe_name(album, "Unknown album"));
-                    }
-                    let num = match (item.disc_no, item.track_no) {
-                        (Some(d), Some(t)) if d > 1 => format!("{d}-{t:02} "),
-                        (_, Some(t)) => format!("{t:02} "),
-                        _ => String::new(),
-                    };
-                    let part = if n > 1 { format!(" ({})", i + 1) } else { String::new() };
-                    dir.join(format!("{num}{title}{part}.{}", ext(f)))
+        let dir = match item.kind {
+            Kind::Track => {
+                let artist = safe_name(item.album_artist.as_deref().or(item.artist.as_deref()).unwrap_or(""), "Unknown artist");
+                let dir = self.top(Kind::Track).join(artist);
+                match &item.album {
+                    Some(album) => dir.join(safe_name(album, "Unknown album")),
+                    None => dir,
                 }
-                Kind::Audiobook => {
-                    let author = safe_name(item.author.as_deref().or(item.artist.as_deref()).unwrap_or(""), "Unknown author");
-                    let dir = self.top(Kind::Audiobook).join(author).join(&title);
-                    if n > 1 {
-                        dir.join(format!("{:03} {title}.{}", i + 1, ext(f)))
-                    } else {
-                        dir.join(format!("{title}.{}", ext(f)))
-                    }
-                }
-                Kind::PodcastEpisode => {
-                    let show = safe_name(item.album.as_deref().unwrap_or(""), "Podcast");
-                    let part = if n > 1 { format!(" ({})", i + 1) } else { String::new() };
-                    self.top(Kind::PodcastEpisode).join(show).join(format!("{title}{part}.{}", ext(f)))
-                }
-            })
-            .collect()
+            }
+            Kind::Audiobook => {
+                let author = safe_name(item.author.as_deref().or(item.artist.as_deref()).unwrap_or(""), "Unknown author");
+                self.top(Kind::Audiobook).join(author).join(safe_name(&item.title, &item.id))
+            }
+            Kind::PodcastEpisode => self.top(Kind::PodcastEpisode).join(safe_name(item.album.as_deref().unwrap_or(""), "Podcast")),
+        };
+        item.files.iter().map(|f| dir.join(file_name(item, f))).collect()
+    }
+
+    /// Where emptied folders stop being removed: the kind's folder below
+    /// Sync, or for a file of the old layout the card's top folder it is in.
+    pub fn prune_stop(&self, path: &Path) -> PathBuf {
+        let Ok(rest) = path.strip_prefix(&self.root) else { return path.parent().unwrap_or(path).to_path_buf() };
+        let mut parts = rest.components();
+        let Some(first) = parts.next() else { return self.root.clone() };
+        let top = self.root.join(first);
+        if top == self.sync {
+            if let Some(second) = parts.next() {
+                return top.join(second);
+            }
+        }
+        top
+    }
+
+    /// Which index a removed file concerns.
+    pub fn changed_for_path(&self, path: &Path) -> Changed {
+        let stop = self.prune_stop(path);
+        let name = stop.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let is = |a: &str| name.eq_ignore_ascii_case(a);
+        if is(AUDIOBOOKS_DIR) {
+            Layout::changed_for(Kind::Audiobook)
+        } else if is(PODCASTS_DIR) || is(crate::streaming::podcastdl::FOLDER) {
+            Layout::changed_for(Kind::PodcastEpisode)
+        } else {
+            Layout::changed_for(Kind::Track)
+        }
     }
 
     fn changed_for(kind: Kind) -> Changed {
@@ -170,11 +227,14 @@ pub struct Settings {
     pub keep_free_bytes: u64,
     /// Below this, not charging: stop.
     pub critical_battery: i32,
+    /// A provider's own sync button: only its files are fetched (removals
+    /// of every provider still apply).
+    pub only_provider: Option<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { verify_hash: true, budget_bytes: None, keep_free_bytes: 200 * 1024 * 1024, critical_battery: 15 }
+        Settings { verify_hash: true, budget_bytes: None, keep_free_bytes: 200 * 1024 * 1024, critical_battery: 15, only_provider: None }
     }
 }
 
@@ -193,6 +253,12 @@ pub struct Summary {
     pub changed: Changed,
     /// New playlists from the proxy.
     pub playlists_changed: bool,
+    /// Files of the old layout moved into the Sync folder.
+    pub migrated: u32,
+    /// What `POST /v1/sync` could not resolve (provider unreachable...).
+    pub resolve_errors: u32,
+    /// The provider is locked on the proxy until its owner signs in (409).
+    pub provider_locked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,9 +363,10 @@ impl Engine<'_> {
     pub fn run(&self, sum: &mut Summary) -> Result<(), RunError> {
         self.lock().flush();
         self.upload_events(sum)?;
+        let hint = self.request_sync(sum)?;
         let server_budget = self.server_budget()?;
         self.deferred_deletes(sum);
-        let version = self.changes(sum)?;
+        let version = self.changes(sum)?.or(hint);
         self.playlists(version.as_deref(), sum)?;
         self.apply_progress();
         self.downloads(sum, server_budget)?;
@@ -344,6 +411,36 @@ impl Engine<'_> {
         }
     }
 
+    /// `POST /v1/sync`: the proxy resolves the selection (all, or the one
+    /// provider) now. Its playlists version, if it sent one. A proxy
+    /// without the call (404), a locked provider (409) or a failure upstream
+    /// does not end the run: the delta still brings what is there.
+    pub fn request_sync(&self, sum: &mut Summary) -> Result<Option<String>, RunError> {
+        self.check_stop()?;
+        let body = super::remote::sync_body(self.cfg.only_provider.as_deref());
+        let r = self.tr.post("/v1/sync", &body).map_err(net)?;
+        match r.status {
+            401 => Err(RunError::Unauthorized),
+            409 => {
+                crate::log_info!("sync: the provider is locked on the proxy");
+                sum.provider_locked = true;
+                Ok(None)
+            }
+            _ if r.ok() => {
+                let reply = model::parse_sync_reply(&r.body).unwrap_or_default();
+                for e in &reply.errors {
+                    crate::log_info!("sync: the proxy could not resolve: {e}");
+                }
+                sum.resolve_errors += reply.errors.len() as u32;
+                Ok(reply.playlists_version)
+            }
+            s => {
+                crate::log_info!("sync: POST /v1/sync answered {s}");
+                Ok(None)
+            }
+        }
+    }
+
     fn server_budget(&self) -> Result<Option<u64>, RunError> {
         match self.tr.get("/v1/device", "") {
             Ok(r) if r.status == 401 => Err(RunError::Unauthorized),
@@ -364,13 +461,12 @@ impl Engine<'_> {
                 keep.push(path);
                 continue;
             }
-            remove_quiet(Path::new(&path));
-            if let Some(kind) = [Kind::Track, Kind::Audiobook, Kind::PodcastEpisode].into_iter().find(|k| Path::new(&path).starts_with(self.layout.top(*k))) {
-                if let Some(d) = Path::new(&path).parent() {
-                    prune_dirs(d, &self.layout.top(kind));
-                }
-                sum.changed.merge(Layout::changed_for(kind));
+            let p = Path::new(&path);
+            remove_quiet(p);
+            if let Some(d) = p.parent() {
+                prune_dirs(d, &self.layout.prune_stop(p));
             }
+            sum.changed.merge(self.layout.changed_for_path(p));
         }
         c.state.deferred_deletes = keep;
         if c.state.deferred_deletes.len() != before {
@@ -487,6 +583,7 @@ impl Engine<'_> {
             }
             c.state.cursor = last_cursor;
             c.state.reconcile = false;
+            self.drop_legacy(&mut c, playing.as_deref(), sum);
             c.rebuild_index();
             c.save_state();
         }
@@ -510,11 +607,74 @@ impl Engine<'_> {
             sum.deferred += 1;
             return;
         }
-        remove_quiet(Path::new(path));
-        if let Some(d) = Path::new(path).parent() {
-            prune_dirs(d, &self.layout.top(kind));
+        let p = Path::new(path);
+        remove_quiet(p);
+        if let Some(d) = p.parent() {
+            prune_dirs(d, &self.layout.prune_stop(p));
         }
         sum.changed.merge(Layout::changed_for(kind));
+    }
+
+    /// The full list is through: what the old layout left and the proxy did
+    /// not deliver again goes (an adopted file is only forgotten).
+    fn drop_legacy(&self, c: &mut Core, playing: Option<&str>, sum: &mut Summary) {
+        let legacy = std::mem::take(&mut c.state.legacy);
+        if legacy.is_empty() {
+            return;
+        }
+        let mut n = 0;
+        for rec in legacy.into_values() {
+            for f in rec.files.iter().filter(|f| !f.adopted) {
+                self.delete_or_defer(c, &f.path, rec.kind, playing, sum);
+                n += 1;
+            }
+            if !c.state.items.contains_key(&rec.id) {
+                c.progress.remove(&rec.id);
+                c.stats.remove(&rec.id);
+            }
+        }
+        crate::log_info!("sync: {n} files of the old layout removed");
+    }
+
+    /// A file of the old layout with the bytes `f` wants is moved to `to`
+    /// instead of being fetched again. True when it was.
+    fn migrate_legacy(&self, c: &mut Core, item_id: &str, f: &model::RemoteFile, to: &Path, playing: Option<&str>) -> bool {
+        let Some(rec) = c.state.legacy.get_mut(item_id) else { return false };
+        let Some(pos) = rec.files.iter().position(|o| {
+            o.index == f.index
+                && o.done
+                && !o.adopted
+                && playing != Some(o.path.as_str())
+                && matches!((o.size, f.size), (Some(a), Some(b)) if a == b)
+                && !matches!((&o.sha256, &f.sha256), (Some(a), Some(b)) if a != b)
+        }) else {
+            return false;
+        };
+        let from = PathBuf::from(&rec.files[pos].path);
+        if !std::fs::metadata(&from).is_ok_and(|m| m.is_file() && Some(m.len()) == f.size) {
+            return false;
+        }
+        if let Some(d) = to.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if std::fs::rename(&from, to).is_err() {
+            return false;
+        }
+        rec.files.remove(pos);
+        if rec.files.is_empty() {
+            c.state.legacy.remove(item_id);
+        }
+        if let Some(d) = from.parent() {
+            // A cover the old layout fetched moves along when nothing else is left.
+            let cover = d.join("cover.jpg");
+            if let (true, Some(td)) = (cover.exists(), to.parent()) {
+                if !td.join("cover.jpg").exists() && std::fs::read_dir(d).is_ok_and(|rd| rd.flatten().all(|e| e.file_name().eq_ignore_ascii_case("cover.jpg"))) {
+                    let _ = std::fs::rename(&cover, td.join("cover.jpg"));
+                }
+            }
+            prune_dirs(d, &self.layout.prune_stop(&from));
+        }
+        true
     }
 
     fn remove_item(&self, c: &mut Core, id: &str, playing: Option<&str>, sum: &mut Summary) {
@@ -527,42 +687,19 @@ impl Engine<'_> {
         sum.removed += 1;
     }
 
-    /// A free name: ours already, or on the card and not ours, is taken. A
-    /// file with exactly the expected bytes there already (size and SHA-256:
-    /// a lost state, or the user's own copy) is adopted: used, never deleted.
-    fn unique(&self, c: &Core, wanted: &Path, size: Option<u64>, sha256: Option<&str>, claimed: &[String]) -> (String, bool) {
-        let stem = wanted.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let ext = wanted.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        let mut cand = wanted.to_path_buf();
-        for n in 2..1000 {
-            let s = cand.to_string_lossy().into_owned();
-            if !c.state.path_taken(&s) && !claimed.iter().any(|p| p.eq_ignore_ascii_case(&s)) {
-                match std::fs::metadata(&cand) {
-                    Err(_) => return (s, false),
-                    Ok(m) if m.is_file() && size.is_some_and(|z| z == m.len()) && sha256.is_some_and(|h| download::same_hash(&cand, h)) => return (s, true),
-                    Ok(_) => {}
-                }
-            }
-            cand = wanted.with_file_name(format!("{stem} ({n}){ext}"));
-        }
-        (cand.to_string_lossy().into_owned(), false)
-    }
-
     fn upsert(&self, c: &mut Core, item: &Item, playing: Option<&str>, sum: &mut Summary) {
         let wanted = self.layout.paths(item);
         let mut drop_paths: Vec<String> = Vec::new();
         let existing = c.state.items.get(&item.id).cloned();
         let mut files: Vec<LocalFile> = Vec::new();
-        let mut claimed: Vec<String> = Vec::new();
         for (f, want) in item.files.iter().zip(&wanted) {
             let old = existing.as_ref().and_then(|r| r.files.iter().find(|o| o.index == f.index));
             // A hash the proxy no longer knows: the file was rewritten upstream (e.g.
             // retagged to the same size) and its new bytes are not fetched yet.
             let differs = |o: &LocalFile| o.size != f.size || matches!((&o.sha256, &f.sha256), (Some(a), Some(b)) if a != b) || (o.sha256.is_some() && f.sha256.is_none());
             match old {
-                // An adopted file is not written over: a new version gets a
-                // name of its own and the old file stays as it was.
-                Some(o) if !(o.adopted && differs(o)) => {
+                // Its name stays, even when the title changed upstream.
+                Some(o) if !o.adopted => {
                     let differs = differs(o);
                     files.push(LocalFile {
                         index: f.index,
@@ -571,13 +708,17 @@ impl Engine<'_> {
                         sha256: f.sha256.clone().or_else(|| if differs { None } else { o.sha256.clone() }),
                         duration_ms: f.duration_ms,
                         done: o.done && !differs,
-                        adopted: o.adopted,
+                        adopted: false,
                     });
                 }
                 _ => {
-                    let (path, adopt) = self.unique(c, want, f.size, f.sha256.as_deref(), &claimed);
-                    claimed.push(path.clone());
-                    files.push(LocalFile { index: f.index, path, size: f.size, sha256: f.sha256.clone(), duration_ms: f.duration_ms, done: adopt, adopted: adopt });
+                    let moved = self.migrate_legacy(c, &item.id, f, want, playing);
+                    if moved {
+                        sum.migrated += 1;
+                        sum.changed.merge(Layout::changed_for(item.kind));
+                    }
+                    let path = want.to_string_lossy().into_owned();
+                    files.push(LocalFile { index: f.index, path, size: f.size, sha256: f.sha256.clone(), duration_ms: f.duration_ms, done: moved, adopted: false });
                 }
             }
         }
@@ -611,7 +752,16 @@ impl Engine<'_> {
         }
         c.state.items.insert(
             item.id.clone(),
-            Record { id: item.id.clone(), kind: item.kind, title: item.title.clone(), has_cover: item.has_cover, files, remote_progress, meta: Some(item.meta.clone()) },
+            Record {
+                id: item.id.clone(),
+                kind: item.kind,
+                provider_id: item.provider_id.clone(),
+                title: item.title.clone(),
+                has_cover: item.has_cover,
+                files,
+                remote_progress,
+                meta: Some(item.meta.clone()),
+            },
         );
     }
 
@@ -692,7 +842,13 @@ impl Engine<'_> {
         let mut last_save = std::time::Instant::now();
         let queue: Vec<(String, usize)> = {
             let c = self.lock();
-            c.state.items.values().flat_map(|r| r.files.iter().enumerate().filter(|(_, f)| !f.done).map(|(i, _)| (r.id.clone(), i))).collect()
+            let only = self.cfg.only_provider.as_deref();
+            c.state
+                .items
+                .values()
+                .filter(|r| only.is_none_or(|p| r.provider_id == p))
+                .flat_map(|r| r.files.iter().enumerate().filter(|(_, f)| !f.done).map(|(i, _)| (r.id.clone(), i)))
+                .collect()
         };
         let total = queue.len() as u32;
         let budget = match (self.cfg.budget_bytes, server_budget) {

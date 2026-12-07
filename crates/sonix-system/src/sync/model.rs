@@ -38,6 +38,9 @@ pub struct RemoteFile {
     pub content_type: Option<String>,
     pub duration_ms: Option<i64>,
     pub sha256: Option<String>,
+    /// The proxy's suggestion for the name on the card, with the
+    /// `[<provider_id>-<file_id>]` tag before the extension.
+    pub file_name: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,6 +54,8 @@ pub struct Progress {
 pub struct Item {
     pub id: String,
     pub kind: Kind,
+    /// The provider (a Navidrome or Audiobookshelf account) it comes from.
+    pub provider_id: String,
     pub title: String,
     pub artist: Option<String>,
     pub album: Option<String>,
@@ -91,11 +96,25 @@ pub struct Meta {
 pub enum PlaylistKind {
     Playlist,
     Smart,
+    /// The single items chosen on the device, one list per provider.
+    Virtual,
+}
+
+impl PlaylistKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlaylistKind::Playlist => "playlist",
+            PlaylistKind::Smart => "smart",
+            PlaylistKind::Virtual => "virtual",
+        }
+    }
 }
 
 /// One entry of `GET /v1/playlists`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemotePlaylist {
+    /// The subscription; a virtual list has none and is keyed
+    /// "virtual:<provider_id>" instead.
     pub subscription_id: String,
     pub kind: PlaylistKind,
     pub name: String,
@@ -138,19 +157,15 @@ pub struct Changes {
     pub playlists_version: Option<String>,
 }
 
+/// `POST /v1/pair` answered 200.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PairingStarted {
-    pub pairing_code: String,
-    pub pairing_secret: String,
-    pub poll_interval_secs: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PairingState {
-    Pending,
-    Approved,
-    Rejected,
-    Revoked,
+pub struct Paired {
+    pub device_id: String,
+    /// The name given in the web UI ("Peters HiBy R1").
+    pub name: String,
+    pub device_type: String,
+    pub owner: String,
+    pub token: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -176,6 +191,7 @@ fn parse_file(d: &Doc, t: TokId) -> Option<RemoteFile> {
         content_type: opt_str(d, t, "content_type"),
         duration_ms: opt_int(d, t, "duration_ms"),
         sha256: opt_str(d, t, "sha256").map(|s| s.to_ascii_lowercase()),
+        file_name: opt_str(d, t, "file_name"),
     })
 }
 
@@ -215,6 +231,7 @@ pub fn parse_item_tok(d: &Doc, t: TokId) -> Option<Item> {
     Some(Item {
         id: opt_str(d, t, "id")?,
         kind: Kind::parse(&d.obj_str(t, "kind")?)?,
+        provider_id: d.obj_str(t, "provider_id").unwrap_or_default(),
         title: d.obj_str(t, "title").unwrap_or_default(),
         artist: opt_str(d, t, "artist"),
         album: opt_str(d, t, "album"),
@@ -263,14 +280,21 @@ pub fn parse_playlist_tok(d: &Doc, p: TokId) -> Option<RemotePlaylist> {
     let kind = match d.obj_str(p, "kind")?.as_str() {
         "playlist" => PlaylistKind::Playlist,
         "smart" => PlaylistKind::Smart,
+        "virtual" => PlaylistKind::Virtual,
         _ => return None, // a kind this player does not know
     };
     let definition = d.get(p, "definition").filter(|&t| d.ty(t) == Some(Type::Object)).and_then(|t| d.raw_json(t)).map(str::to_string);
+    let provider_id = d.obj_str(p, "provider_id").unwrap_or_default();
+    let subscription_id = match opt_str(d, p, "subscription_id") {
+        Some(s) => s,
+        None if kind == PlaylistKind::Virtual => format!("virtual:{provider_id}"),
+        None => return None,
+    };
     Some(RemotePlaylist {
-        subscription_id: opt_str(d, p, "subscription_id")?,
+        subscription_id,
         kind,
         name: d.obj_str(p, "name").unwrap_or_default(),
-        provider_id: d.obj_str(p, "provider_id").unwrap_or_default(),
+        provider_id,
         source_id: d.obj_str(p, "source_id").unwrap_or_default(),
         item_ids: d.get(p, "item_ids").map(|a| d.items(a).filter_map(|t| d.str(t)).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
         definition,
@@ -285,28 +309,17 @@ pub fn parse_playlists(text: &str) -> Option<PlaylistSet> {
     Some(PlaylistSet { version: d.obj_str(r, "version").unwrap_or_default(), playlists: d.items(list).filter_map(|p| parse_playlist_tok(&d, p)).collect() })
 }
 
-pub fn parse_pairing_started(text: &str) -> Option<PairingStarted> {
+/// `POST /v1/pair`'s answer; None without a token.
+pub fn parse_paired(text: &str) -> Option<Paired> {
     let d = Doc::parse(text)?;
     let r = d.root();
-    Some(PairingStarted {
-        pairing_code: d.obj_str(r, "pairing_code")?,
-        pairing_secret: d.obj_str(r, "pairing_secret")?,
-        poll_interval_secs: d.obj_int(r, "poll_interval_secs", 5).clamp(1, 60) as u32,
+    Some(Paired {
+        device_id: d.obj_str(r, "device_id").unwrap_or_default(),
+        name: d.obj_str(r, "name").unwrap_or_default(),
+        device_type: d.obj_str(r, "device_type").unwrap_or_default(),
+        owner: d.obj_str(r, "owner").unwrap_or_default(),
+        token: opt_str(&d, r, "token")?,
     })
-}
-
-/// (state, token when approved).
-pub fn parse_pairing_status(text: &str) -> Option<(PairingState, Option<String>)> {
-    let d = Doc::parse(text)?;
-    let r = d.root();
-    let state = match d.obj_str(r, "status")?.as_str() {
-        "pending" => PairingState::Pending,
-        "approved" => PairingState::Approved,
-        "rejected" => PairingState::Rejected,
-        "revoked" => PairingState::Revoked,
-        _ => return None,
-    };
-    Some((state, opt_str(&d, r, "token")))
 }
 
 pub fn parse_ingest(text: &str) -> Option<IngestResult> {
@@ -327,6 +340,27 @@ pub fn parse_ingest(text: &str) -> Option<IngestResult> {
         }
     }
     Some(out)
+}
+
+/// `POST /v1/sync`: what the proxy resolved now.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncReply {
+    pub resolved: i64,
+    pub errors: Vec<String>,
+    pub playlists_version: Option<String>,
+}
+
+pub fn parse_sync_reply(text: &str) -> Option<SyncReply> {
+    let d = Doc::parse(text)?;
+    let r = d.root();
+    if d.ty(r) != Some(Type::Object) {
+        return None;
+    }
+    Some(SyncReply {
+        resolved: d.obj_int(r, "resolved", 0),
+        errors: d.get(r, "errors").map(|a| d.items(a).filter_map(|t| d.str(t)).collect()).unwrap_or_default(),
+        playlists_version: opt_str(&d, r, "playlists_version"),
+    })
 }
 
 /// `GET /v1/device`: the server-side storage budget, None for unlimited.
@@ -372,13 +406,8 @@ pub fn opt_num<T: std::fmt::Display>(v: Option<T>) -> String {
     v.map_or_else(|| "null".to_string(), |v| v.to_string())
 }
 
-pub fn pairing_request(device_id: &str, name: &str, client_version: &str) -> String {
-    format!(
-        "{{\"device_id\":{},\"name\":{},\"model\":\"HiBy R1\",\"client_version\":{}}}",
-        quote(device_id),
-        quote(name),
-        quote(client_version)
-    )
+pub fn pair_request(code: &str, device_id: &str, client_version: &str) -> String {
+    format!("{{\"code\":{},\"device_id\":{},\"model\":\"HiBy R1\",\"client_version\":{}}}", quote(code), quote(device_id), quote(client_version))
 }
 
 #[cfg(test)]
@@ -431,9 +460,10 @@ mod tests {
 
     #[test]
     fn pairing_and_ingest() {
-        let p = parse_pairing_started(r#"{"device_id":"d","status":"pending","pairing_code":"610249","pairing_secret":"s","poll_interval_secs":5}"#).unwrap();
-        assert_eq!(p.pairing_code, "610249");
-        assert_eq!(parse_pairing_status(r#"{"status":"approved","token":"t1"}"#), Some((PairingState::Approved, Some("t1".into()))));
+        let p = parse_paired(r#"{"device_id":"d","name":"Peters R1","device_type":"hiby-r1","owner":"peter","token":"t1","x":1}"#).unwrap();
+        assert_eq!((p.name.as_str(), p.owner.as_str(), p.token.as_str()), ("Peters R1", "peter", "t1"));
+        assert!(parse_paired(r#"{"name":"x"}"#).is_none());
+        assert_eq!(pair_request("610249", "sonix-1", "0.1"), r#"{"code":"610249","device_id":"sonix-1","model":"HiBy R1","client_version":"0.1"}"#);
         let r = parse_ingest(r#"{"accepted":["a"],"duplicates":["b"],"rejected":[{"event_id":"c","reason":"x"}]}"#).unwrap();
         assert_eq!(r.done, vec!["a", "b", "c"]);
         assert_eq!(r.rejected, 1);
