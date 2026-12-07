@@ -33,6 +33,15 @@ cp -f "$built" "$dist/sonix_player_debug"
 "$cross-strip" -o "$dist/sonix_player" "$built"
 bash <(tr -d '\r' < "$here/tools/check-abi.sh") "$dist/sonix_player_debug" "$cross-readelf"
 
+# The language files belong with the binary: a new feature's texts are only in
+# this repository's copies. Laid out as on the device, so the tree under
+# dist/usr copies straight onto / (or into the firmware package).
+lang="$dist/usr/resource/sonix/language"
+rm -rf "$lang"
+mkdir -p "$lang"
+cp -f "$here"/assets/language/*.ini "$lang/"
+echo "language files: $(ls "$lang" | wc -l) in $lang"
+
 echo "needs: $("$cross-readelf" -d "$dist/sonix_player" | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p' | tr '\n' ' ')"
 "$cross-readelf" -h "$dist/sonix_player" | grep -E 'Flags|Machine'
 ls -l "$dist/sonix_player" "$dist/sonix_player_debug"

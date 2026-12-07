@@ -27,7 +27,11 @@ It installs or checks what is missing, asking before it installs anything
 4. FreeType, ogg/opus/opusfile, wavpack and LVGL (`tools/build-deps.sh`)
 5. `sonix_player` (`tools/build-r1.sh`: cargo, strip, glibc 2.22 ABI check)
 
-The result is `dist/sonix_player` (stripped) and `dist/sonix_player_debug`.
+The result is `dist/sonix_player` (stripped) and `dist/sonix_player_debug`,
+plus the language files in `dist/usr/resource/sonix/language/`, laid out as on
+the device. Install them together with the binary: texts of new features exist
+only in this repository's `assets/language/`. A text a language file lacks is
+shown in English (built into the binary), never as its bare tag.
 
 The first run downloads about 400 MB and takes a long time, most of it the
 toolchain. Each step is skipped when its result is there, so later runs only

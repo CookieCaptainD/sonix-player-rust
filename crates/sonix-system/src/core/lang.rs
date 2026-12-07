@@ -1,8 +1,12 @@
 //! Port of `src/system/core/lang.c`: the interface in more than one language.
 //!
 //! One flat UTF-8 INI per language in `<SONIX_RESOURCE_DIR>/language`, split
-//! at the FIRST '=' (`tag = translation`). The keys are tags from the source;
-//! a missing translation shows the tag, deliberately ugly.
+//! at the FIRST '=' (`tag = translation`). The keys are tags from the source.
+//! A tag the chosen language does not have yet is shown in English, from a
+//! copy of `assets/language/English.ini` built into the binary: the files on
+//! the card can be older than the binary (they ship apart from it), and a
+//! new feature's texts would otherwise show as bare tags. Only a tag missing
+//! from English too shows as itself, deliberately ugly.
 //!
 //! The re-labelling of what is already on screen walks LVGL's object tree and
 //! belongs to the GUI port: here it is a hook ([`set_relabel_hook`]) that is
@@ -27,6 +31,15 @@ pub const FIRST_BOOT: &str = "English";
 const FALLBACK: &str = "Italiano";
 const MAX_ENTRIES: usize = 2048;
 const MAX_LISTED: usize = 16;
+
+/// The English texts of this build, for tags the loaded file lacks.
+static BUILTIN_ENGLISH: &str = include_str!("../../../../assets/language/English.ini");
+
+/// [`BUILTIN_ENGLISH`], parsed on first use.
+pub fn builtin_english() -> &'static Table {
+    static T: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
+    T.get_or_init(|| Table::parse(BUILTIN_ENGLISH))
+}
 
 pub fn default_dir() -> PathBuf {
     Path::new(SONIX_RESOURCE_DIR).join("language")
@@ -112,11 +125,13 @@ impl Table {
     }
 
     /// What a text shown in language `from` becomes in `to`: recognised as a
-    /// translation in `from` or as a bare tag; anything else (a song title)
-    /// comes back unchanged.
+    /// translation in `from` (or the built-in English standing in for it) or
+    /// as a bare tag; anything else (a song title) comes back unchanged. A tag
+    /// `to` lacks becomes the built-in English, as [`Lang::tr`] would show it.
     pub fn convert<'a>(from: &'a Table, to: &'a Table, shown: &'a str) -> &'a str {
-        let key = from.find_by_value(shown).unwrap_or(shown);
-        to.find(key).unwrap_or(key)
+        let en = builtin_english();
+        let key = from.find_by_value(shown).or_else(|| en.find_by_value(shown)).unwrap_or(shown);
+        to.find(key).or_else(|| en.find(key)).unwrap_or(key)
     }
 }
 
@@ -189,9 +204,9 @@ impl Lang {
         l
     }
 
-    /// `tr`: the translation, or the text itself.
+    /// `tr`: the translation, else the built-in English, else the text itself.
     pub fn tr<'a>(&'a self, text: &'a str) -> &'a str {
-        self.table.find(text).unwrap_or(text)
+        self.table.find(text).or_else(|| builtin_english().find(text)).unwrap_or(text)
     }
 
     pub fn current(&self) -> &str {
@@ -396,6 +411,9 @@ mod tests {
         assert_eq!(l.current(), "Italiano");
         assert_eq!(l.tr("power"), "Alimentazione");
         assert_eq!(l.tr("nope"), "nope");
+        // A tag the file lacks comes from the English built into the binary.
+        assert_eq!(l.tr("language"), "Language");
+        assert_eq!(Table::convert(l.table(), l.table(), "Language"), "Language");
 
         let mut list = l.list();
         list.sort();
