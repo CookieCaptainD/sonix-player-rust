@@ -40,8 +40,35 @@ const REBUFFER_LOW_SECS: f64 = 2.0;
 const REBUFFER_HIGH_SECS: f64 = 8.0;
 const REBUFFER_MAX_WAIT_MS: u32 = 60000;
 
-/// Wakes the thread out of its wait for room in the card's buffer.
+/// Set by [`nudge`], taken by the paused wait: a flag rather than a bare
+/// notify, so a command given between the thread's look at the state and its
+/// wait is not lost.
+static NUDGED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+static NUDGE: std::sync::Condvar = std::sync::Condvar::new();
+/// The paused wait's longest sleep: only a safety net, every command nudges.
+const PAUSED_WAIT_CAP_MS: u64 = 2000;
+/// While the device is still held: when it is to be released is checked at
+/// least this often.
+const PAUSED_HELD_WAIT_CAP_MS: u64 = 1000;
+
+/// Ends a paused wait at once: every command the paused thread acts on
+/// (play, resume, pause, stop, seek, resume after mem, release) calls it.
+pub(crate) fn nudge() {
+    *NUDGED.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    NUDGE.notify_all();
+}
+
+/// Sleeps up to `ms`, less when nudged; true when nudged.
+fn paused_wait(ms: u64) -> bool {
+    let g = NUDGED.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut g, _) = NUDGE.wait_timeout_while(g, Duration::from_millis(ms), |n| !*n).unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *g)
+}
+
+/// Wakes the thread out of its wait for room in the card's buffer, or out of
+/// its paused wait.
 pub(crate) fn wake() {
+    nudge();
     let fd = pcm::WAKE_FD.load(Relaxed);
     if fd >= 0 {
         let one = 1u64;
@@ -215,8 +242,15 @@ impl Out {
             self.close();
             crate::log_err!("audio[{}]: device released while paused (DAC powered down)", now_ms());
         }
-        // Without a device there is nothing to be quick about.
-        sleep_ms(if self.pcm.is_some() { 50 } else { 200 });
+        // A wait for the next command instead of a poll (it was 20 wake-ups a
+        // second, then 5 for as long as the pause lasted): every command
+        // nudges. With the device still held, no longer than until its
+        // release is due.
+        let ms = match self.pcm {
+            Some(_) => (close_ms.saturating_sub(elapsed_ms(self.paused_at)) as u64).clamp(1, PAUSED_HELD_WAIT_CAP_MS),
+            None => PAUSED_WAIT_CAP_MS,
+        };
+        paused_wait(ms);
     }
 
     /// Every ~32 blocks: has the jack changed?

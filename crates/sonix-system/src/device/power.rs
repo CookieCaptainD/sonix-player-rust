@@ -25,6 +25,19 @@ use std::time::{Duration, Instant};
 
 /// How often the GUI is to run [`tick`].
 pub const TICK_MS: u32 = 250;
+/// ...and with the panel dark: nothing it does there needs a quarter second
+/// (the power key is posted straight to the UI thread, the timeouts it
+/// watches are a minute and up), and every pass is a wake-up of the CPU.
+pub const TICK_DARK_MS: u32 = 1000;
+
+/// The period [`tick`] runs at right now.
+fn tick_period(screen_on: bool) -> u32 {
+    if screen_on {
+        TICK_MS
+    } else {
+        TICK_DARK_MS
+    }
+}
 /// The dimmest slider level; off is the blank node's job.
 const BRIGHTNESS_MIN: i64 = 1;
 const BRIGHTNESS_MAX_DEFAULT: i64 = 100;
@@ -593,9 +606,9 @@ fn wifi_wanted() -> bool {
 }
 
 /// What holds the shutdown timer at zero: what the player is DOING.
-fn player_is_busy(playing: bool, input_idle: u32) -> bool {
+fn player_is_busy(playing: bool, input_idle: u32, period: u32) -> bool {
     playing
-        || input_idle < TICK_MS * 4
+        || input_idle < period * 4
         || crate::audio::usbdac::is_active()
         || usb::storage_active()
         || crate::gearboy::running()
@@ -1027,14 +1040,17 @@ pub fn tick() {
     let playing = player::status() == player::Status::Playing || radio::is_playing() || btreceiver::is_streaming() || crate::audio::metronome::running();
     let input_idle = input_idle_ms(now);
     let usb_now = usb::vbus_present();
-    let player_busy = player_is_busy(playing, input_idle);
+    // An input counts while it is younger than two passes, at whichever
+    // period the timer runs now: none falls between two passes.
+    let period = tick_period(p().screen_on);
+    let player_busy = player_is_busy(playing, input_idle, period);
 
     let mut s = p();
     if playing {
         s.last_playing = now;
     }
     let usb_changed = s.usb_last.is_some_and(|l| l != usb_now);
-    if playing || input_idle < TICK_MS * 2 || usb_changed {
+    if playing || input_idle < period * 2 || usb_changed {
         s.mem_active = now;
     }
     s.usb_last = Some(usb_now);

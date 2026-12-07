@@ -177,6 +177,7 @@ pub fn begin_yielding(rate: u32, channels: u32, bits: u32, buffer_ms: u32) -> bo
     }
     if player::status() == Status::Paused && PCM_DEVICE_OPEN.load(Relaxed) {
         PAUSED_RELEASE_WANTED.store(true, Relaxed);
+        super::playback::nudge();
         let mut waited = 0;
         while PCM_DEVICE_OPEN.load(Relaxed) && waited < YIELD_WAIT_MS {
             sleep_ms(10);

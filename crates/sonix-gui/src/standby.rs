@@ -6,7 +6,7 @@
 use crate::lv::{Timer, UiRef};
 use sonix_system::log_err;
 
-const MAX: usize = 16;
+const MAX: usize = 24;
 
 struct Entry {
     timer: Timer,

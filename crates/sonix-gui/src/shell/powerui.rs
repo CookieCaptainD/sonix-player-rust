@@ -147,5 +147,7 @@ pub fn init() {
     if !d.is_null() {
         unsafe { lv_display_add_event_cb(d, Some(refr_request_cb), LV_EVENT_REFR_REQUEST, ptr::null_mut()) };
     }
-    Timer::new(power::TICK_MS, |_| power::tick());
+    let t = Timer::new(power::TICK_MS, |_| power::tick());
+    // power::tick takes its own idea of its period from the screen state.
+    standby::slow_in_standby(t, power::TICK_DARK_MS);
 }

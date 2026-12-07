@@ -64,6 +64,7 @@ type Job = Box<dyn FnOnce() + Send>;
 
 const POST_MAX: usize = 32;
 const POST_TIMER_MS: u32 = 1000;
+const POST_TIMER_DARK_MS: u32 = 10_000;
 /// Without a doorbell: back to polling.
 const POST_TIMER_FALLBACK_MS: u32 = 30;
 
@@ -141,7 +142,12 @@ pub fn post_init() {
     }
     POST_WAKE_FD.store(fd, std::sync::atomic::Ordering::Relaxed);
     let period = if fd >= 0 { POST_TIMER_MS } else { POST_TIMER_FALLBACK_MS };
-    POST_TIMER.set(Some(Timer::new(period, post_drain)));
+    let t = Timer::new(period, post_drain);
+    POST_TIMER.set(Some(t));
+    if fd >= 0 {
+        // The doorbell does the waking; in the dark the net can be wider.
+        crate::standby::slow_in_standby(t, POST_TIMER_DARK_MS);
+    }
 }
 
 // ---------------------------------------------------------------------------

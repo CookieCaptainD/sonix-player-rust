@@ -259,6 +259,8 @@ fn request(path: &str, command: Command, start_secs: f64) {
     st.stream = StreamInfo::default();
     st.track_completed = false;
     COND.notify_all();
+    drop(st);
+    wake(); // a paused thread waits on its nudge, not on COND
 }
 
 pub fn play(path: &str) {
@@ -303,11 +305,14 @@ pub fn resume() {
         return;
     }
     crate::log_info!("resuming");
-    let mut st = lock();
-    st.command = Command::Resume;
-    if st.status == Status::Paused {
-        st.status = Status::Playing;
+    {
+        let mut st = lock();
+        st.command = Command::Resume;
+        if st.status == Status::Paused {
+            st.status = Status::Playing;
+        }
     }
+    wake();
 }
 
 pub fn stop() {
@@ -410,6 +415,7 @@ pub fn play_request_age_ms() -> i64 {
 
 pub fn notify_resume() {
     lock().resume_recover_pending = true;
+    wake();
 }
 
 pub fn playback_context_active() -> bool {
@@ -430,6 +436,7 @@ pub fn suspend_quiesce(timeout_ms: u32) -> bool {
         let _st = lock();
         COND.notify_all();
     }
+    wake();
     let clean = || !PCM_DEVICE_OPEN.load(Relaxed) && !gapless_holding();
     let mut waited = 0;
     while waited < timeout_ms {

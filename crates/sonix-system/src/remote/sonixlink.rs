@@ -283,6 +283,11 @@ static S: Mutex<Shared> = Mutex::new(Shared {
     window: Window { paths: Vec::new(), first: 0, total: 0, position: 0, revision: 0, wanted: -1 },
 });
 
+/// The switch flipped: the worker sleeps on it while the service is off.
+static SWITCHED: Condvar = Condvar::new();
+/// Only a safety net: set_enabled notifies.
+const OFF_WAIT_CAP: Duration = Duration::from_secs(30);
+
 static VERBOSE: AtomicBool = AtomicBool::new(false);
 static WORKER: AtomicBool = AtomicBool::new(false);
 
@@ -406,6 +411,7 @@ pub fn enabled() -> bool {
 /// Remembered across reboots in [wireless] sonixlink.
 pub fn set_enabled(on: bool) {
     st().enabled = on;
+    SWITCHED.notify_all();
     let mut c = config::main();
     c.set_int("wireless", "sonixlink", on as i64);
     c.save();
@@ -1851,7 +1857,10 @@ fn worker() {
                 st().address.clear();
                 crate::log_info!("sonixlink: off");
             }
-            std::thread::sleep(Duration::from_millis(300));
+            // Asleep until switched on, not a 300 ms poll (3 wake-ups a
+            // second for a service that is off). Links are refused while off.
+            let s = st();
+            drop(SWITCHED.wait_timeout_while(s, OFF_WAIT_CAP, |s| !s.enabled));
             continue;
         }
 

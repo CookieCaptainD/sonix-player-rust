@@ -387,6 +387,53 @@ fn find_touch_node() -> Option<String> {
     None
 }
 
+/// The touch panel's read period while it is in use (LVGL's default, one
+/// frame), and once nothing has touched it for [`TOUCH_IDLE_AFTER_MS`]: a
+/// finger then waits at most two frames to be seen, and the CPU is woken
+/// ~30 times a second instead of ~60 while the screen just shows something.
+const TOUCH_ACTIVE_READ_MS: u32 = 16;
+const TOUCH_IDLE_READ_MS: u32 = 33;
+const TOUCH_IDLE_AFTER_MS: u32 = 1000;
+static TOUCH_READ_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(TOUCH_ACTIVE_READ_MS);
+
+/// The read period for `inactive_ms` since the last input.
+fn touch_read_period(inactive_ms: u32) -> u32 {
+    if inactive_ms >= TOUCH_IDLE_AFTER_MS {
+        TOUCH_IDLE_READ_MS
+    } else {
+        TOUCH_ACTIVE_READ_MS
+    }
+}
+
+/// From the main loop after each pass: the pointer's read timer follows
+/// whether the panel is being used. A press seen at the slow pace makes the
+/// display active, and the next pass is back at full speed.
+pub fn pace_touch() {
+    let d = display();
+    if d.is_null() {
+        return;
+    }
+    let want = touch_read_period(unsafe { lv_display_get_inactive_time(d) });
+    if TOUCH_READ_MS.swap(want, Relaxed) == want {
+        return;
+    }
+    let mut i = ptr::null_mut();
+    loop {
+        i = unsafe { lv_indev_get_next(i) };
+        if i.is_null() {
+            break;
+        }
+        unsafe {
+            if lv_indev_get_type(i) == LV_INDEV_TYPE_POINTER {
+                let t = lv_indev_get_read_timer(i);
+                if !t.is_null() {
+                    lv_timer_set_period(t, want);
+                }
+            }
+        }
+    }
+}
+
 fn evdev(node: &str) -> *mut lv_indev_t {
     let Ok(c) = CString::new(node) else { return ptr::null_mut() };
     let t = unsafe { lv_evdev_create(LV_INDEV_TYPE_POINTER, c.as_ptr()) };
@@ -654,6 +701,14 @@ pub fn set_rotated(rotated: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touch_pace() {
+        assert_eq!(touch_read_period(0), TOUCH_ACTIVE_READ_MS);
+        assert_eq!(touch_read_period(999), TOUCH_ACTIVE_READ_MS);
+        assert_eq!(touch_read_period(1000), TOUCH_IDLE_READ_MS);
+        assert!(TOUCH_IDLE_READ_MS <= 2 * TOUCH_ACTIVE_READ_MS + 1);
+    }
 
     #[test]
     fn panel_env_parses() {

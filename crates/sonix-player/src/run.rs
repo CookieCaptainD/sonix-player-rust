@@ -31,6 +31,9 @@ const HOST: bool = !cfg!(feature = "target");
 /// LV_NO_TIMER_READY, and uncapped the player would go deaf and blind. A
 /// quarter of a second is the standby budget: four wakeups a second.
 const MAIN_LOOP_MAX_SLEEP_MS: u32 = 250;
+/// With the panel dark the power tick runs every second, and everything that
+/// must be quick is posted (the doorbell ends the poll at once).
+const MAIN_LOOP_MAX_SLEEP_DARK_MS: u32 = power::TICK_DARK_MS;
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -493,8 +496,10 @@ pub fn main(config_path: String) -> i32 {
     log_info!("Entering main event loop...");
     while guard::RUNNING.load(Relaxed) {
         guard::UI_HEARTBEAT.fetch_add(1, Relaxed);
-        let next = unsafe { lv::lv_timer_handler() }.min(MAIN_LOOP_MAX_SLEEP_MS); // also catches LV_NO_TIMER_READY
+        let cap = if power::screen_is_on() { MAIN_LOOP_MAX_SLEEP_MS } else { MAIN_LOOP_MAX_SLEEP_DARK_MS };
+        let next = unsafe { lv::lv_timer_handler() }.min(cap); // also catches LV_NO_TIMER_READY
         powerui::keep_animations_paused();
+        display::pace_touch();
         let mut wake = libc::pollfd { fd: gui::post_wake_fd(), events: libc::POLLIN, revents: 0 };
         if unsafe { libc::poll(&mut wake, 1, next as libc::c_int) } > 0 {
             // Something was posted: drain now, not when the timer comes round.
