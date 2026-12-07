@@ -12,7 +12,8 @@ use sonix_system::core::config;
 use sonix_system::core::lang::tr;
 use sonix_system::device::system::current::{self, Average, Source};
 use sonix_system::device::system::set_key_lock;
-use sonix_system::device::{axpcharge, led, power};
+use sonix_system::device::powerstats::{self, Bucket, Format};
+use sonix_system::device::{axpcharge, led, power, saver};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -73,6 +74,10 @@ struct W {
     axp_current_switch: Option<Obj>,
     current_value: Option<Obj>,
     current_note: Option<Obj>,
+    saver_switch: Option<Obj>,
+    stats_row: Option<Obj>,
+    stats_value: Option<Obj>,
+    stats_note: Option<Obj>,
 }
 
 /// The running average and when it was last fed.
@@ -94,6 +99,10 @@ static W: Ui<W> = Ui::new(W {
     standby_card: None,
     axp_limit_switch: None,
     axp_current_switch: None,
+    saver_switch: None,
+    stats_row: None,
+    stats_value: None,
+    stats_note: None,
 });
 
 fn get_int(key: &str, fallback: i64) -> i64 {
@@ -178,6 +187,8 @@ pub fn apply() {
     led::set_idle_off(get_bool("led_off_standby", true));
 
     set_key_lock(get_bool("lock_keys_screen_off", false));
+
+    saver::set_enabled(get_bool("saver", false));
 }
 
 fn checked(sw: Option<Obj>, on: bool) {
@@ -213,6 +224,17 @@ fn refresh_labels() {
     }
 
     checked(w.key_lock_switch, get_bool("lock_keys_screen_off", false));
+
+    // The statistics belong to the power-saving mode: there only with it.
+    let saving = get_bool("saver", false);
+    checked(w.saver_switch, saving);
+    for o in [w.stats_row, w.stats_note].into_iter().flatten() {
+        if saving {
+            o.remove_flag(LV_OBJ_FLAG_HIDDEN);
+        } else {
+            o.add_flag(LV_OBJ_FLAG_HIDDEN);
+        }
+    }
 
     // Standby and its wait, on one card like the automatic power-off below.
     let standby = get_bool("standby_mem", true);
@@ -272,6 +294,70 @@ fn current_refresh() {
     if let Some(n) = w.current_note {
         n.text(&note);
     }
+    stats_refresh();
+}
+
+/// "Display off · playing CD · deep buffer"
+fn situation_text(b: &Bucket) -> String {
+    let s = b.situation;
+    let mut parts = vec![tr(if s.screen { "power_sit_screen_on" } else { "power_sit_screen_off" })];
+    if s.playing {
+        let f = match s.format {
+            Format::Cd => " CD",
+            Format::HiRes => " Hi-Res",
+            Format::Dsd => " DSD",
+            Format::None => "",
+        };
+        parts.push(format!("{}{f}", tr("power_sit_playing")));
+    } else {
+        parts.push(tr("power_sit_idle"));
+    }
+    if s.deep {
+        parts.push(tr("power_sit_deep"));
+    }
+    if s.wifi {
+        parts.push(tr("power_sit_wifi"));
+    }
+    if s.bluetooth {
+        parts.push("Bluetooth".into());
+    }
+    parts.join(" · ")
+}
+
+fn duration_text(seconds: u64) -> String {
+    let m = seconds / 60;
+    if m >= 60 {
+        format!("{} h {} min", m / 60, m % 60)
+    } else {
+        format!("{m} min")
+    }
+}
+
+/// The value (time covered) and one line per situation, highest mean first.
+fn stats_texts(v: &[Bucket]) -> (String, String) {
+    if v.is_empty() {
+        return ("–".into(), tr("power_stats_note"));
+    }
+    let total: u64 = v.iter().map(|b| b.seconds).sum();
+    let lines: Vec<String> = v
+        .iter()
+        .map(|b| format!("{}: Ø {} mA ({}–{}), {}", situation_text(b), b.mean_ma(), b.min_ma, b.max_ma, duration_text(b.seconds)))
+        .collect();
+    (duration_text(total), format!("{}\n{}", lines.join("\n"), tr("power_stats_note")))
+}
+
+fn stats_refresh() {
+    if !saver::enabled() {
+        return;
+    }
+    let (value, note) = stats_texts(&powerstats::snapshot());
+    let w = W.get();
+    if let Some(v) = w.stats_value {
+        v.text(&value);
+    }
+    if let Some(n) = w.stats_note {
+        n.text(&note);
+    }
 }
 
 fn current_reset() {
@@ -313,6 +399,21 @@ pub fn init(cfg: &GuiConfig) {
     });
     w.current_value = value;
     w.current_note = Some(note(container, ""));
+
+    // The power-saving mode, and the statistics it keeps (a tap clears them).
+    let (_, s) = settingsrow::toggle(container, "power_saver", |e| {
+        set_bool("saver", e.target().checked());
+        changed();
+        stats_refresh();
+    });
+    w.saver_switch = Some(s);
+    note(container, &tr("power_saver_note"));
+    let (row, value) = settingsrow::add(container, "power_stats", true, |_| {
+        powerstats::reset();
+        stats_refresh();
+    });
+    (w.stats_row, w.stats_value) = (Some(row), value);
+    w.stats_note = Some(note(container, ""));
 
     // Suspend-to-RAM standby: suspends the player a while after the screen
     // goes off to save battery, and playback resumes on wake. On by default.
@@ -463,5 +564,24 @@ mod tests {
         assert!(n.contains("440 mA\n"), "{n}");
         assert_eq!(current_texts(None, None, false).0, "–");
         assert!(current_texts(None, None, true).0.starts_with("– ("));
+    }
+
+    #[test]
+    fn stats_readout() {
+        use powerstats::Situation;
+        let b = Bucket {
+            situation: Situation { screen: false, playing: true, format: Format::HiRes, wifi: false, bluetooth: false, deep: true },
+            samples: 4,
+            min_ma: 50,
+            max_ma: 90,
+            sum_ma: 280,
+            seconds: 3900,
+        };
+        let (v, n) = stats_texts(&[b]);
+        assert_eq!(v, "1 h 5 min");
+        assert!(n.contains("Hi-Res"), "{n}");
+        assert!(n.contains(": Ø 70 mA (50–90), 1 h 5 min"), "{n}");
+        assert_eq!(stats_texts(&[]).0, "–");
+        assert_eq!(duration_text(59), "0 min");
     }
 }

@@ -877,6 +877,7 @@ fn suspend_if_idle(s: &mut Power, now: u32, playing: bool) -> Option<String> {
 /// in, off is the charging screen.
 pub fn shutdown() -> ! {
     crate::playback::device_state::remember_flush();
+    super::powerstats::save();
     clock::shutdown();
     radio::store_close();
     // Transient tracks must not survive a power cycle.
@@ -963,6 +964,8 @@ pub fn screen_on() {
     s.mem_instant_wakes = 0;
     unpark_radios(&mut s);
     drop(s);
+    super::saver::interaction();
+    super::saver::screen_lit();
     clock::resync();
     let u = ui();
     // Whatever owns the first frame of the wake, raised while still blank.
@@ -1083,7 +1086,10 @@ pub fn tick() {
         suspend_to_ram(&path);
     }
     p().apply_charge_limit();
-    axpcharge::tick();
+    axpcharge::tick(usb_now);
+    let screen_on = p().screen_on;
+    super::saver::tick(screen_on, input_idle);
+    super::powerstats::tick(screen_on, playing);
 }
 
 /// How long since the last input of any kind: touch, the case buttons, a
@@ -1095,6 +1101,7 @@ pub fn input_idle() -> u32 {
 /// A physical button or explicit activity; any thread.
 pub fn notify_activity() {
     LAST_BUTTON_ACTIVITY.store(tick_now(), SeqCst);
+    super::saver::interaction();
 }
 
 /// A power-key short press: taken on the UI thread now, not at the next tick.

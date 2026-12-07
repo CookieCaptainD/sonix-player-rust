@@ -473,7 +473,9 @@ pub fn start(cfg: Config) {
 pub fn supervisor_thread() {
     crate::core::thread::be_background(Some("card supervisor"));
     loop {
-        std::thread::sleep(Duration::from_secs(4));
+        // Resting while dark in the power-saving mode: a removal still comes
+        // as a uevent (hotplug_thread), and the screen lighting wakes this.
+        crate::device::saver::rest(Duration::from_secs(4), crate::device::saver::DARK_SUPERVISE_MS);
         recheck_card();
     }
 }

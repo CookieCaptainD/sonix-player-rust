@@ -77,6 +77,22 @@ erhöhen), Watchdog 1 s (Sicherheit), Input-Scanner alle 3 s (sollte auf
 netlink-uevents umgestellt werden), Karten-Supervisor 4 s, SQLite-Position
 alle 10 s.
 
+### 3a. Stromsparmodus (Schalter „Stromsparmodus“, `[power] saver`, Standard aus)
+
+Alles hier wirkt **nur** mit eingeschaltetem Schalter (`device/saver.rs`):
+
+| Maßnahme | Verhalten | Code |
+|---|---|---|
+| Tiefer Audiopuffer | Der PCM wird für 2,5 s geöffnet (`deepbuf::periods_for`, max. 64 Perioden; bei Ablehnung/ENOMEM die übliche Größe), aber nur bis zur bisherigen Tiefe (8 Perioden ≈ 0,74 s) gefüllt; dort startet der Stream auch. Ist das Display seit 30 s aus **und** 30 s keine Eingabe (Tasten, Kopfhörer, Touch): Puffer wird ganz gefüllt, der Thread schläft bis zur normalen Tiefe (≈ 1 Wakeup / 1,7 s statt ~11/s, Dekodieren in Schüben). Jede Eingabe/Display an: `snd_pcm_rewind` des Überschusses, Decoder springt zurück (wie bei Pause), also ohne Lücke; Lautstärke wirkt sofort. Nicht bei Bluetooth und `[audio] buffer_time_ms`. WAV: kein Rewind, läuft leer. | `audio/deepbuf.rs`, `pcm.rs` (`gate_wait`, `trim`), `playback.rs` |
+| Karte lesen | `read_ahead_kb` aller `mmcblk*` auf 4096 KiB (Original wird gemerkt und beim Ausschalten zurückgeschrieben): ≈ 40 s CD-FLAC pro Kartenzugriff. | `saver::set_read_ahead` |
+| Position schreiben | Bei dunklem Display alle 5 min statt alle 10 s (Pause, Trackwechsel, Ausschalten schreiben weiter sofort). Hörbücher ebenso. | `device_state.rs`, `audiobook.rs` |
+| Karten-Supervisor | Dunkel: alle 30 s statt 4 s; Display an weckt sofort. Entfernen meldet weiter der uevent-Thread. | `storage.rs` |
+| Remote-Scanner | Dunkel: alle 30 s statt 2–3 s; Display an weckt sofort. Power-Taste, Gehäusetasten und ein offenes Kabel-Remote haben eigene Reader (`md-gpio-keys`, `Reopen::Named`) und hängen **nicht** am Scanner – die Power-Taste weckt also zuverlässig. Nur ein im Dunkeln neu angestecktes USB/BT-Remote wird bis zu 30 s später erkannt. | `input.rs` |
+| PMIC | Ohne Ladegerät (VBUS) werden REG64h/62h/01h nicht mehr per I²C gelesen/geschrieben (vorher alle 5 s je ~5 I²C-Opens). Beim Einstecken sofort, 30 s lang alle 5 s (Treiber setzt eigene Werte), dann jede Minute. | `axpcharge::reassert_every` |
+| Statistik | Bei jedem Power-Tick wird die Situation bestimmt (Display, Wiedergabe + Format CD/Hi-Res/DSD, WLAN, BT, Tiefpuffer); hält sie ≥ 2 min, wird höchstens alle 30 s der Strom gelesen (wenige sysfs-Reads) und Min/Max/Mittel/Zeit je Situation gesammelt (max. 24). Gespeichert nur beim Ausschalten/Löschen in `powerstats.txt` neben der Config. Anzeige auf der Energie-Seite, sortiert nach Mittelwert; Antippen löscht. | `device/powerstats.rs` |
+
+CPU-Takt und LED bleiben bewusst unverändert.
+
 ## 4. Messen
 
 1. **Strom:** Einstellungen › Energie öffnen, Mittelwert antippen (Reset),
@@ -88,7 +104,25 @@ alle 10 s.
    `sh wakeups.sh 30` in den drei Zuständen (Display an/idle, aus/spielt,
    aus/Pause) ausführen, vor und nach diesem Branch. Liefert Kontextwechsel
    pro Thread und Sekunde sowie die CPU-Last des Players.
-3. Kernel-Seite: `cat /sys/kernel/debug/wakeup_sources` (falls debugfs),
+3. **Stromsparmodus prüfen** (per `adb shell`, Display aus, Musik läuft):
+   * Log: `grep -E 'saver:|deep buffer|deep queue' <player.log>` – erwartet
+     „deep buffer ready“ beim Trackstart, „deep audio buffer“ ≈ 30 s nach
+     Display aus, „back to the usual“ + „deep queue cut back“ bei Tastendruck.
+   * `cat /proc/asound/card0/pcm0p/sub0/hw_params` → `buffer_size` ≈ 2,5 s
+     (z. B. 110592 bei 44,1 kHz); `status` zeigt `avail` springen.
+   * `cat /sys/block/mmcblk0/queue/read_ahead_kb` → 4096.
+   * `tools/wakeups.sh 30` mit/ohne Schalter: der Thread „playback“ sollte
+     im Tiefpuffer < 1 Kontextwechsel/s zeigen.
+4. **WLAN/BT wirklich stromlos?**
+   * `ps | grep -E 'wpa_supplicant|hostapd|bluetoothd|bluealsa|thttpd|wlbt'`
+     → leer.
+   * `cat /sys/class/rfkill/rfkill*/state` → 0 bzw. kein Eintrag;
+     `ls /sys/class/net` → kein `wlan0` (oder `ip link` zeigt DOWN).
+   * `lsmod | grep -iE 'bcmdhd|brcm|dhd'` → Treiber nicht geladen.
+   * Falls vorhanden: `cat /sys/devices/platform/bcm_wlbt_power*/…/power*`
+     bzw. die GPIO des Chips (`cat /sys/kernel/debug/gpio`) → aus.
+   * Gegenprobe mit der Statistik: Situationen mit „WLAN“ vs. ohne.
+5. Kernel-Seite: `cat /sys/kernel/debug/wakeup_sources` (falls debugfs),
    `cat /proc/interrupts` zweimal im Abstand, `powertop` ist auf dem Gerät
    nicht vorhanden.
 

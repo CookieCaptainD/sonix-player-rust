@@ -1206,7 +1206,13 @@ fn remote_scanner(tx: Sender<Msg>) {
     let mut last_count = event_nodes().len();
     loop {
         let usb_only = !crate::bluetooth::bluetooth::enabled();
-        std::thread::sleep(Duration::from_millis(if usb_only { USB_INPUT_SCAN_MS } else { BT_INPUT_SCAN_MS }));
+        // Resting while dark in the power-saving mode: the case buttons
+        // (power key included) and an open cable remote have readers of their
+        // own; only a remote connected in the dark waits for the next look.
+        crate::device::saver::rest(
+            Duration::from_millis(if usb_only { USB_INPUT_SCAN_MS } else { BT_INPUT_SCAN_MS }),
+            crate::device::saver::DARK_SCAN_MS,
+        );
         let nodes = event_nodes();
         if nodes.len() != last_count {
             crate::log_info!("input: /dev/input changed ({last_count} nodes -> {})", nodes.len());

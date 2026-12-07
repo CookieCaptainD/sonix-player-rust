@@ -3,7 +3,7 @@
 //! writing with recovery, the thread's priority, gapless and the diagnostic
 //! probes. Linux only.
 
-use super::alsa_controls;
+use super::{alsa_controls, deepbuf};
 use super::player::{self, now_ms, elapsed_ms, PCM_DEVICE_OPEN, PCM_OPENING, QUIET_SINCE_MS, TRACK_STARTING};
 use crate::core::config;
 use libc::{EAGAIN, EBUSY, ECONNREFUSED, EINTR, EINVAL, EIO, ENODEV, ENOMEM, EPIPE, ESTRPIPE, ETIMEDOUT};
@@ -366,6 +366,7 @@ fn configure(pcm: Pcm, device: &str, channels: u32, sample_rate: u32, bits: u32,
         0 => config::main().get_int("audio", "buffer_time_ms", 0) as i32,
         ms => ms,
     };
+    let deep_ok = crate::device::saver::enabled() && !bluetooth && buffer_time_ms <= 0;
     unsafe {
         snd_pcm_hw_params_any(raw, hw.0);
         snd_pcm_hw_params_set_access(raw, hw.0, SND_PCM_ACCESS_RW_INTERLEAVED);
@@ -397,12 +398,28 @@ fn configure(pcm: Pcm, device: &str, channels: u32, sample_rate: u32, bits: u32,
             snd_pcm_hw_params_set_period_time_near(raw, hw.0, &mut period_time, &mut dir);
             crate::log_err!("audio: stock-style sizing, buffer {buffer_time} us / period {period_time} us");
         } else {
-            let mut periods = player::PERIODS;
+            // The power-saving mode: room for 2.5 s, filled to the usual depth
+            // until the queue is to go deep (deepbuf).
+            let mut periods = if deep_ok {
+                deepbuf::periods_for(period, sample_rate, player::PERIODS)
+            } else {
+                player::PERIODS
+            };
             let mut p = period as snd_pcm_uframes_t;
             snd_pcm_hw_params_set_periods_near(raw, hw.0, &mut periods, &mut dir);
             snd_pcm_hw_params_set_period_size_near(raw, hw.0, &mut p, &mut dir);
         }
         let mut err = snd_pcm_hw_params(raw, hw.0);
+        if err < 0 && deep_ok {
+            // Refused (or out of memory) at the deep size: the usual one.
+            crate::log_err!("audio: no deep buffer here ({}); the usual size", errstr(err as i64));
+            snd_pcm_hw_params_copy(hw.0, unsized_.0);
+            let mut periods = player::PERIODS;
+            let mut p = period as snd_pcm_uframes_t;
+            snd_pcm_hw_params_set_periods_near(raw, hw.0, &mut periods, &mut dir);
+            snd_pcm_hw_params_set_period_size_near(raw, hw.0, &mut p, &mut dir);
+            err = snd_pcm_hw_params(raw, hw.0);
+        }
 
         // Out of memory is not a refusal of the format: the free memory is in
         // pieces. The page cache goes once, then half the buffer each time.
@@ -466,14 +483,23 @@ fn configure(pcm: Pcm, device: &str, channels: u32, sample_rate: u32, bits: u32,
             );
         }
 
+        // A deep buffer is filled to the usual depth, which is then also
+        // where the stream starts.
+        let gate = deepbuf::Gate::new(buffer_frames as usize, player::PERIODS as usize * period);
+        *GATE.lock().unwrap_or_else(|e| e.into_inner()) = (raw as usize, if gate.active() { gate } else { deepbuf::Gate::NONE });
+        if gate.active() {
+            crate::log_err!("audio: deep buffer ready, filled to {} frames until the queue goes deep", gate.normal);
+        }
+        let start_at = if gate.active() { gate.normal as snd_pcm_uframes_t } else { buffer_frames };
+
         // The stream starts on a full buffer: every start and restart gets
         // the whole buffer as reserve against a hiccup.
         let mut sw = std::ptr::null_mut();
         if snd_pcm_sw_params_malloc(&mut sw) >= 0 {
             if snd_pcm_sw_params_current(raw, sw) >= 0 {
                 snd_pcm_sw_params_set_avail_min(raw, sw, period as snd_pcm_uframes_t);
-                if buffer_frames > 0 {
-                    snd_pcm_sw_params_set_start_threshold(raw, sw, buffer_frames);
+                if start_at > 0 {
+                    snd_pcm_sw_params_set_start_threshold(raw, sw, start_at);
                 }
                 snd_pcm_sw_params(raw, sw);
             }
@@ -579,6 +605,80 @@ pub(crate) fn wait_bluetooth(pcm: &Pcm, timeout_ms: c_int) -> c_int {
             sleep_ms(BT_SPURIOUS_SLEEP_MS);
             0
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The deep buffer of the power-saving mode (deepbuf): the gate of the PCM
+// opened last, and the frames taken back from it for the decoder to redo.
+// ---------------------------------------------------------------------------
+
+static GATE: Mutex<(usize, deepbuf::Gate)> = Mutex::new((0, deepbuf::Gate::NONE));
+static REWOUND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Frames rewound out of the card since the last call: the decoder goes back
+/// by as many.
+pub(crate) fn take_rewound() -> usize {
+    REWOUND.swap(0, Relaxed)
+}
+
+/// Sleeps up to `ms`, less when woken (a command, the end of the deep queue).
+fn sleep_or_wake(ms: u64) {
+    let wake = WAKE_FD.load(Relaxed);
+    if wake < 0 {
+        sleep_ms(ms.min(100));
+        return;
+    }
+    let mut fd = pollfd { fd: wake, events: libc::POLLIN, revents: 0 };
+    let r = unsafe { libc::poll((&mut fd as *mut pollfd).cast(), 1, ms.min(i32::MAX as u64) as c_int) };
+    if r > 0 && fd.revents & libc::POLLIN != 0 {
+        let mut count = 0u64;
+        unsafe { libc::read(wake, (&mut count as *mut u64).cast(), 8) };
+    }
+}
+
+/// The queue beyond the usual depth handed back: Some(frames) rewound.
+fn trim(p: &Pcm, gate: &deepbuf::Gate) -> Option<usize> {
+    let excess = gate.excess(p.delay()?.max(0) as usize);
+    let can = unsafe { snd_pcm_rewindable(p.raw) };
+    let k = (excess as i64).min(can as i64);
+    if k <= 0 {
+        return None;
+    }
+    let got = unsafe { snd_pcm_rewind(p.raw, k as snd_pcm_uframes_t) };
+    crate::log_err!("audio[{}]: deep queue cut back by {got} of {excess} frames", now_ms());
+    (got > 0).then_some(got as usize)
+}
+
+/// Before a block to a running stream with a deep buffer: waits for the queue
+/// to come down to where the block belongs. Some(-EINTR) when the block is not
+/// to be written now (a command, or the queue was cut back: the decoder must
+/// first go back over the rewound frames); None to write it.
+fn gate_wait(p: &Pcm, frames: usize, rate: u32, trims: bool) -> Option<i64> {
+    loop {
+        if !p.playing() || rate == 0 {
+            return None;
+        }
+        let mut g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 != p.raw as usize || !g.1.active() {
+            return None;
+        }
+        if crate::device::saver::take_trim() && trims {
+            let gate = g.1;
+            drop(g);
+            if let Some(k) = trim(p, &gate) {
+                REWOUND.fetch_add(k, Relaxed);
+                return Some(-EINTR as i64);
+            }
+            continue;
+        }
+        let queued = p.delay()?.max(0) as usize;
+        let deepbuf::Step::Wait(n) = g.1.step(queued, frames, crate::device::saver::deep()) else { return None };
+        drop(g);
+        if super::playback::reader_should_abort() {
+            return Some(-EINTR as i64);
+        }
+        sleep_or_wake((n as u64 * 1000 / rate as u64).clamp(1, deepbuf::DEEP_MS));
     }
 }
 
@@ -722,11 +822,15 @@ pub(crate) fn write_recover(
     bits: u32,
     period: &mut usize,
     s24: &mut Vec<i32>,
+    trims: bool,
 ) -> i64 {
     let frame_bytes = channels as usize * (bits as usize / 8);
     for attempt in 0..8u64 {
         let Some(p) = pcm.as_ref() else { return -EIO as i64 };
         follow(Some(p));
+        if let Some(r) = gate_wait(p, frames, rate, trims) {
+            return r;
+        }
 
         // Never write blind to a RUNNING stream: after a storm of underruns
         // this hardware can sit with a full buffer and a stopped clock. A
@@ -1132,6 +1236,7 @@ pub(crate) fn bt_seek_probe_report(pcm: &Pcm) {
 // ---------------------------------------------------------------------------
 
 const HEALTH_PERIOD_MS: u32 = 10000;
+const HEALTH_PERIOD_DARK_MS: u32 = 300_000;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Stage {
@@ -1257,10 +1362,13 @@ impl Health {
     pub fn tick(&mut self, rate: u32, out_rate: u32, bits: u32) {
         let now = now_ms();
         let span = now.wrapping_sub(self.at);
-        if span < HEALTH_PERIOD_MS {
+        // Dark in the power-saving mode: a line every few minutes, not a
+        // write to the card's log every 10 s.
+        let period = if crate::device::saver::dark() { HEALTH_PERIOD_DARK_MS } else { HEALTH_PERIOD_MS };
+        if span < period {
             return;
         }
-        if span < 2 * HEALTH_PERIOD_MS {
+        if span < 2 * period {
             let pm = |ns: i64| ns / 1000 / span as i64;
             let all = pm(thread_cpu_ns() - self.cpu_ns);
             let [rd, fx, wr] = self.stage_ns.map(pm);

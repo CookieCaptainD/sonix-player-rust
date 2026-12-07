@@ -14,6 +14,8 @@ pub mod linuxio;
 pub mod ota;
 #[cfg(target_os = "linux")]
 pub mod power;
+pub mod powerstats;
+pub mod saver;
 pub mod screensaverpics;
 pub mod screenshot;
 pub mod sysinfo;

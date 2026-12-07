@@ -97,6 +97,8 @@ extern "C" {
     pub fn snd_pcm_pause(pcm: *mut snd_pcm_t, enable: c_int) -> c_int;
     pub fn snd_pcm_resume(pcm: *mut snd_pcm_t) -> c_int;
     pub fn snd_pcm_delay(pcm: *mut snd_pcm_t, delay: *mut snd_pcm_sframes_t) -> c_int;
+    pub fn snd_pcm_rewindable(pcm: *mut snd_pcm_t) -> snd_pcm_sframes_t;
+    pub fn snd_pcm_rewind(pcm: *mut snd_pcm_t, frames: snd_pcm_uframes_t) -> snd_pcm_sframes_t;
     pub fn snd_pcm_wait(pcm: *mut snd_pcm_t, timeout_ms: c_int) -> c_int;
     pub fn snd_pcm_writei(pcm: *mut snd_pcm_t, buf: *const c_void, frames: snd_pcm_uframes_t) -> snd_pcm_sframes_t;
     pub fn snd_pcm_readi(pcm: *mut snd_pcm_t, buf: *mut c_void, frames: snd_pcm_uframes_t) -> snd_pcm_sframes_t;

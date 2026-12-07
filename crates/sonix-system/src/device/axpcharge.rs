@@ -170,10 +170,46 @@ pub fn set(limit_voltage: bool, limit_current: bool) {
     );
 }
 
-/// Re-asserts the switches, at most every few seconds.
-pub fn tick() {
+/// How often the switches are re-asserted: every few seconds; in the
+/// power-saving mode only on a charger (without one nothing charges and the
+/// limits have nothing to limit), often for the first half minute after it
+/// is plugged in (when the driver sets its own values), then once a minute.
+/// None: not now.
+fn reassert_every(saver: bool, charger: bool, plugged_ms: u128) -> Option<u128> {
+    match (saver, charger) {
+        (false, _) => Some(REASSERT_MS),
+        (true, false) => None,
+        (true, true) if plugged_ms < REASSERT_SETTLE_MS => Some(REASSERT_MS),
+        (true, true) => Some(REASSERT_SAVER_MS),
+    }
+}
+
+const REASSERT_SETTLE_MS: u128 = 30_000;
+const REASSERT_SAVER_MS: u128 = 60_000;
+
+static PLUGGED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Re-asserts the switches, at most every few seconds; `charger`: VBUS.
+pub fn tick(charger: bool) {
+    let plugged_ms = {
+        let mut p = PLUGGED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if !charger {
+            *p = None;
+            0
+        } else if p.is_none() {
+            *p = Some(std::time::Instant::now());
+            0
+        } else {
+            p.map_or(0, |t| t.elapsed().as_millis())
+        }
+    };
     let mut s = state();
-    if !s.configured || s.next.is_some_and(|t| t.elapsed().as_millis() < REASSERT_MS) {
+    let Some(every) = reassert_every(super::saver::enabled(), charger, plugged_ms) else {
+        s.next = None; // due at once when a charger comes
+        s.holding = false;
+        return;
+    };
+    if !s.configured || s.next.is_some_and(|t| t.elapsed().as_millis() < every) {
         return;
     }
     s.next = Some(std::time::Instant::now());
@@ -272,5 +308,13 @@ mod tests {
         assert!(s.apply(&mut f));
         assert_eq!(f.0[REG_VOLTAGE as usize], 0xA5);
         assert_eq!(current_ma(11), 500);
+    }
+
+    #[test]
+    fn saver_leaves_the_pmic_alone_on_battery() {
+        assert_eq!(reassert_every(false, false, 0), Some(REASSERT_MS));
+        assert_eq!(reassert_every(true, false, 0), None);
+        assert_eq!(reassert_every(true, true, 1000), Some(REASSERT_MS));
+        assert_eq!(reassert_every(true, true, 60_000), Some(REASSERT_SAVER_MS));
     }
 }

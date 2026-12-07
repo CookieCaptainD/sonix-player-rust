@@ -670,7 +670,7 @@ mod imp {
                 wait_release(&keys, RELEASE_WAIT_MS);
                 return;
             }
-            axpcharge::tick();
+            axpcharge::tick(true); // the charge screen: on a charger
             percent = battery_percent(percent);
             if sc.on && percent != shown {
                 shown = percent;

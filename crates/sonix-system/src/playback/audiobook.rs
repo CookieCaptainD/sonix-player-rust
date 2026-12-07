@@ -295,7 +295,8 @@ fn note_position_inner(mut seconds: f64, total: f64, mut force: bool) {
     }
     let Some(c) = g.as_mut() else { return };
     let t = now();
-    let due = force || c.last_save == 0 || t - c.last_save >= SAVE_EVERY_SECONDS;
+    let every = if crate::device::saver::dark() { crate::device::saver::DARK_REMEMBER_MS as i64 / 1000 } else { SAVE_EVERY_SECONDS };
+    let due = force || c.last_save == 0 || t - c.last_save >= every;
     // A paused book being polled must not keep rewriting the same row.
     if !due || c.last_saved_position == Some(seconds) {
         return;

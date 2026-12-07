@@ -151,6 +151,9 @@ struct Out {
     route: i64,
     route_check: u32,
     s24: Vec<i32>,
+    /// A deep queue may be cut back: the loop can put its decoder back over
+    /// what was rewound (decoded tracks; a WAV just lets it drain).
+    trims: bool,
 }
 
 impl Out {
@@ -166,6 +169,7 @@ impl Out {
             route: alsa_controls::output_key(), // what auto_set_output just applied
             route_check: 0,
             s24: Vec::new(),
+            trims: false,
         }
     }
 
@@ -274,7 +278,7 @@ impl Out {
     }
 
     fn write(&mut self, buf: &[u8], frames: usize) -> i64 {
-        pcm::write_recover(&mut self.pcm, buf, frames, self.channels, self.rate, self.bits, &mut self.period, &mut self.s24)
+        pcm::write_recover(&mut self.pcm, buf, frames, self.channels, self.rate, self.bits, &mut self.period, &mut self.s24, self.trims)
     }
 
     /// After a write: the probes. Ok(written), or Err(()) when the track ends
@@ -738,6 +742,8 @@ fn play_decoded(path: &str, format: Format) {
     let fb = (ch * (out_bits / 8)) as i64; // in the track's frames
     let bps = rate as f64 * fb as f64;
     let mut out = Out::new(p, period, ch, out_rate, out_bits);
+    out.trims = !passthrough;
+    let _ = pcm::take_rewound(); // a previous track's
     // The time stretcher, for audiobooks: 16-bit only.
     let mut stretch = if out_bits == 16 { Speed::new(ch, rate) } else { None };
     let mut health = Health::new();
@@ -831,6 +837,23 @@ fn play_decoded(path: &str, format: Format) {
                 continue;
             }
             Turn::Play => {}
+        }
+        // The deep queue was cut back (power-saving mode): the decoder goes
+        // back over the frames taken out of the card, as for a pause.
+        let rewound = pcm::take_rewound() as i64 * factor as i64;
+        if rewound > 0 {
+            let played = (bytes_played / fb) as u64;
+            let resume_at = played.saturating_sub(rewound as u64);
+            if dec.seek(resume_at) {
+                if let Some(s) = stretch.as_mut() {
+                    s.reset();
+                }
+                if let Some(d) = decim.as_mut() {
+                    d.reset();
+                }
+                bytes_played = resume_at as i64 * fb;
+                lock().current = bytes_played as f64 / bps;
+            }
         }
         if !out.check_route() {
             break;

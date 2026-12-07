@@ -4,6 +4,7 @@
 
 pub mod alsa_controls;
 pub mod decimate;
+pub mod deepbuf;
 pub mod eq;
 #[cfg(target_os = "linux")]
 pub mod external;

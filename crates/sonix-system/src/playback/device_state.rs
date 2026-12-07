@@ -13,6 +13,17 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 const REMEMBER_PERIOD_MS: u32 = 10_000;
+
+/// The running position's write: every 10 s, every few minutes while dark in
+/// the power-saving mode (pause, track changes and power-off still write at
+/// once).
+fn remember_period_ms() -> u32 {
+    if crate::device::saver::dark() {
+        crate::device::saver::DARK_REMEMBER_MS
+    } else {
+        REMEMBER_PERIOD_MS
+    }
+}
 const REMEMBER_MOVE_SECS: f64 = 1.0;
 const REMEMBER_RESTORE_GRACE_MS: u32 = 8000;
 const PREPARE_CB_MAX: usize = 4;
@@ -78,7 +89,7 @@ impl Remember {
         let changed = !same || status != self.status;
         // A position that moved while not playing is a seek.
         let drifted = same && self.pos >= 0.0 && status != Status::Playing && moved >= REMEMBER_MOVE_SECS;
-        let due = status == Status::Playing && now.wrapping_sub(self.saved_ms) >= REMEMBER_PERIOD_MS;
+        let due = status == Status::Playing && now.wrapping_sub(self.saved_ms) >= remember_period_ms();
         if !changed && !drifted && !due {
             return false;
         }
