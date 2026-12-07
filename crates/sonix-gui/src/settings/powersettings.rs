@@ -2,16 +2,23 @@
 //! standby, how full to charge, the LED, the key lock, and whether to switch
 //! itself off when left alone.
 
-use crate::lv::{self, font, sys::*, Obj, Ui, OPA_40, OPA_COVER};
+use crate::lv::{self, font, sys::*, Obj, Timer, Ui, OPA_40, OPA_COVER};
 use crate::screens;
 use crate::shell::gui::GuiConfig;
 use super::autosleep;
 use crate::shell::theme::STYLE_TEXT_DIM;
-use crate::shell::{settingsrow, switcher};
+use crate::shell::{pagetimer, settingsrow, switcher};
 use sonix_system::core::config;
 use sonix_system::core::lang::tr;
+use sonix_system::device::system::current::{self, Average, Source};
 use sonix_system::device::system::set_key_lock;
 use sonix_system::device::{axpcharge, led, power};
+use std::sync::Mutex;
+use std::time::Instant;
+
+/// How often the current readout is refreshed, only while the page is on
+/// screen and the display lit: a couple of sysfs reads, nothing more.
+const CURRENT_POLL_MS: u32 = 2000;
 
 /// 80 to 100 in fives. Stopping short of full is what keeps a lithium cell
 /// healthy if the device mostly lives on the charger.
@@ -64,9 +71,16 @@ struct W {
     /// The R1's two, instead of the slider.
     axp_limit_switch: Option<Obj>,
     axp_current_switch: Option<Obj>,
+    current_value: Option<Obj>,
+    current_note: Option<Obj>,
 }
 
+/// The running average and when it was last fed.
+static AVG: Mutex<(Average, Option<Instant>)> = Mutex::new((Average::NEW, None));
+
 static W: Ui<W> = Ui::new(W {
+    current_value: None,
+    current_note: None,
     charge_value: None,
     auto_off_switch: None,
     auto_off_value: None,
@@ -222,6 +236,50 @@ fn changed() {
     refresh_labels();
 }
 
+/// The value ("123 mA", charging marked) and the note under it.
+/// `charging` for no reading: an estimate from the run time has none then.
+fn current_texts(r: Option<current::Reading>, avg: Option<i32>, charging: bool) -> (String, String) {
+    let Some(r) = r else {
+        return if charging { (format!("– ({})", tr("power_current_charging")), String::new()) } else { ("–".into(), tr("power_current_none")) };
+    };
+    let value = if r.ma < 0 { format!("{} mA ({})", -r.ma, tr("power_current_charging")) } else { format!("{} mA", r.ma) };
+    let mut note = avg.map_or_else(String::new, |a| format!("{} {} mA", tr("power_current_avg"), a.abs()));
+    if r.source == Source::Estimate {
+        note.push('\n');
+        note.push_str(&tr("power_current_estimate"));
+    }
+    (value, note)
+}
+
+fn current_refresh() {
+    // A lit page only: with the display off nobody reads it.
+    if !power::screen_is_on() {
+        return;
+    }
+    let r = current::read();
+    let avg = r.map(|r| {
+        let mut g = AVG.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let dt = g.1.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
+        g.1 = Some(now);
+        g.0.add(r.ma, dt)
+    });
+    let (value, note) = current_texts(r, avg, sonix_system::device::system::read_battery_charging());
+    let w = W.get();
+    if let Some(v) = w.current_value {
+        v.text(&value);
+    }
+    if let Some(n) = w.current_note {
+        n.text(&note);
+    }
+}
+
+fn current_reset() {
+    let mut g = AVG.lock().unwrap_or_else(|e| e.into_inner());
+    g.0.reset();
+    g.1 = None;
+}
+
 fn note(parent: Obj, text: &str) -> Obj {
     let n = Obj::label(parent);
     n.long_mode(LV_LABEL_LONG_MODE_WRAP);
@@ -245,6 +303,16 @@ pub fn init(cfg: &GuiConfig) {
     });
     let container = settingsrow::page(screen, cfg, "power");
     let mut w = W::default();
+
+    // What the battery delivers right now, and its average: read only while
+    // this page is on screen (pagetimer) and lit. A tap starts the average
+    // over, for measuring one setting against another.
+    let (_, value) = settingsrow::add(container, "power_current", true, |_| {
+        current_reset();
+        current_refresh();
+    });
+    w.current_value = value;
+    w.current_note = Some(note(container, ""));
 
     // Suspend-to-RAM standby: suspends the player a while after the screen
     // goes off to save battery, and playback resumes on wake. On by default.
@@ -359,6 +427,9 @@ pub fn init(cfg: &GuiConfig) {
     // standby option.
     apply();
     refresh_labels();
+
+    let t = Timer::new(CURRENT_POLL_MS, |_| current_refresh());
+    pagetimer::bind(t, screen, None);
 }
 
 #[cfg(test)]
@@ -379,5 +450,18 @@ mod tests {
         assert_eq!(standby_after_index_of(1000), 5);
         assert_eq!(standby_after_index_of(7200), 7);
         assert_eq!(standby_after_index_of(99999), 7);
+    }
+
+    #[test]
+    fn current_readout() {
+        use current::Reading;
+        let (v, n) = current_texts(Some(Reading { ma: 123, source: Source::CurrentNow }), Some(118), false);
+        assert_eq!(v, "123 mA");
+        assert!(n.ends_with("118 mA"), "{n}");
+        let (v, n) = current_texts(Some(Reading { ma: -450, source: Source::Estimate }), Some(-440), true);
+        assert!(v.starts_with("450 mA ("), "{v}");
+        assert!(n.contains("440 mA\n"), "{n}");
+        assert_eq!(current_texts(None, None, false).0, "–");
+        assert!(current_texts(None, None, true).0.starts_with("– ("));
     }
 }

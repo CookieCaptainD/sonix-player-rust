@@ -4,6 +4,7 @@
 //! comes in through [`Hooks`].
 
 pub mod battery;
+pub mod current;
 pub mod input;
 pub mod storage;
 
