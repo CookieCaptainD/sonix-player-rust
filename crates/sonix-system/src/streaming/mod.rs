@@ -5,6 +5,7 @@ pub mod cachecore;
 pub mod onair;
 pub mod opml;
 pub mod podcast;
+pub mod podcastauto;
 pub mod podcastcache;
 pub mod podcastdl;
 pub mod podcastrss;
