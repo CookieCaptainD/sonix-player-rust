@@ -153,6 +153,19 @@ fn list_block_devices() {
     crate::log_err!("storage: block devices present: {}", names.join(" "));
 }
 
+/// The SD slot loses power in suspend (keep_power_in_suspend=0), so a card
+/// swapped while asleep can be present at wake with no kernel re-enumeration
+/// and no /dev/mmcblk* node. Poking rescan asks the MMC host to look again.
+fn rescan_mmc() {
+    for path in [
+        "/sys/class/mmc_host/mmc0/rescan",
+        "/sys/class/mmc_host/mmc1/rescan",
+        "/sys/class/mmc_host/mmc2/rescan",
+    ] {
+        let _ = std::fs::write(path, b"1");
+    }
+}
+
 /// statvfs, then a file actually created: FUSE can claim to be writable.
 fn mount_is_writable(mount_point: &str) -> bool {
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -359,9 +372,31 @@ pub fn recheck_card() {
         return;
     }
     let Some(cfg) = c.cfg.clone() else { return };
-    if pick_sd_device(&cfg).is_none() {
+    let mut dev = pick_sd_device(&cfg);
+    if dev.is_none() {
+        // A card swapped while the slot was unpowered during suspend can be
+        // present at wake with no /dev/mmcblk* node and no hotplug event.
+        let lost_card = card_attached() || (!c.root.is_empty() && is_mounted(&c.root));
         detach();
-        return;
+        if !lost_card {
+            return;
+        }
+        rescan_mmc();
+        for _ in 0..10 {
+            drop(c);
+            std::thread::sleep(Duration::from_millis(300));
+            c = card();
+            if c.released || usb::storage_active() {
+                return;
+            }
+            dev = pick_sd_device(&cfg);
+            if dev.is_some() {
+                break;
+            }
+        }
+        if dev.is_none() {
+            return;
+        }
     }
     crate::log_err!("storage: the card is not readable; putting it back");
     detach();
@@ -372,6 +407,9 @@ pub fn recheck_card() {
         let root = c.root.clone();
         attach(&root);
         crate::log_err!("storage: the card is back on {root}");
+        if let Some(f) = hooks().notify {
+            f("sd_card_inserted");
+        }
     }
 }
 
