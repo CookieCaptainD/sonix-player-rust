@@ -114,6 +114,10 @@ fn hide_receiver() {
 fn apply_command(cmd: Command) {
     match cmd {
         Command::Play { path, position } => {
+            // Pause local playback before DLNA takes over the output.
+            if !dlna::owns_playback() && audio::status() == audio::Status::Playing {
+                audio::pause();
+            }
             // A queue of exactly one track: the real queue lives on the phone,
             // which sends the next track when this one ends. With one entry,
             // auto-advance stops instead of picking something from the library.
