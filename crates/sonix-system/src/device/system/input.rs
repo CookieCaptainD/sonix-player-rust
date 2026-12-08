@@ -338,8 +338,8 @@ impl Node {
     fn run_mapped(&self, b: Option<Button>) {
         match self.action(b) {
             Action::PlayPause => key(Key::PlayPause),
-            Action::Prev => key(Key::Prev),
-            Action::Next => key(Key::Next),
+            Action::Prev => key(Key::ChapterPrev),
+            Action::Next => key(Key::ChapterNext),
             Action::VolumeUp => apply_volume_step(KEY_VOLUMEUP),
             Action::VolumeDown => apply_volume_step(KEY_VOLUMEDOWN),
             Action::None => {}
