@@ -51,6 +51,16 @@ const STANDBY_AFTER: [(i32, &str); 8] = [
     (7200, "power_2_hours"),
 ];
 
+/// How often the R1 wakes from standby to look for a USB cable.
+/// Saved in seconds under [power] usb_wake_check_seconds; 0 turns it off.
+const USB_WAKE_AFTER: [(i32, &str); 4] = [
+    (0, "power_usb_wake_off"),
+    (15, "power_usb_wake_15s"),
+    (30, "power_usb_wake_30s"),
+    (60, "power_usb_wake_60s"),
+];
+const USB_WAKE_DEFAULT_INDEX: usize = 2;
+
 /// The standby card while standby is off: as low as a toggle with pills under
 /// it when they are folded away, the switch and the card's padding and
 /// nothing else.
@@ -69,6 +79,10 @@ struct W {
     standby_switch: Option<Obj>,
     standby_value: Option<Obj>,
     standby_card: Option<Obj>,
+    usb_wake_switch: Option<Obj>,
+    usb_wake_value: Option<Obj>,
+    usb_wake_slider: Option<Obj>,
+    usb_wake_card: Option<Obj>,
     /// The R1's two, instead of the slider.
     axp_limit_switch: Option<Obj>,
     axp_current_switch: Option<Obj>,
@@ -97,6 +111,10 @@ static W: Ui<W> = Ui::new(W {
     standby_switch: None,
     standby_value: None,
     standby_card: None,
+    usb_wake_switch: None,
+    usb_wake_value: None,
+    usb_wake_slider: None,
+    usb_wake_card: None,
     axp_limit_switch: None,
     axp_current_switch: None,
     saver_switch: None,
@@ -153,6 +171,17 @@ fn standby_after_index() -> usize {
     standby_after_index_of(get_int("standby_mem_seconds", STANDBY_AFTER[0].0 as i64))
 }
 
+fn usb_wake_index() -> usize {
+    let fallback = if axpcharge::applies() { USB_WAKE_AFTER[USB_WAKE_DEFAULT_INDEX].0 as i64 } else { 0 };
+    let seconds = get_int("usb_wake_check_seconds", fallback);
+    let norm = USB_WAKE_AFTER
+        .iter()
+        .find(|s| seconds <= s.0 as i64)
+        .map(|s| s.0)
+        .unwrap_or(USB_WAKE_AFTER.last().unwrap().0);
+    USB_WAKE_AFTER.iter().position(|s| s.0 == norm).unwrap_or(0)
+}
+
 // --- applying them ---
 
 /// Pushes the saved values into the power manager. Called at startup so the
@@ -179,6 +208,9 @@ pub fn apply() {
     // player shortly after the screen goes off.
     power::set_standby_enabled(get_bool("standby_mem", true));
     power::set_standby_after(STANDBY_AFTER[standby_after_index()].0 as u32);
+
+    // The cable check is a standby-only wake; 0 leaves it off.
+    power::set_usb_wake_check(USB_WAKE_AFTER[usb_wake_index()].0 as u32);
 
     // The LED master switch comes first: with it off there is nothing for the
     // standby option to turn off, and led keeps the charge indicator alive on
@@ -245,6 +277,17 @@ fn refresh_labels() {
     settingsrow::toggle_slider_expanded(w.standby_card, standby);
     if let (false, Some(c)) = (standby, w.standby_card) {
         c.height(STANDBY_CLOSED_H);
+    }
+
+    // The cable check, like standby: interval slider only meaningful while on.
+    if w.usb_wake_card.is_some() {
+        let idx = usb_wake_index();
+        let on = USB_WAKE_AFTER[idx].0 > 0;
+        checked(w.usb_wake_switch, on);
+        if let Some(v) = w.usb_wake_value {
+            v.text(&tr(USB_WAKE_AFTER[idx].1));
+        }
+        settingsrow::toggle_slider_expanded(w.usb_wake_card, on);
     }
 
     // One card: the slider is only on it while the toggle is on.
@@ -438,10 +481,41 @@ pub fn init(cfg: &GuiConfig) {
     (w.standby_card, w.standby_switch, w.standby_value) = (Some(card), Some(sw), Some(value));
     note(container, &tr("power_standby_mem_note"));
 
+    // While it sleeps, the R1 wakes briefly to check for a USB cable.
+    let pmic = axpcharge::applies();
+    if pmic {
+        let (card, sw, value, slider) = settingsrow::toggle_slider(
+            container,
+            "power_usb_wake",
+            USB_WAKE_AFTER.len() as i32,
+            |e| {
+                let on = e.target().checked();
+                let idx = usb_wake_index();
+                let seconds = if on {
+                    let i = if USB_WAKE_AFTER[idx].0 == 0 { USB_WAKE_DEFAULT_INDEX } else { idx };
+                    if let Some(sl) = W.get().usb_wake_slider { sl.slider_value(i as i32, false); }
+                    USB_WAKE_AFTER[i].0
+                } else {
+                    0
+                };
+                set_int("usb_wake_check_seconds", seconds as i64);
+                changed();
+            },
+            |e| {
+                let i = (e.target().get_slider_value().max(0) as usize).min(USB_WAKE_AFTER.len() - 1);
+                set_int("usb_wake_check_seconds", USB_WAKE_AFTER[i].0 as i64);
+                changed();
+            },
+        );
+        slider.slider_value(usb_wake_index() as i32, false);
+        (w.usb_wake_card, w.usb_wake_switch, w.usb_wake_value, w.usb_wake_slider) =
+            (Some(card), Some(sw), Some(value), Some(slider));
+        note(container, &tr("power_usb_wake_note"));
+    }
+
     // The R1 charges through its PMIC, which takes a lower target voltage and
     // a lower current rather than a percentage: two switches there, the
     // slider everywhere else.
-    let pmic = axpcharge::applies();
     if pmic {
         let (_, s) = settingsrow::toggle(container, "power_charge_limit_80", |e| {
             set_bool("charge_limit_80", e.target().checked());
