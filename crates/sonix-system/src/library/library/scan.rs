@@ -665,8 +665,9 @@ const SCAN_LOG_EVERY: i32 = 200;
 const PATH_MAX: usize = 512;
 const CUE_CLAIMED_MAX: usize = 16;
 /// Raised whenever what a sheet is taken to cut up changes. Version 1: a
-/// sheet over files split one per track claims none of them.
-const CUE_STATE_VERSION: i32 = 1;
+/// sheet over files split one per track claims none of them. Version 2: GBK/
+/// CP936 sheets are transcoded to UTF-8.
+const CUE_STATE_VERSION: i32 = 2;
 const RETAG_SLICE: i64 = 64;
 /// audiobookdb's folder at the root of the card.
 pub const AUDIOBOOKS_FOLDER: &str = "Audiobooks";

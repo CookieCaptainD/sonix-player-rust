@@ -17,7 +17,8 @@
 //! timestamps are dropped, and an unreadable sheet is simply "not a sheet".
 //! A WAV with RIFF markers stands in for a sheet of its own.
 //!
-//! Text is taken as UTF-8; bytes that are not (a Latin-1 sheet) become U+FFFD.
+//! Text is taken as UTF-8; a non-UTF-8 sheet is tried as GBK/CP936 and kept as
+//! raw bytes only when neither decoding fits.
 
 use crate::core::utils::has_extension;
 use std::fs::File;
@@ -304,6 +305,71 @@ fn fgets(r: &mut impl BufRead, line: &mut Vec<u8>) -> Option<bool> {
     }
 }
 
+#[cfg(unix)]
+fn iconv_all(from: &[u8], input: &[u8]) -> Option<Vec<u8>> {
+    unsafe {
+        let cd = libc::iconv_open(b"UTF-8\0".as_ptr() as *const _, from.as_ptr() as *const _);
+        if cd as isize == -1 {
+            return None;
+        }
+        let mut out = vec![0u8; input.len().saturating_mul(4).saturating_add(1)];
+        let mut inbuf = input.as_ptr() as *mut libc::c_char;
+        let mut inleft = input.len();
+        let mut outbuf = out.as_mut_ptr() as *mut libc::c_char;
+        let mut outleft = out.len().saturating_sub(1);
+        let r = libc::iconv(cd, &mut inbuf, &mut inleft, &mut outbuf, &mut outleft);
+        libc::iconv_close(cd);
+        if r == usize::MAX || inleft != 0 {
+            return None;
+        }
+        let written = out.len().saturating_sub(1).saturating_sub(outleft);
+        out.truncate(written);
+        Some(out)
+    }
+}
+
+#[cfg(unix)]
+fn gbk_roundtrip(original: &[u8], converted: &[u8]) -> bool {
+    unsafe {
+        let cd = libc::iconv_open(b"GBK\0".as_ptr() as *const _, b"UTF-8\0".as_ptr() as *const _);
+        if cd as isize == -1 {
+            return false;
+        }
+        let mut back = vec![0u8; original.len().saturating_add(1)];
+        let mut inbuf = converted.as_ptr() as *mut libc::c_char;
+        let mut inleft = converted.len();
+        let mut outbuf = back.as_mut_ptr() as *mut libc::c_char;
+        let mut outleft = back.len();
+        let r = libc::iconv(cd, &mut inbuf, &mut inleft, &mut outbuf, &mut outleft);
+        libc::iconv_close(cd);
+        if r == usize::MAX || inleft != 0 {
+            return false;
+        }
+        let written = back.len().saturating_sub(outleft);
+        written == original.len() && &back[..written] == original
+    }
+}
+
+fn decode_cue_bytes(mut input: &[u8]) -> Vec<u8> {
+    // A UTF-8 BOM at the start is not content.
+    if input.starts_with(b"\xEF\xBB\xBF") {
+        input = &input[3..];
+    }
+    if std::str::from_utf8(input).is_ok() {
+        return input.to_vec();
+    }
+    #[cfg(unix)]
+    {
+        if let Some(out) = iconv_all(b"GBK\0", input) {
+            if gbk_roundtrip(input, &out) {
+                return out;
+            }
+        }
+    }
+    // Fall back to raw bytes when neither transcoding succeeds.
+    input.to_vec()
+}
+
 /// Parses the sheet at `cue_path` (or a WAV with markers). `None` when it is
 /// not a usable sheet: no FILE, no track with an INDEX, or the audio file it
 /// names is not there.
@@ -314,7 +380,10 @@ pub fn parse(cue_path: &str) -> Option<CueSheet> {
     if wav_has_markers(cue_path) {
         return parse_wav(cue_path);
     }
-    let mut r = BufReader::new(File::open(cue_path).ok()?);
+    let mut raw = Vec::new();
+    File::open(cue_path).ok()?.read_to_end(&mut raw).ok()?;
+    let text = decode_cue_bytes(&raw);
+    let mut r = BufReader::new(std::io::Cursor::new(text));
     let mut out = CueSheet::default();
     let mut file_field: Option<String> = None;
     // A track counts only once an INDEX 01 places it.
@@ -324,7 +393,7 @@ pub fn parse(cue_path: &str) -> Option<CueSheet> {
     // track (data, over the cap) still opens a track scope.
     let mut in_track = false;
     let mut line = Vec::with_capacity(LINE_MAX);
-    let (mut first_line, mut discard_rest) = (true, false);
+    let mut discard_rest = false;
 
     for _ in 0..MAX_LINES {
         let Some(complete) = fgets(&mut r, &mut line) else { break };
@@ -338,11 +407,7 @@ pub fn parse(cue_path: &str) -> Option<CueSheet> {
         while line.last().is_some_and(|&c| c == b'\n' || c == b'\r') {
             line.pop();
         }
-        let mut p = &line[..];
-        if first_line {
-            first_line = false;
-            p = p.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(p); // UTF-8 BOM
-        }
+        let p = &line[..];
         let (command, args) = next_keyword(p, 16);
         match command.as_str() {
             "" => {}
@@ -782,6 +847,39 @@ mod tests {
         // An implicit first track; 31 s is too close to 30 s; 58 s too near the end.
         let got: Vec<_> = s.tracks.iter().map(|t| (t.number, t.begin_ms, t.end_ms, t.title.as_str())).collect();
         assert_eq!(got, [(1, 0, 10_000, ""), (2, 10_000, 30_000, ""), (3, 30_000, 0, "Side B")]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gbk_sheet_is_transcoded() {
+        let d = dir("gbk");
+        let wav_name = "专辑.wav";
+        std::fs::write(format!("{d}/{wav_name}"), b"x").unwrap();
+        // GBK/CP936-encoded sheet (not valid UTF-8).
+        let mut cue: Vec<u8> = Vec::new();
+        cue.extend_from_slice(b"REM GENRE \"\xB8\xE8\xC7\xFA\"\n");
+        cue.extend_from_slice(b"PERFORMER \"\xB8\xE8\xCA\xD6\"\n");
+        cue.extend_from_slice(b"TITLE \"\xD7\xA8\xBC\xAD\"\n");
+        cue.extend_from_slice(b"FILE \"\xD7\xA8\xBC\xAD.wav\" WAVE\n");
+        cue.extend_from_slice(b"  TRACK 01 AUDIO\n");
+        cue.extend_from_slice(b"    TITLE \"\xB5\xDA\xD2\xBB\xCA\xD7\"\n");
+        cue.extend_from_slice(b"    INDEX 01 00:00:00\n");
+        cue.extend_from_slice(b"  TRACK 02 AUDIO\n");
+        cue.extend_from_slice(b"    TITLE \"\xB5\xDA\xB6\xFE\xCA\xD7\"\n");
+        cue.extend_from_slice(b"    INDEX 01 03:00:00\n");
+        let p = format!("{d}/专辑.cue");
+        std::fs::write(&p, cue).unwrap();
+
+        let s = parse(&p).unwrap();
+        assert_eq!(s.tracks.len(), 2);
+        assert_eq!(s.album, "专辑");
+        assert_eq!(s.performer, "歌手");
+        assert_eq!(s.genre, "歌曲");
+        assert_eq!(s.audio_path, format!("{d}/{wav_name}"));
+        assert_eq!(s.tracks[0].title, "第一首");
+        assert_eq!(s.tracks[1].title, "第二首");
+        assert_eq!((s.tracks[0].begin_ms, s.tracks[1].begin_ms), (0, 180_000));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
