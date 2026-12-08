@@ -178,26 +178,63 @@ pub fn installed_version() -> String {
     sysinfo::versions().os_version
 }
 
-/// "1.0.2", "v1.0.2", "1.0.2-r1": up to four numbers; None without one.
-pub fn parse_version(text: &str) -> Option<[i64; 4]> {
+/// Parsed OTA version: up to four numeric parts and an optional prerelease mark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OtaVersion {
+    pub parts: [i64; 4],
+    /// A `-` suffix means this is lower than the matching release.
+    pub prerelease: bool,
+}
+
+/// "1.0.2", "v1.0.2", "1.0.2-dev": up to four numbers; None without one.
+pub fn parse_version(text: &str) -> Option<OtaVersion> {
     let t = text.strip_prefix(['v', 'V']).unwrap_or(text);
-    if !t.starts_with(|c: char| c.is_ascii_digit()) {
+    let bytes = t.as_bytes();
+    if bytes.first().is_none_or(|c| !c.is_ascii_digit()) {
         return None;
     }
-    let mut out = [0i64; 4];
-    let mut rest = t;
-    for slot in out.iter_mut() {
-        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-        if end == 0 {
+    let mut out = OtaVersion::default();
+    let mut p = 0usize;
+    for i in 0..4 {
+        let start = p;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        out.parts[i] = t[start..p].parse().unwrap_or(i64::MAX);
+        if p >= bytes.len() || bytes[p] != b'.' {
             break;
         }
-        *slot = rest[..end].parse().unwrap_or(i64::MAX);
-        match rest[end..].strip_prefix('.') {
-            Some(r) => rest = r,
-            None => break,
+        p += 1; // skip '.'
+        if p >= bytes.len() || !bytes[p].is_ascii_digit() {
+            p -= 1; // leave p at '.' so suffix scan sees it
+            break;
+        }
+    }
+    // A '-' anywhere in the suffix marks a prerelease (e.g. 1.3.1-dev).
+    // A '+' stops the scan without marking prerelease.
+    let mut s = p;
+    while s < bytes.len() {
+        match bytes[s] {
+            b'-' => {
+                out.prerelease = true;
+                break;
+            }
+            b'+' => break,
+            _ => s += 1,
         }
     }
     Some(out)
+}
+
+fn version_cmp(a: &OtaVersion, b: &OtaVersion) -> std::cmp::Ordering {
+    match a.parts.cmp(&b.parts) {
+        std::cmp::Ordering::Equal => match (a.prerelease, b.prerelease) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => std::cmp::Ordering::Equal,
+        },
+        other => other,
+    }
 }
 
 /// Cut at `max` bytes without splitting a character.
@@ -221,7 +258,7 @@ pub fn pick_release(body: &str, installed: &str, stem: &str) -> Result<Release, 
         return Err(Outcome::CheckFailed);
     }
     let wanted = format!("{stem}.upt");
-    let mut best = parse_version(installed).unwrap_or([0; 4]);
+    let mut best = parse_version(installed).unwrap_or_default();
     let mut found = None;
     for rel in doc.items(root) {
         if doc.obj_bool(rel, "draft", true) || doc.obj_bool(rel, "prerelease", true) {
@@ -229,7 +266,7 @@ pub fn pick_release(body: &str, installed: &str, stem: &str) -> Result<Release, 
         }
         let Some(tag) = doc.obj_str(rel, "tag_name") else { continue };
         let Some(version) = parse_version(&tag) else { continue };
-        if version <= best {
+        if version_cmp(&version, &best).is_le() {
             continue;
         }
         let asset = doc.get(rel, "assets").and_then(|assets| {
@@ -468,9 +505,27 @@ mod tests {
 
     #[test]
     fn versions_and_pick() {
-        assert_eq!(parse_version("v1.0.2-r1"), Some([1, 0, 2, 0]));
-        assert_eq!(parse_version("2"), Some([2, 0, 0, 0]));
+        let v = |s: &str| parse_version(s).unwrap();
+        assert_eq!(v("v1.0.2-r1").parts, [1, 0, 2, 0]);
+        assert!(v("v1.0.2-r1").prerelease);
+        assert_eq!(v("2").parts, [2, 0, 0, 0]);
+        assert!(!v("2").prerelease);
         assert_eq!(parse_version("beta"), None);
+
+        // Development builds must not block the matching final release.
+        assert_eq!(version_cmp(&v("1.3.0"), &v("1.3.1")), std::cmp::Ordering::Less);
+        assert_eq!(version_cmp(&v("v1.3.1"), &v("1.3.1")), std::cmp::Ordering::Equal);
+        assert_eq!(version_cmp(&v("1.3.1"), &v("1.3.1.0")), std::cmp::Ordering::Equal);
+        assert_eq!(version_cmp(&v("1.3.1-dev"), &v("1.3.1")), std::cmp::Ordering::Less);
+        assert_eq!(version_cmp(&v("1.3.0"), &v("1.3.1-dev")), std::cmp::Ordering::Less);
+        assert_eq!(version_cmp(&v("1.3.1-dev"), &v("1.3.1-dev.abc")), std::cmp::Ordering::Equal);
+        assert_eq!(version_cmp(&v("1.3.1-dev.abc"), &v("1.3.1")), std::cmp::Ordering::Less);
+        assert_eq!(version_cmp(&v("1.3.1"), &v("1.3.1-dev")), std::cmp::Ordering::Greater);
+
+        // Unknown installed version is treated as 0.0.0.0 (not newer).
+        assert!(version_cmp(&parse_version("unknown").unwrap_or_default(), &v("1.3.1")).is_lt());
+        assert!(version_cmp(&v("1.3.1"), &parse_version("unknown").unwrap_or_default()).is_gt());
+
         let body = r#"[
           {"tag_name":"v1.3","draft":false,"prerelease":true,"assets":[]},
           {"tag_name":"v1.2","name":"","draft":false,"prerelease":false,"body":"Fixes",
@@ -486,6 +541,9 @@ mod tests {
         assert_eq!((r.tag.as_str(), r.name.as_str(), r.notes.as_str(), r.size), ("v1.2", "v1.2", "Fixes", 1234));
         assert_eq!(r.sha256.len(), 64);
         assert_eq!(pick_release(body, "1.2", "r1"), Err(Outcome::UpToDate));
+        // A dev build must still be offered the matching final release.
+        let r = pick_release(body, "1.2-dev", "r1").unwrap();
+        assert_eq!(r.tag, "v1.2");
         assert_eq!(cut_utf8("aä", 2), "a");
     }
 }
