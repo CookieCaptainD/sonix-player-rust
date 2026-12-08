@@ -99,6 +99,7 @@ fn mode_to_wire(m: Mode) -> i32 {
         Mode::RepeatOne => mode::REPEAT_ONE,
         Mode::Shuffle => mode::SHUFFLE,
         Mode::ShuffleRepeat => mode::SHUFFLE_REPEAT,
+        Mode::StopAfterTrack => mode::STOP_AFTER_TRACK,
         _ => mode::NORMAL,
     }
 }
@@ -109,6 +110,7 @@ fn wire_to_mode(w: i32) -> Mode {
         mode::REPEAT_ONE => Mode::RepeatOne,
         mode::SHUFFLE => Mode::Shuffle,
         mode::SHUFFLE_REPEAT => Mode::ShuffleRepeat,
+        mode::STOP_AFTER_TRACK => Mode::StopAfterTrack,
         _ => Mode::Normal,
     }
 }
