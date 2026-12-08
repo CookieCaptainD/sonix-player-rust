@@ -15,6 +15,7 @@ pub use modes::queue_position;
 pub use sheet::*;
 pub use track::{backdrop_image, cover_copy, cover_image, current_podcast_feed};
 pub use transport::{key_chapter_next, key_chapter_prev, key_next, key_play_pause, key_prev, key_seek, key_seek_end, screen_next, screen_prev};
+pub(crate) use transport::{speed_current_permille, speed_pick};
 
 use layout::{chrome_accent, playing_local_file};
 use modes::*;

@@ -13,7 +13,7 @@ use crate::flappybird::flappybird;
 use crate::gearboy::{gearboypage, gearboyplay, gearboysettings};
 use crate::library::{audiobookextras, audiobooks, browser, filespage, imageview, libraryscan, medialist, music, playlistpage, search, textview};
 use crate::lv::{self, font, sys::*, Image, Obj, Timer, Ui, OPA_60, SIZE_CONTENT};
-use crate::nowplaying::{chapters, coverflow, lyricsearch, player, trackmenu};
+use crate::nowplaying::{chapters, coverflow, lyricsearch, player, speedpage, trackmenu};
 use crate::screens;
 use crate::settings::{appearance, ccsettings, devoptions, kblayoutpage, language, musicsettings, powersettings, processespage, remap, screensaver, settings, systempage, timeset};
 use crate::streaming::{qobuzart, radiopage, streaming};
@@ -604,6 +604,7 @@ pub fn init(cfg: &GuiConfig) {
     audiobooks::init(cfg);
     chapters::init(cfg);
     lyricsearch::init(cfg);
+    speedpage::init(cfg);
     trackmenu::init(cfg);
 
     // The leftward swipe that pulls the player in works on the browsing

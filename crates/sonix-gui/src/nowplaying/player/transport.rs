@@ -13,7 +13,7 @@ fn speed_is_podcast() -> bool {
     PODCAST_MODE.get() && !AUDIOBOOK_MODE.get()
 }
 
-fn speed_current_permille() -> i32 {
+pub(crate) fn speed_current_permille() -> i32 {
     if speed_is_podcast() {
         podcastmod::speed_permille()
     } else {
@@ -28,7 +28,8 @@ pub(super) fn update_speed_button() {
     i.tint(if normal { crate::lv::rgb(100, 100, 100) } else { chrome_accent() });
 }
 
-fn speed_pick(permille: i32) {
+pub(crate) fn speed_pick(permille: i32) {
+    let permille = permille.clamp(250, 4000);
     let p = if speed_is_podcast() {
         podcastmod::set_speed_permille(permille);
         podcastmod::speed_permille()
@@ -39,16 +40,6 @@ fn speed_pick(permille: i32) {
     // Straight to the playback thread: heard within a period.
     audio::set_speed(p as f64 / 1000.0);
     update_speed_button();
-}
-
-/// A choice between alternatives: the current one ticked.
-fn speed_menu(anchor: Obj) {
-    const CHOICES: [(i32, &str); 7] =
-        [(500, "0.5x"), (750, "0.75x"), (1000, "1.0x"), (1250, "1.25x"), (1500, "1.5x"), (1750, "1.75x"), (2000, "2.0x")];
-    let current = speed_current_permille();
-    let items: Vec<popover::Item> =
-        CHOICES.iter().map(|&(v, l)| popover::Item::new(l, move || speed_pick(v)).checked(v == current)).collect();
-    popover::show(anchor, &items);
 }
 
 /// The mode's icon in the accent of the moment, grey when off.
@@ -409,8 +400,8 @@ pub(super) fn repeat_clicked() {
     update_repeat_button();
 }
 
-pub(super) fn speed_clicked(anchor: Obj) {
-    speed_menu(anchor);
+pub(super) fn speed_clicked(_anchor: Obj) {
+    crate::nowplaying::speedpage::open();
 }
 
 /// The bar under the finger: the poll and the smoothing must not fight it;
