@@ -15,7 +15,7 @@ use crate::library::{audiobookextras, audiobooks, browser, filespage, imageview,
 use crate::lv::{self, font, sys::*, Image, Obj, Timer, Ui, OPA_60, SIZE_CONTENT};
 use crate::nowplaying::{chapters, coverflow, lyricsearch, player, trackmenu};
 use crate::screens;
-use crate::settings::{appearance, ccsettings, devoptions, kblayoutpage, language, musicsettings, powersettings, processespage, remap, screensaver, settings, systempage, timeset};
+use crate::settings::{accentpage, appearance, ccsettings, devoptions, kblayoutpage, language, musicsettings, powersettings, processespage, remap, screensaver, settings, systempage, timeset};
 use crate::streaming::{qobuzart, radiopage, streaming};
 use crate::wireless::{airplay, dlna, sonixlink, wifisettings, wifitransfer, wireless};
 use sonix_system::audio::usbdac;
@@ -589,6 +589,7 @@ pub fn init(cfg: &GuiConfig) {
     systempage::init(cfg);
     // appearance::init builds the boot-logo page its row carries first.
     appearance::init(cfg);
+    accentpage::init(cfg); // after appearance: its swatch carries the screen
     language::init(cfg);
     libraryscan::init(cfg);
     msebsettings::init(cfg); // before musicsettings: the MSEB page hangs its gear off it

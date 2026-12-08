@@ -32,6 +32,8 @@ pub static STYLE_SWITCH_CHECKED: Style = Style::new(); // switch indicator, on s
 /// A plain accent fill, for anything that must follow the accent without the
 /// page repainting it: a hand-set colour is a snapshot of the accent then.
 pub static STYLE_ACCENT_BG: Style = Style::new();
+/// Foreground for text/icons drawn on an accent fill.
+pub static STYLE_ON_ACCENT: Style = Style::new();
 /// A slider's unfilled part: secondary text at low opacity.
 pub static STYLE_SLIDER_TRACK: Style = Style::new();
 
@@ -85,6 +87,8 @@ const TINT_STRENGTH_LIGHT: f32 = 0.15;
 static DARK_SELECTED: Ui<bool> = Ui::new(true);
 static DYNAMIC_TINT: Ui<bool> = Ui::new(false);
 static ACCENT_INDEX: Ui<usize> = Ui::new(0);
+static CUSTOM_ACTIVE: Ui<bool> = Ui::new(false);
+static CUSTOM_COLOR: Ui<lv_color_t> = Ui::new(lv::rgb(53, 132, 228));
 static ACTIVE: Ui<Palette> = Ui::new(DARK);
 
 static REFRESH_CBS: UiRef<Vec<fn()>> = UiRef::new(Vec::new());
@@ -95,6 +99,91 @@ pub fn accent_preset(index: i32) -> lv_color_t {
 
 pub fn get_accent() -> i32 {
     ACCENT_INDEX.get() as i32
+}
+
+pub fn is_custom() -> bool { CUSTOM_ACTIVE.get() }
+pub fn custom_color() -> lv_color_t { CUSTOM_COLOR.get() }
+pub fn accent_color() -> lv_color_t { ACTIVE.get().accent }
+
+fn linear_channel(ch: u8) -> f32 {
+    let c = ch as f32 / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+fn relative_luminance(c: lv_color_t) -> f32 {
+    0.2126 * linear_channel(c.red) + 0.7152 * linear_channel(c.green) + 0.0722 * linear_channel(c.blue)
+}
+
+/// Foreground for text/icon on an accent fill (WCAG-ish, matches C).
+pub fn on_color(background: lv_color_t) -> lv_color_t {
+    if relative_luminance(background) < 0.30 { lv::WHITE } else { lv::BLACK }
+}
+pub fn on_accent() -> lv_color_t { on_color(ACTIVE.get().accent) }
+
+/// HSV to RGB. hue 0..359, sat/val 0..255.
+pub fn hsv(hue: u16, sat: u8, val: u8) -> lv_color_t {
+    if sat == 0 { return lv::rgb(val, val, val); }
+    let h = (hue % 360) as u32;
+    let region = h / 60;
+    let f = ((h % 60) * 255 + 30) / 60;
+    let (s, v) = (sat as u32, val as u32);
+    let p = v * (255 - s) / 255;
+    let q = v * (255 - s * f / 255) / 255;
+    let t = v * (255 - s * (255 - f) / 255) / 255;
+    let (r, g, b) = match region {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    lv::rgb(r as u8, g as u8, b as u8)
+}
+
+fn hue_of(c: lv_color_t) -> (u16, u8) {
+    let max = c.red.max(c.green).max(c.blue);
+    let min = c.red.min(c.green).min(c.blue);
+    let span = max - min;
+    let sat = if max == 0 { 0 } else { ((span as u32 * 255) / max as u32) as u8 };
+    if span == 0 { return (0, sat); }
+    let mut h: i32 = if max == c.red {
+        ((c.green as i32 - c.blue as i32) * 60) / span as i32
+    } else if max == c.green {
+        120 + ((c.blue as i32 - c.red as i32) * 60) / span as i32
+    } else {
+        240 + ((c.red as i32 - c.green as i32) * 60) / span as i32
+    };
+    h %= 360;
+    if h < 0 { h += 360; }
+    (h as u16, sat)
+}
+
+pub fn saturation(c: lv_color_t) -> u8 { hue_of(c).1 }
+
+fn nearest_preset(c: lv_color_t) -> usize {
+    let (hue, _) = hue_of(c);
+    let mut best = 0usize;
+    let mut best_d = 360i32;
+    for (i, p) in ACCENT_COLORS.iter().enumerate() {
+        let (ph, _) = hue_of(*p);
+        let mut d = (hue as i32 - ph as i32).abs();
+        if d > 180 { d = 360 - d; }
+        if d < best_d { best_d = d; best = i; }
+    }
+    best
+}
+
+pub fn parse_rgb(value: i64) -> Option<lv_color_t> {
+    if !(0..=0xFFFFFF).contains(&value) { return None; }
+    Some(lv::rgb(((value >> 16) & 0xFF) as u8, ((value >> 8) & 0xFF) as u8, (value & 0xFF) as u8))
+}
+
+pub fn rgb_to_hsv(c: lv_color_t) -> (u16, u8, u8) {
+    let (hue, sat) = hue_of(c);
+    let max = c.red.max(c.green).max(c.blue);
+    let s_pct = if max == 0 { 0 } else { ((sat as u16 * 100 + 127) / 255) as u8 };
+    let v_pct = ((max as u16 * 100 + 127) / 255).clamp(20, 100) as u8;
+    (hue, s_pct, v_pct)
 }
 
 /// Gives a neutral the accent's hue while keeping exactly how light it is: the
@@ -118,10 +207,14 @@ fn tint_with(c: lv_color_t, accent: lv_color_t, strength: f32) -> lv_color_t {
     lv::rgb(ch(accent.red), ch(accent.green), ch(accent.blue))
 }
 
+fn current_accent() -> lv_color_t {
+    if CUSTOM_ACTIVE.get() { CUSTOM_COLOR.get() } else { ACCENT_COLORS[ACCENT_INDEX.get()] }
+}
+
 /// The palette in force: the chosen preset, or a tinted copy of it.
 fn rebuild_active() {
     let mut base = if DARK_SELECTED.get() { DARK } else { LIGHT };
-    base.accent = ACCENT_COLORS[ACCENT_INDEX.get()];
+    base.accent = current_accent();
     if !DYNAMIC_TINT.get() {
         ACTIVE.set(base);
         return;
@@ -152,6 +245,9 @@ fn apply_palette() {
     STYLE_SWITCH.bg_color(a.surface_pressed);
     STYLE_SWITCH_CHECKED.bg_color(a.accent);
     STYLE_ACCENT_BG.bg_color(a.accent);
+    let on = on_color(a.accent);
+    STYLE_ON_ACCENT.text_color(on);
+    STYLE_ON_ACCENT.image_recolor(on);
     STYLE_SLIDER_TRACK.bg_color(a.text_secondary);
 }
 
@@ -173,6 +269,8 @@ pub fn init() {
         s.init();
         s.bg_opa(OPA_COVER);
     }
+    STYLE_ON_ACCENT.init();
+    STYLE_ON_ACCENT.image_recolor_opa(OPA_COVER);
     STYLE_SLIDER_TRACK.init();
     STYLE_SLIDER_TRACK.bg_opa(OPA_40);
     STYLE_SLIDER_TRACK.radius(RADIUS_CIRCLE);
@@ -183,6 +281,17 @@ pub fn init() {
         DARK_SELECTED.set(cfg.get_bool("ui", "dark_theme", true));
         let accent = cfg.get_int("ui", "accent", 0);
         ACCENT_INDEX.set(if (0..ACCENT_COUNT as i64).contains(&accent) { accent as usize } else { 0 });
+        CUSTOM_ACTIVE.set(cfg.get_bool("ui", "accent_custom", false));
+        if CUSTOM_ACTIVE.get() {
+            if let Some(c) = parse_rgb(cfg.get_int("ui", "accent_rgb", -1)) {
+                CUSTOM_COLOR.set(c);
+            } else {
+                CUSTOM_ACTIVE.set(false);
+            }
+        }
+        if !CUSTOM_ACTIVE.get() {
+            CUSTOM_COLOR.set(ACCENT_COLORS[ACCENT_INDEX.get()]);
+        }
         DYNAMIC_TINT.set(cfg.get_bool("ui", "dynamic_tint", false));
     }
     rebuild_active();
@@ -303,9 +412,79 @@ pub fn toggle() {
 /// 4 purple, 5 pink; both palettes, persisted.
 pub fn set_accent(index: i32) {
     ACCENT_INDEX.set(if (0..ACCENT_COUNT as i32).contains(&index) { index as usize } else { 0 });
+    CUSTOM_ACTIVE.set(false);
     rebuild_active(); // the tint is drawn from the accent
     apply_palette();
-    save_and_follow();
+    {
+        let mut cfg = config::main();
+        cfg.set_bool("ui", "dark_theme", ACTIVE.get().dark);
+        cfg.set_int("ui", "accent", ACCENT_INDEX.get() as i64);
+        cfg.set_bool("ui", "dynamic_tint", DYNAMIC_TINT.get());
+        cfg.set_bool("ui", "accent_custom", false);
+        cfg.save();
+    }
+    bootlogo::follow(ACTIVE.get().dark, ACCENT_INDEX.get() as i32);
+    refresh_all();
+}
+
+/// Live preview: repaints without saving or touching the boot logo.
+pub fn preview_accent(color: lv_color_t) {
+    // Temporarily apply as custom without persisting.
+    CUSTOM_ACTIVE.set(true);
+    CUSTOM_COLOR.set(color);
+    rebuild_active();
+    apply_palette();
+    refresh_all();
+}
+
+/// Commits a custom accent (persists config + bootlogo marker).
+pub fn set_accent_custom(color: lv_color_t) {
+    let unchanged = CUSTOM_ACTIVE.get() && {
+        let c = CUSTOM_COLOR.get();
+        c.red == color.red && c.green == color.green && c.blue == color.blue
+    };
+    CUSTOM_COLOR.set(color);
+    CUSTOM_ACTIVE.set(true);
+    if saturation(color) >= 16 {
+        ACCENT_INDEX.set(nearest_preset(color));
+    }
+    rebuild_active();
+    apply_palette();
+    let mut cfg = config::main();
+    cfg.set_int("ui", "accent", ACCENT_INDEX.get() as i64);
+    cfg.set_bool("ui", "accent_custom", true);
+    let rgb = ((color.red as i64) << 16) | ((color.green as i64) << 8) | (color.blue as i64);
+    cfg.set_int("ui", "accent_rgb", rgb);
+    if !unchanged {
+        cfg.save();
+        bootlogo::follow(ACTIVE.get().dark, ACCENT_INDEX.get() as i32);
+    }
+    refresh_all();
+}
+
+/// Re-applies the persisted accent (leave picker without committing).
+pub fn restore_accent() {
+    // Reload persisted custom flag/color choice from memory state was already
+    // representing committed state only when we didn't preview; but preview
+    // mutates in-memory. So rebuild from committed config values.
+    let cfg = config::main();
+    let custom = cfg.get_bool("ui", "accent_custom", false);
+    let accent = cfg.get_int("ui", "accent", 0);
+    ACCENT_INDEX.set(if (0..ACCENT_COUNT as i64).contains(&accent) { accent as usize } else { 0 });
+    CUSTOM_ACTIVE.set(custom);
+    if custom {
+        if let Some(c) = parse_rgb(cfg.get_int("ui", "accent_rgb", -1)) {
+            CUSTOM_COLOR.set(c);
+        } else {
+            CUSTOM_ACTIVE.set(false);
+            CUSTOM_COLOR.set(ACCENT_COLORS[ACCENT_INDEX.get()]);
+        }
+    } else {
+        CUSTOM_COLOR.set(ACCENT_COLORS[ACCENT_INDEX.get()]);
+    }
+    drop(cfg);
+    rebuild_active();
+    apply_palette();
     refresh_all();
 }
 

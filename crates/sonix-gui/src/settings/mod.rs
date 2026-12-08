@@ -1,4 +1,5 @@
 // The settings pages (src/gui/settings).
+pub mod accentpage;
 pub mod appearance;
 pub mod artistexceptions;
 pub mod autosleep;
