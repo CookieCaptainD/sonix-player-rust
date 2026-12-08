@@ -1285,6 +1285,33 @@ fn build_library_page(cfg: &GuiConfig) {
     simple_toggle(container, "musicsettings_allow_delete", medialist::allow_delete(), medialist::set_allow_delete);
     option_note(container, "musicsettings_allow_delete_note");
 
+    // Download missing album covers from MusicBrainz / Cover Art Archive.
+    settingsrow::add(container, "Download covers", false, move |_| {
+        if sonix_system::library::coverfetch::busy() {
+            crate::shell::toast::plain("Cover download already running");
+            return;
+        }
+        crate::shell::toast::busy("Downloading covers...");
+        std::thread::spawn(|| {
+            let report = sonix_system::library::coverfetch::run_batch_blocking();
+            crate::shell::gui::post(move || {
+                crate::shell::toast::busy_end();
+                let msg = if report.aborted {
+                    "Cover download stopped".to_string()
+                } else if report.total == 0 {
+                    "No covers to download".to_string()
+                } else {
+                    format!(
+                        "Covers: {} added, {} missing, {} failed",
+                        report.found, report.not_found, report.failed
+                    )
+                };
+                crate::shell::toast::plain(&msg);
+            });
+        });
+    });
+    option_note(container, "Find and save covers for albums that have none.");
+
     switcher::attach_back_gesture(Some(screen));
 }
 

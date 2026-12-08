@@ -594,6 +594,7 @@ fn wifi_in_use() -> bool {
         || crate::lastfm::network_wanted()
         || ota::busy()
         || crate::sync::busy()
+        || crate::library::coverfetch::busy()
 }
 
 fn bluetooth_in_use() -> bool {
@@ -624,6 +625,7 @@ fn player_is_busy(playing: bool, input_idle: u32, period: u32) -> bool {
         || ota::busy()
         // A media sync holds the CPU and the Wi-Fi up (no mem, no auto-off).
         || crate::sync::busy()
+        || crate::library::coverfetch::busy()
 }
 
 /// Off now, and the suspend pushed out: never `mem` mid-teardown.
