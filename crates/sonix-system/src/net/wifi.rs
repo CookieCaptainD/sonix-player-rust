@@ -104,7 +104,7 @@ pub enum Fail {
 enum Job {
     Power(bool),
     Scan,
-    Connect(String, String),
+    Connect(String, String, bool),
     Disconnect,
     Forget(String),
 }
@@ -482,7 +482,7 @@ enum Direct {
     Unavailable,
 }
 
-fn connect_direct(ssid: &str, psk: &str) -> Direct {
+fn connect_direct(ssid: &str, psk: &str, hidden: bool) -> Direct {
     let mut id = saved_network_id(ssid);
     let id_text;
     if id < 0 {
@@ -505,6 +505,16 @@ fn connect_direct(ssid: &str, psk: &str) -> Direct {
             crate::log_info!("wifi: the network name was refused ({})", if out.is_empty() { "no reply" } else { out.trim() });
             return Direct::Refused;
         }
+        // A network entered by hand may be one the router does not answer
+        // scans for. scan_ssid makes the supplicant probe for this name
+        // instead of waiting to hear it broadcast.
+        if hidden {
+            let (_, out) = wpa(&["set_network", &id_text, "scan_ssid", "1"]);
+            if !wpa_ok(&out) {
+                crate::log_info!("wifi: scan_ssid was refused ({})", if out.is_empty() { "no reply" } else { out.trim() });
+                return Direct::Refused;
+            }
+        }
         if !psk.is_empty() {
             if !set_psk(&id_text, psk) {
                 set_fail(Fail::WrongKey);
@@ -515,6 +525,16 @@ fn connect_direct(ssid: &str, psk: &str) -> Direct {
         }
     } else {
         id_text = id.to_string();
+        // The same network entered by hand a second time: it is already in
+        // wpa_supplicant's list, and joining it again must not depend on
+        // having been saved with scan_ssid the first time.
+        if hidden {
+            let (_, out) = wpa(&["set_network", &id_text, "scan_ssid", "1"]);
+            if !wpa_ok(&out) {
+                crate::log_info!("wifi: scan_ssid was refused ({})", if out.is_empty() { "no reply" } else { out.trim() });
+                return Direct::Refused;
+            }
+        }
         // A network first joined open carries key_mgmt=NONE.
         if !psk.is_empty() {
             if !set_psk(&id_text, psk) {
@@ -577,7 +597,7 @@ fn text_is_shell_safe(text: &str) -> bool {
     !text.is_empty() && !text.contains(|c: char| ":;&|<>()$`\\\"'*?[]#~!\n\t".contains(c))
 }
 
-fn do_connect(ssid: &str, psk: &str) {
+fn do_connect(ssid: &str, psk: &str, hidden: bool) {
     set_fail(Fail::None);
     lock().link_dropped = false;
     let has_psk = !psk.is_empty();
@@ -587,15 +607,20 @@ fn do_connect(ssid: &str, psk: &str) {
         return set_op(Op::Failed, Some(ssid));
     }
     crate::log_info!(
-        "wifi: joining \"{ssid}\" ({} characters, {})",
+        "wifi: joining \"{ssid}\" ({} characters, {}{})",
         ssid.len(),
-        if has_psk { "with a passphrase" } else { "open" }
+        if has_psk { "with a passphrase" } else { "open" },
+        if hidden { ", hidden" } else { "" }
     );
     // wpa_cli first: the daemon answers OK to a command it already mangled.
-    let direct = connect_direct(ssid, psk);
+    let direct = connect_direct(ssid, psk, hidden);
     let mut sent = direct == Direct::Ok;
     if direct == Direct::Unavailable && have_sysserver() {
-        if !text_is_shell_safe(ssid) || (has_psk && !text_is_shell_safe(psk)) {
+        if hidden {
+            // sys_server has no argument for scan_ssid: it would add the
+            // network and wait for a beacon that never comes.
+            crate::log_info!("wifi: no wpa_cli, and sys_server cannot ask for a hidden SSID");
+        } else if !text_is_shell_safe(ssid) || (has_psk && !text_is_shell_safe(psk)) {
             crate::log_info!("wifi: no wpa_cli, and sys_server cannot carry this name or passphrase intact");
         } else {
             let id = saved_network_id(ssid);
@@ -769,8 +794,8 @@ fn worker() {
                     do_scan();
                     lock().scanning = false;
                 }
-                Job::Connect(ssid, psk) => {
-                    do_connect(&ssid, &psk);
+                Job::Connect(ssid, psk, hidden) => {
+                    do_connect(&ssid, &psk, hidden);
                     poll_status(&mut last_dhcp);
                 }
                 Job::Disconnect => {
@@ -922,13 +947,14 @@ pub fn networks() -> Vec<Network> {
 }
 
 /// `psk` ignored (may be empty) for an open network.
-pub fn connect(ssid: &str, psk: &str) {
+/// `hidden` probes for an SSID that does not answer scans (scan_ssid 1).
+pub fn connect(ssid: &str, psk: &str, hidden: bool) {
     if ssid.is_empty() {
         return;
     }
     lock().opkind = OpKind::Connect;
     set_op(Op::Busy, Some(ssid));
-    post(Job::Connect(ssid.to_string(), psk.to_string()));
+    post(Job::Connect(ssid.to_string(), psk.to_string(), hidden));
 }
 
 pub fn disconnect() {
