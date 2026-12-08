@@ -93,18 +93,26 @@ static SCREENSAVER_SWITCH: Ui<Option<Obj>> = Ui::new(None);
 static SCREENSAVER_PILLS: Ui<Option<Obj>> = Ui::new(None);
 static SCREENSAVER_ALBUM_PILL: Ui<Option<Obj>> = Ui::new(None);
 static SCREENSAVER_IMAGES_PILL: Ui<Option<Obj>> = Ui::new(None);
+static SCREENSAVER_SHOW_DATE_ROW: Ui<Option<Obj>> = Ui::new(None);
+static SCREENSAVER_SHOW_DATE_SWITCH: Ui<Option<Obj>> = Ui::new(None);
 
 /// The two pills under the switch, and which of them is lit. Hidden with the
-/// screensaver off: "album or pictures" means nothing when there is no
-/// screensaver to show either.
+/// screensaver off: "album or pictures" and "show date" mean nothing when
+/// there is no screensaver to show either.
 fn screensaver_refresh() {
     let (Some(sw), Some(pills)) = (SCREENSAVER_SWITCH.get(), SCREENSAVER_PILLS.get()) else { return };
     let on = screensaver_enabled();
     sw.set_state(LV_STATE_CHECKED, on);
     pills.hidden(!on);
+    if let Some(row) = SCREENSAVER_SHOW_DATE_ROW.get() {
+        row.hidden(!on);
+    }
     let source = screensaver_source();
     settingsrow::pill_active(SCREENSAVER_ALBUM_PILL.get(), source == SaverSource::Album);
     settingsrow::pill_active(SCREENSAVER_IMAGES_PILL.get(), source == SaverSource::Images);
+    if let Some(sw) = SCREENSAVER_SHOW_DATE_SWITCH.get() {
+        sw.set_state(LV_STATE_CHECKED, saver::get_show_date());
+    }
 }
 
 fn screensaver_source_cb(_: Event, value: i32) {
@@ -317,6 +325,36 @@ fn build_screen_page(cfg: &GuiConfig) {
         SaverSource::Images as i32,
         screensaver_source_cb,
     )));
+
+    let show_date_row = Obj::new_obj(card);
+    show_date_row.size(lv::pct(100), SIZE_CONTENT);
+    show_date_row.style_bg_opa(0, 0);
+    show_date_row.style_border_width(0, 0);
+    show_date_row.style_shadow_width(0, 0);
+    show_date_row.style_pad_all(0, 0);
+    show_date_row.scrollable(false);
+    show_date_row.event_bubble(true);
+    show_date_row.flex_flow(LV_FLEX_FLOW_ROW);
+    show_date_row.flex_align(LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    show_date_row.style_pad_gap(12, 0);
+
+    let date_name = Obj::label(show_date_row);
+    date_name.text(&tr("screensaver_show_date"));
+    date_name.add_style(&STYLE_TEXT, 0);
+    date_name.style_text_font(font::ui24(), 0);
+    date_name.long_mode(LV_LABEL_LONG_MODE_WRAP);
+    date_name.flex_grow(1);
+
+    let show_date_sw = settingsrow::switch(
+        show_date_row,
+        Some(Box::new(|e: Event| {
+            saver::set_show_date(e.target().checked());
+        })),
+    );
+    show_date_sw.set_state(LV_STATE_CHECKED, saver::get_show_date());
+    SCREENSAVER_SHOW_DATE_ROW.set(Some(show_date_row));
+    SCREENSAVER_SHOW_DATE_SWITCH.set(Some(show_date_sw));
+
     screensaver_refresh();
 
     // Upside down, for holding the player the other way up. The skip keys do
