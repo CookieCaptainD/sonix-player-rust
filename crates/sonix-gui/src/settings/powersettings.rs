@@ -2,11 +2,13 @@
 //! standby, how full to charge, the LED, the key lock, and whether to switch
 //! itself off when left alone.
 
-use crate::lv::{self, font, sys::*, Obj, Timer, Ui, OPA_40, OPA_COVER};
+use crate::lv::{self, font, sys::*, Obj, Timer, Ui, OPA_40, OPA_COVER, OPA_TRANSP};
 use crate::screens;
 use crate::shell::gui::GuiConfig;
+use crate::shell::icons::ICON_CLOSE;
 use super::autosleep;
-use crate::shell::theme::STYLE_TEXT_DIM;
+use crate::shell::theme::{STYLE_CARD, STYLE_ICON, STYLE_SCREEN, STYLE_TEXT, STYLE_TEXT_DIM};
+use crate::shell::keyboard::{self, Accept, Keyboard};
 use crate::shell::{pagetimer, settingsrow, switcher};
 use sonix_system::core::config;
 use sonix_system::core::lang::tr;
@@ -37,18 +39,16 @@ const AUTO_OFF: [(i32, &str); 6] = [
 ];
 
 /// How long standby waits after the last activity. Saved in seconds under
-/// [power] standby_mem_seconds, which power reads at startup. Up to two
-/// hours: in standby a headphone remote cannot wake the device, so a long
-/// pause made with it needs the device awake to be resumed with it.
-const STANDBY_AFTER: [(i32, &str); 8] = [
-    (60, "power_1_minute"),
-    (180, "power_3_minutes"),
-    (300, "power_5_minutes"),
-    (600, "power_10_minutes"),
-    (900, "power_15_minutes"),
-    (1800, "power_30_minutes"),
-    (3600, "power_1_hour"),
-    (7200, "power_2_hours"),
+/// [power] standby_mem_seconds, which power reads at startup. Up to 12 hours:
+/// in standby a headphone remote cannot wake the device, so a long pause made
+/// with it needs the device awake to be resumed with it.
+const STANDBY_MIN_MINUTES: i32 = 1;
+const STANDBY_MAX_MINUTES: i32 = 720;
+const STANDBY_DEFAULT_MINUTES: i32 = 1;
+
+/// Preset standby waits on the slider (minutes); Custom allows any value 1-720.
+const STANDBY_AFTER_MINUTES: &[i32] = &[
+    1, 2, 3, 4, 5, 10, 15, 20, 25, 30, 45, 60, 75, 90, 105, 120, 180, 240, 360, 480, 720,
 ];
 
 /// The standby card while standby is off: as low as a toggle with pills under
@@ -69,6 +69,7 @@ struct W {
     standby_switch: Option<Obj>,
     standby_value: Option<Obj>,
     standby_card: Option<Obj>,
+    standby_slider: Option<Obj>,
     /// The R1's two, instead of the slider.
     axp_limit_switch: Option<Obj>,
     axp_current_switch: Option<Obj>,
@@ -82,6 +83,15 @@ struct W {
 
 /// The running average and when it was last fed.
 static AVG: Mutex<(Average, Option<Instant>)> = Mutex::new((Average::NEW, None));
+
+#[derive(Clone, Copy)]
+struct StandbyInput {
+    layer: Obj,
+    field: Obj,
+    keyboard: Keyboard,
+}
+
+static STANDBY_INPUT: Ui<Option<StandbyInput>> = Ui::new(None);
 
 static W: Ui<W> = Ui::new(W {
     current_value: None,
@@ -97,6 +107,7 @@ static W: Ui<W> = Ui::new(W {
     standby_switch: None,
     standby_value: None,
     standby_card: None,
+    standby_slider: None,
     axp_limit_switch: None,
     axp_current_switch: None,
     saver_switch: None,
@@ -143,14 +154,33 @@ fn auto_off_index() -> usize {
     auto_off_index_of(get_int("auto_off_minutes", 30))
 }
 
-/// A wait saved by hand that is not one of the stops lands on the next one up,
-/// or on the longest.
-fn standby_after_index_of(seconds: i64) -> usize {
-    STANDBY_AFTER.iter().position(|s| seconds <= s.0 as i64).unwrap_or(STANDBY_AFTER.len() - 1)
+fn standby_minutes_clamped(minutes: i32) -> i32 {
+    minutes.clamp(STANDBY_MIN_MINUTES, STANDBY_MAX_MINUTES)
+}
+
+fn standby_minutes() -> i32 {
+    let seconds = get_int("standby_mem_seconds", (STANDBY_DEFAULT_MINUTES * 60) as i64) as i32;
+    let minutes = ((seconds.max(0) + 30) / 60).max(1);
+    standby_minutes_clamped(minutes)
+}
+
+/// A saved value that is not a preset lands on the nearest preset below it
+/// (or the first), so the slider still points somewhere sensible.
+fn standby_after_index_of_minutes(minutes: i32) -> usize {
+    let mut best = 0usize;
+    for (i, &m) in STANDBY_AFTER_MINUTES.iter().enumerate() {
+        if m == minutes {
+            return i;
+        }
+        if m < minutes {
+            best = i;
+        }
+    }
+    best
 }
 
 fn standby_after_index() -> usize {
-    standby_after_index_of(get_int("standby_mem_seconds", STANDBY_AFTER[0].0 as i64))
+    standby_after_index_of_minutes(standby_minutes())
 }
 
 // --- applying them ---
@@ -178,7 +208,7 @@ pub fn apply() {
     // Suspend-to-RAM standby, on by default: saves battery by suspending the
     // player shortly after the screen goes off.
     power::set_standby_enabled(get_bool("standby_mem", true));
-    power::set_standby_after(STANDBY_AFTER[standby_after_index()].0 as u32);
+    power::set_standby_after((standby_minutes() * 60) as u32);
 
     // The LED master switch comes first: with it off there is nothing for the
     // standby option to turn off, and led keeps the charge indicator alive on
@@ -195,6 +225,38 @@ fn checked(sw: Option<Obj>, on: bool) {
     if let Some(s) = sw {
         s.set_state(LV_STATE_CHECKED, on);
     }
+}
+
+fn standby_input_hide() {
+    let Some(i) = STANDBY_INPUT.get() else { return };
+    i.layer.add_flag(LV_OBJ_FLAG_HIDDEN);
+    i.field.remove_state(LV_STATE_FOCUSED);
+    keyboard::show_caret(i.field, false);
+}
+
+fn standby_input_accept() {
+    let Some(i) = STANDBY_INPUT.get() else { return };
+    let text = i.field.ta_get_text();
+    let Ok(minutes) = text.trim().parse::<i32>() else { return };
+    if !(STANDBY_MIN_MINUTES..=STANDBY_MAX_MINUTES).contains(&minutes) {
+        return;
+    }
+    set_int("standby_mem_seconds", (minutes * 60) as i64);
+    if let Some(slider) = W.get().standby_slider {
+        slider.slider_value(standby_after_index_of_minutes(minutes) as i32, false);
+    }
+    changed();
+    standby_input_hide();
+}
+
+fn standby_input_show() {
+    let Some(i) = STANDBY_INPUT.get() else { return };
+    i.field.ta_text(&standby_minutes().to_string());
+    i.layer.remove_flag(LV_OBJ_FLAG_HIDDEN);
+    i.layer.move_foreground();
+    keyboard::set_field(i.keyboard, i.field);
+    i.field.add_state(LV_STATE_FOCUSED);
+    keyboard::show_caret(i.field, true);
 }
 
 fn refresh_labels() {
@@ -240,7 +302,7 @@ fn refresh_labels() {
     let standby = get_bool("standby_mem", true);
     checked(w.standby_switch, standby);
     if let Some(v) = w.standby_value {
-        v.text(&tr(STANDBY_AFTER[standby_after_index()].1));
+        v.text(&format!("{} min", standby_minutes()));
     }
     settingsrow::toggle_slider_expanded(w.standby_card, standby);
     if let (false, Some(c)) = (standby, w.standby_card) {
@@ -423,19 +485,23 @@ pub fn init(cfg: &GuiConfig) {
     let (card, sw, value, slider) = settingsrow::toggle_slider(
         container,
         "power_standby_mem",
-        STANDBY_AFTER.len() as i32,
+        STANDBY_AFTER_MINUTES.len() as i32,
         |e| {
             set_bool("standby_mem", e.target().checked());
             changed();
         },
         |e| {
-            let i = (e.target().get_slider_value().max(0) as usize).min(STANDBY_AFTER.len() - 1);
-            set_int("standby_mem_seconds", STANDBY_AFTER[i].0 as i64);
+            let i = (e.target().get_slider_value().max(0) as usize).min(STANDBY_AFTER_MINUTES.len() - 1);
+            set_int("standby_mem_seconds", (STANDBY_AFTER_MINUTES[i] * 60) as i64);
             changed();
         },
     );
     slider.slider_value(standby_after_index() as i32, false);
-    (w.standby_card, w.standby_switch, w.standby_value) = (Some(card), Some(sw), Some(value));
+    // Tap the value to type any minute in 1-720 (custom standby time).
+    value.clickable(true);
+    value.on(LV_EVENT_CLICKED, |_| standby_input_show());
+    (w.standby_card, w.standby_switch, w.standby_value, w.standby_slider) =
+        (Some(card), Some(sw), Some(value), Some(slider));
     note(container, &tr("power_standby_mem_note"));
 
     // The R1 charges through its PMIC, which takes a lower target voltage and
@@ -524,6 +590,82 @@ pub fn init(cfg: &GuiConfig) {
     });
 
     W.set(w);
+
+    // Custom standby input overlay: tap the value to type minutes directly.
+    let layer = Obj::new_obj(screen);
+    layer.size(cfg.screen_width, cfg.screen_height);
+    layer.align(LV_ALIGN_TOP_LEFT, 0, 0);
+    layer.add_style(&STYLE_SCREEN, 0);
+    layer.style_bg_opa(OPA_COVER, 0);
+    layer.style_border_width(0, 0);
+    layer.style_radius(0, 0);
+    layer.style_pad_all(0, 0);
+    layer.scrollable(false);
+    layer.add_flag(LV_OBJ_FLAG_HIDDEN);
+
+    let title = Obj::label(layer);
+    title.text(&tr("power_standby_mem"));
+    title.add_style(&STYLE_TEXT, 0);
+    title.style_text_font(font::ui24(), 0);
+    title.align(LV_ALIGN_TOP_LEFT, cfg.padding + 56 + 14, cfg.padding + cfg.top_bar_height + 10);
+
+    let hint = Obj::label(layer);
+    hint.text("1-720 min");
+    hint.add_style(&STYLE_TEXT_DIM, 0);
+    hint.style_text_font(font::ui22(), 0);
+    hint.align(LV_ALIGN_TOP_LEFT, cfg.padding + 56 + 14, cfg.padding + cfg.top_bar_height + 42);
+
+    let cancel = Obj::button(layer);
+    cancel.size(56, 56);
+    cancel.align(LV_ALIGN_TOP_RIGHT, -cfg.padding, cfg.padding + cfg.top_bar_height);
+    cancel.style_bg_opa(OPA_TRANSP, 0);
+    cancel.style_pad_all(0, 0);
+    cancel.style_border_width(0, 0);
+    cancel.style_shadow_width(0, 0);
+    cancel.on(LV_EVENT_CLICKED, |_| standby_input_hide());
+    let cancel_icon = Obj::image(cancel);
+    cancel_icon.src(&ICON_CLOSE);
+    cancel_icon.add_style(&STYLE_ICON, 0);
+    cancel_icon.center();
+
+    let field = Obj::textarea(layer);
+    field.ta_one_line(true);
+    field.ta_max_length(3);
+    lv::with_cstr("0123456789", |s| unsafe {
+        lv_textarea_set_accepted_chars(field.raw(), s);
+    });
+    field.ta_placeholder("1-720");
+    field.size(cfg.screen_width - 2 * cfg.padding, 62);
+    field.scrollbar_mode(LV_SCROLLBAR_MODE_OFF);
+    field.align(LV_ALIGN_TOP_LEFT, cfg.padding, cfg.padding + cfg.top_bar_height + 92);
+    field.add_style(&STYLE_CARD, 0);
+    field.style_radius(12, 0);
+    field.style_border_width(0, 0);
+    field.style_shadow_width(0, 0);
+    field.style_pad_all(14, 0);
+    field.style_text_font(font::ui24(), 0);
+    keyboard::style_caret(field);
+    field.on(LV_EVENT_CLICKED, |_| {
+        if let Some(i) = STANDBY_INPUT.get() {
+            keyboard::set_field(i.keyboard, i.field);
+            i.field.add_state(LV_STATE_FOCUSED);
+            keyboard::show_caret(i.field, true);
+        }
+    });
+
+    let kb = keyboard::create(
+        layer,
+        cfg.screen_width,
+        316,
+        field,
+        Accept::Text("ok"),
+        standby_input_accept,
+    );
+    STANDBY_INPUT.set(Some(StandbyInput { layer, field, keyboard: kb }));
+
+    screen.on(LV_EVENT_SCREEN_LOAD_START, |_| standby_input_hide());
+    screen.on(LV_EVENT_SCREEN_UNLOADED, |_| standby_input_hide());
+
     // Everything saved becomes effective now, at startup -- including the LED
     // standby option.
     apply();
@@ -545,12 +687,16 @@ mod tests {
         assert_eq!(charge_index_of(87), 1);
         assert_eq!(auto_off_index_of(60), 2);
         assert_eq!(auto_off_index_of(7), 1);
-        assert_eq!(standby_after_index_of(60), 0);
-        assert_eq!(standby_after_index_of(200), 2);
-        assert_eq!(standby_after_index_of(600), 3);
-        assert_eq!(standby_after_index_of(1000), 5);
-        assert_eq!(standby_after_index_of(7200), 7);
-        assert_eq!(standby_after_index_of(99999), 7);
+        assert_eq!(standby_after_index_of_minutes(1), 0);
+        assert_eq!(standby_after_index_of_minutes(3), 2);
+        assert_eq!(standby_after_index_of_minutes(5), 4);
+        // A custom value lands on the nearest preset below it.
+        assert_eq!(standby_after_index_of_minutes(7), 4);
+        assert_eq!(standby_after_index_of_minutes(59), 10);
+        assert_eq!(standby_after_index_of_minutes(720), STANDBY_AFTER_MINUTES.len() - 1);
+        assert_eq!(standby_after_index_of_minutes(999), STANDBY_AFTER_MINUTES.len() - 1);
+        assert_eq!(standby_minutes_clamped(0), 1);
+        assert_eq!(standby_minutes_clamped(721), 720);
     }
 
     #[test]
