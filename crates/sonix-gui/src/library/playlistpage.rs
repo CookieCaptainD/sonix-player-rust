@@ -177,14 +177,56 @@ fn row_clicked(name: &str) {
     if dragging() {
         return; // a swipe across the list
     }
-    let (picking, many, track) = pending(|p| (p.picking, std::mem::take(&mut p.many), p.track.clone()));
+    let (picking, many, track) = pending(|p| (p.picking, p.many.clone(), p.track.clone()));
     if !picking {
         open_playlist(name);
         return;
     }
     if !many.is_empty() {
+        let duplicate = many.iter().any(|p| playlists::has_track(name, p));
+        if duplicate {
+            CONFIRM_PLAYLIST.with(|c| *c = name.to_owned());
+            confirm::show(
+                Some("playlist_duplicate_title"),
+                Some("playlist_duplicate_batch_note"),
+                Some("playlist_add_anyway"),
+                Some(Box::new(|| {
+                    let name = CONFIRM_PLAYLIST.with(|c| std::mem::take(c));
+                    let many = pending(|p| std::mem::take(&mut p.many));
+                    if name.is_empty() || many.is_empty() {
+                        return;
+                    }
+                    batch_start(name, many);
+                    switcher::back();
+                })),
+            );
+            return;
+        }
+        pending(|p| p.many.clear());
         batch_start(name.to_owned(), many);
         switcher::back();
+        return;
+    }
+    if playlists::has_track(name, &track) {
+        CONFIRM_PLAYLIST.with(|c| *c = name.to_owned());
+        confirm::show(
+            Some("playlist_duplicate_title"),
+            Some("playlist_duplicate_track_note"),
+            Some("playlist_add_anyway"),
+            Some(Box::new(|| {
+                let name = CONFIRM_PLAYLIST.with(|c| std::mem::take(c));
+                let track = pending(|p| p.track.clone());
+                if name.is_empty() || track.is_empty() {
+                    return;
+                }
+                if playlists::add_track(&name, &track) {
+                    toast::success("playlist_track_added");
+                    switcher::back();
+                } else {
+                    gui::notify_popup("playlist_cannot_add_the_track");
+                }
+            })),
+        );
         return;
     }
     if playlists::add_track(name, &track) {
@@ -198,6 +240,8 @@ fn row_clicked(name: &str) {
 /// The playlist the ellipsis menu acts on, and the one being renamed.
 static MENU_NAME: UiRef<String> = UiRef::new(String::new());
 static RENAMING: UiRef<String> = UiRef::new(String::new());
+/// The playlist a duplicate-add confirmation is targeting.
+static CONFIRM_PLAYLIST: UiRef<String> = UiRef::new(String::new());
 
 fn menu_name() -> String {
     MENU_NAME.with(|m| m.clone())
