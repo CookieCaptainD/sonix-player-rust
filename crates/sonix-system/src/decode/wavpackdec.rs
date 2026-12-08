@@ -11,13 +11,15 @@ use sonix_ffi::wavpack as wv;
 use std::ffi::{c_char, CStr, CString};
 
 // OPEN_WVC: a .wvc beside the .wv makes a hybrid file lossless again unasked.
-// OPEN_DSD_AS_PCM: DSD decimated to 24 bit, the only form this path plays.
+// OPEN_DSD_NATIVE: DSD comes out as its bitstream (one byte per sample) so the
+// DSD stage can carry it to the DAC as DoP; without this libwavpack decimates
+// it to 24-bit PCM.
 // OPEN_NORMALIZE: float files to +/-1.0, so the conversion is one multiply.
 // No OPEN_TAGS: apedec reads tags and cover from the file, and with the flag
 // the library holds the whole tag, cover included, while the file plays.
 // No OPEN_2CH_MAX: it keeps reasoning in the file's channel count while
 // writing fewer, and the buffer size stops being obvious.
-const OPEN_FLAGS: i32 = wv::OPEN_WVC | wv::OPEN_DSD_AS_PCM | wv::OPEN_NORMALIZE;
+const OPEN_FLAGS: i32 = wv::OPEN_WVC | wv::OPEN_DSD_NATIVE | wv::OPEN_NORMALIZE;
 
 pub struct WavpackDec {
     wpc: *mut wv::WavpackContext,
@@ -25,6 +27,7 @@ pub struct WavpackDec {
     sample_rate: u32,
     bits: u32,
     is_float: bool,
+    is_dsd: bool,
     frames: u64,
     // Only the 16-bit read needs it: the library writes int32 and nothing else.
     scratch: Vec<i32>,
@@ -88,16 +91,18 @@ impl WavpackDec {
             crate::log_err!("wavpack: {path} does not open: {why}");
             return None;
         }
-        let (channels, rate, bits, mode, total) = unsafe {
+        let (channels, rate, bits, mode, qualify, total) = unsafe {
             (
                 wv::WavpackGetNumChannels(wpc),
                 wv::WavpackGetSampleRate(wpc),
                 wv::WavpackGetBitsPerSample(wpc),
                 wv::WavpackGetMode(wpc),
+                wv::WavpackGetQualifyMode(wpc),
                 wv::WavpackGetNumSamples64(wpc),
             )
         };
-        if !(1..=8).contains(&channels) || rate == 0 || !(1..=32).contains(&bits) {
+        let is_dsd = qualify & wv::QMODE_DSD_AUDIO != 0;
+        if !(1..=8).contains(&channels) || rate == 0 || (!is_dsd && !(1..=32).contains(&bits)) {
             crate::log_err!("wavpack: {path} declares {channels} channels, {rate} Hz, {bits} bit -- no good");
             unsafe { wv::WavpackCloseFile(wpc) };
             return None;
@@ -110,17 +115,28 @@ impl WavpackDec {
             // A float file has no integer depth; 24 is what it becomes.
             bits: if is_float { 24 } else { bits as u32 },
             is_float,
+            is_dsd,
             frames: total.max(0) as u64,
             scratch: Vec::new(),
         };
-        crate::log_info!(
-            "wavpack: {path} -- {} Hz, {} ch, {} bit{}, {} frame",
-            w.sample_rate,
-            w.channels,
-            w.bits,
-            if is_float { " (float)" } else { "" },
-            w.frames
-        );
+        if is_dsd {
+            let dsd_rate = unsafe { wv::WavpackGetNativeSampleRate(wpc) };
+            crate::log_info!(
+                "wavpack: {path} -- DSD {} Hz, {} ch, {} frame",
+                dsd_rate,
+                w.channels,
+                w.frames
+            );
+        } else {
+            crate::log_info!(
+                "wavpack: {path} -- {} Hz, {} ch, {} bit{}, {} frame",
+                w.sample_rate,
+                w.channels,
+                w.bits,
+                if is_float { " (float)" } else { "" },
+                w.frames
+            );
+        }
         Some(w)
     }
 
@@ -168,6 +184,47 @@ impl WavpackDec {
 
     pub fn seek(&mut self, frame: u64) -> bool {
         unsafe { wv::WavpackSeekSample64(self.wpc, frame as i64) != 0 }
+    }
+
+    /// True when the file carries a DSD bitstream. Such a file must be routed
+    /// to the DSD output stage; the PCM reads do not describe it.
+    pub fn is_dsd(&self) -> bool {
+        self.is_dsd
+    }
+
+    /// The native DSD rate (2822400, 5644800 or 11289600), 0 for PCM.
+    pub fn dsd_rate(&self) -> u32 {
+        if !self.is_dsd {
+            return 0;
+        }
+        unsafe { wv::WavpackGetNativeSampleRate(self.wpc) }
+    }
+
+    /// Raw DSD bytes from a DSD file. `frames` counts bytes per channel; `out`
+    /// receives channels * frames interleaved bytes, most significant bit
+    /// first. Returns the number of per-channel bytes read.
+    pub fn read_dsd(&mut self, frames: u64, out: &mut [u8]) -> u64 {
+        if !self.is_dsd || frames == 0 {
+            return 0;
+        }
+        let count = frames as usize * self.channels as usize;
+        if self.scratch.len() < count {
+            self.scratch.resize(count, 0);
+        }
+        // In native mode each WavPack sample is one byte of DSD, low eight
+        // bits of the int32. The library returns DSD MSB first regardless of
+        // the source container, so the byte is ready for DoP as it is.
+        let got = unsafe { wv::WavpackUnpackSamples(self.wpc, self.scratch.as_mut_ptr(), frames as u32) } as usize;
+        let n = got * self.channels as usize;
+        for (o, &s) in out[..n].iter_mut().zip(self.scratch[..n].iter()) {
+            *o = s as u8;
+        }
+        got as u64
+    }
+
+    /// Seek in per-channel DSD bytes: one WavPack sample is one DSD byte.
+    pub fn seek_dsd(&mut self, byte: u64) -> bool {
+        self.seek(byte)
     }
 }
 

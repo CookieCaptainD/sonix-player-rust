@@ -79,8 +79,8 @@ fn strcasecmp(a: &str, b: &str) -> Ordering {
 
 /// From the name alone: .mp4 is left out, it is almost always a film.
 fn is_playable_file(name: &str) -> bool {
-    const EXTS: [&str; 17] = [
-        ".wav", ".mp3", ".flac", ".ogg", ".m4b", ".m4a", ".alac", ".aac", ".dsf", ".dff", ".aif", ".aiff", ".aifc", ".caf",
+    const EXTS: [&str; 19] = [
+        ".wav", ".rf64", ".w64", ".mp3", ".flac", ".ogg", ".m4b", ".m4a", ".alac", ".aac", ".dsf", ".dff", ".aif", ".aiff", ".aifc", ".caf",
         ".opus", ".wv", ".ape",
     ];
     !playlist::is_junk_name(name) && EXTS.iter().any(|e| utils::has_extension(name, e))

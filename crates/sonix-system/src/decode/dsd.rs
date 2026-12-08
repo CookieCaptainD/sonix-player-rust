@@ -12,6 +12,7 @@
 //!   [`DsdFile::to_pcm`], a table-driven FIR with lookups and adds and no
 //!   multiplications.
 
+use super::wavpackdec::WavpackDec;
 use std::fs::File;
 use std::sync::OnceLock;
 
@@ -30,9 +31,10 @@ const PCM_CAPACITY: usize = 4096;
 pub const PCM_RATE: u32 = 176_400;
 const CIC_ORDER: usize = 4;
 
-/// An open .dsf or .dff.
+/// An open .dsf/.dff, or DSD sourced from a WavPack container.
 pub struct DsdFile {
-    file: File,
+    file: Option<File>,
+    wv: Option<WavpackDec>, // when bytes come from DSD inside a .wv
     channels: usize,
     rate: u32,       // the DSD rate
     multiple: u32,   // 64 / 128 / 256
@@ -112,7 +114,7 @@ fn to_msb_first(v: u8, lsb_first: bool) -> u8 {
 
 impl DsdFile {
     fn parse_dsf(&mut self) -> bool {
-        let f = &self.file;
+        let Some(f) = self.file.as_ref() else { return false; };
         let mut head = [0u8; 28];
         if !read_at(f, 0, &mut head) || &head[..4] != b"DSD " {
             return false;
@@ -144,7 +146,7 @@ impl DsdFile {
     }
 
     fn parse_dff(&mut self) -> bool {
-        let f = &self.file;
+        let Some(f) = self.file.as_ref() else { return false; };
         let mut head = [0u8; 16];
         if !read_at(f, 0, &mut head) || &head[..4] != b"FRM8" || &head[12..16] != b"DSD " {
             return false;
@@ -218,12 +220,65 @@ impl DsdFile {
         }
     }
 
+    /// Opens a .wv carrying DSD. Takes ownership of an already-open WavPack
+    /// context (the probe that decided PCM vs DSD) so the file is not opened
+    /// twice. Returns `None` for PCM or unsupported DSD rates; the context is
+    /// dropped in that case.
+    pub fn open_wavpack_owned(wv: WavpackDec) -> Option<DsdFile> {
+        if !wv.is_dsd() {
+            return None;
+        }
+        let channels = wv.channels() as usize;
+        let rate = wv.dsd_rate();
+        let multiple = rate / (DSD64_RATE / 64);
+        let bytes_per_ch = wv.total_frames();
+        if !(1..=MAX_CHANNELS).contains(&channels) || bytes_per_ch == 0 || ![64, 128, 256].contains(&multiple) {
+            crate::log_err!("dsd: .wv is DSD at {rate} Hz with {channels} ch, not DSD64/128/256");
+            return None;
+        }
+        let mut d = DsdFile {
+            file: None,
+            wv: Some(wv),
+            channels,
+            rate,
+            multiple,
+            lsb_first: false, // libwavpack returns DSD bytes MSB first
+            planar: false,    // interleaved samples, split like .dff
+            block: 0,
+            data_offset: 0,
+            bytes_per_ch,
+            pos_bytes: 0,
+            out_rate: rate / 16,
+            total_out: bytes_per_ch / 2,
+            chan: [Vec::new(), Vec::new()],
+            hist: 0,
+            raw: Vec::new(),
+            chan_len: 0,
+            chan_read: 0,
+            pcm: vec![0; PCM_CAPACITY * channels],
+            pcm_frames: 0,
+            pcm_read: 0,
+            dop_phase: false,
+            pcm_mode: false,
+            step: 0,
+            sum_bits: 0,
+            table: &[],
+        };
+        d.raw = vec![0; READ_BYTES * d.channels];
+        for c in 0..d.channels {
+            d.chan[c] = vec![0; READ_BYTES];
+        }
+        crate::log_info!("dsd: wv DSD{} {} Hz {} ch -> DoP {} Hz", d.multiple, d.rate, d.channels, d.out_rate);
+        Some(d)
+    }
+
     /// Opens a .dsf or .dff. `None` when it is neither, the rate is not
     /// DSD64/128/256, or it has more channels than can be played.
     pub fn open(path: &str) -> Option<DsdFile> {
         let file = File::open(path).ok()?;
         let mut d = DsdFile {
-            file,
+            file: Some(file),
+            wv: None,
             channels: 0,
             rate: 0,
             multiple: 0,
@@ -313,6 +368,24 @@ impl DsdFile {
         let mut want = (self.bytes_per_ch - self.pos_bytes).min(READ_BYTES as u64) as usize;
         let (h, nch) = (self.hist, self.channels);
 
+        // WavPack hands back interleaved bytes, MSB first, one per channel per
+        // sample. De-interleave them the same way as the .dff round robin.
+        if let Some(wv) = self.wv.as_mut() {
+            let got = wv.read_dsd(want as u64, &mut self.raw[..want * nch]) as usize;
+            if got == 0 {
+                return false;
+            }
+            for i in 0..got {
+                for c in 0..nch {
+                    self.chan[c][h + i] = self.raw[i * nch + c];
+                }
+            }
+            self.pos_bytes += got as u64;
+            self.chan_len = got;
+            return true;
+        }
+
+        let Some(f) = self.file.as_ref() else { return false; };
         if self.planar {
             // .dsf: a group of whole blocks starting on a block boundary is
             // contiguous across every channel, one read; anything short of that
@@ -324,7 +397,7 @@ impl DsdFile {
             if blocks > 0 {
                 let span = blocks * bsz;
                 let off = self.data_offset + block_index * nch as u64 * self.block;
-                if !read_at(&self.file, off, &mut self.raw[..span * nch]) {
+                if !read_at(f, off, &mut self.raw[..span * nch]) {
                     return false;
                 }
                 for b in 0..blocks {
@@ -338,7 +411,7 @@ impl DsdFile {
                 want = want.min((self.block - in_block) as usize);
                 for c in 0..nch {
                     let off = self.data_offset + (block_index * nch as u64 + c as u64) * self.block + in_block;
-                    if !read_at(&self.file, off, &mut self.chan[c][h..h + want]) {
+                    if !read_at(f, off, &mut self.chan[c][h..h + want]) {
                         return false;
                     }
                 }
@@ -346,7 +419,7 @@ impl DsdFile {
         } else {
             // .dff: one byte per channel, round and round.
             let bytes = want * nch;
-            if !read_at(&self.file, self.data_offset + self.pos_bytes * nch as u64, &mut self.raw[..bytes]) {
+            if !read_at(f, self.data_offset + self.pos_bytes * nch as u64, &mut self.raw[..bytes]) {
                 return false;
             }
             for i in 0..want {
@@ -527,6 +600,13 @@ impl DsdFile {
         let step = if self.pcm_mode { self.step as u64 } else { 2 };
         let mut target = (frame * step).min(self.bytes_per_ch);
         target -= target % step;
+        if let Some(wv) = self.wv.as_mut() {
+            if !wv.seek_dsd(target) {
+                return false;
+            }
+        }
+        // Only once the seek has landed: a failed one leaves the stream where
+        // it was, and its filter history is still what belongs in front of it.
         if self.pcm_mode {
             self.history_clear();
         }

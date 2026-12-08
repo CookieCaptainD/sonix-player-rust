@@ -60,34 +60,117 @@ fn le32(p: &[u8]) -> u32 {
     u32::from_le_bytes([p[0], p[1], p[2], p[3]])
 }
 
+fn le64(p: &[u8]) -> u64 {
+    u64::from_le_bytes(p.try_into().unwrap())
+}
+
+// Sony Wave64 GUIDs: the four ASCII bytes identify the chunk; the rest is the
+// same for every chunk except the outer RIFF one.
+const W64_RIFF: [u8; 16] = [
+    0x72, 0x69, 0x66, 0x66, 0x2e, 0x91, 0xcf, 0x11, 0xa5, 0xd6, 0x28, 0xdb, 0x04, 0xc1, 0x00, 0x00,
+];
+const W64_WAVE: [u8; 16] = [
+    b'w', b'a', b'v', b'e', 0xf3, 0xac, 0xd3, 0x11, 0x8c, 0xd1, 0x00, 0xc0, 0x4f, 0x8e, 0xdb, 0x8a,
+];
+const W64_SUFFIX: [u8; 12] = [0xf3, 0xac, 0xd3, 0x11, 0x8c, 0xd1, 0x00, 0xc0, 0x4f, 0x8e, 0xdb, 0x8a];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Container {
+    Riff,
+    Rf64,
+    W64,
+}
+
+fn read_at(f: &mut File, off: u64, buf: &mut [u8]) -> Result<(), Error> {
+    f.seek(SeekFrom::Start(off)).map_err(|_| Error::Bad)?;
+    f.read_exact(buf).map_err(|_| Error::Bad)
+}
+
 /// Parses the header; the file comes back positioned at the data.
 pub fn parse(path: &str) -> Result<(Info, File), Error> {
     let Ok(mut f) = File::open(path) else {
         crate::log_err!("Audio: Failed to open file: {path}");
         return Err(Error::Bad);
     };
-    let mut riff = [0u8; 12];
-    if f.read_exact(&mut riff).is_err() || &riff[..4] != b"RIFF" || &riff[8..] != b"WAVE" {
+    let mut head = [0u8; 24];
+    if f.read_exact(&mut head).is_err() {
         return Err(Error::Bad);
     }
+    let kind = if &head[..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        Container::Riff
+    } else if &head[..4] == b"RF64" && &head[8..12] == b"WAVE" {
+        Container::Rf64
+    } else if head[..16] == W64_RIFF {
+        Container::W64
+    } else {
+        return Err(Error::Bad);
+    };
+
     let file_end = f.seek(SeekFrom::End(0)).map_err(|_| Error::Bad)?;
-    f.seek(SeekFrom::Start(12)).map_err(|_| Error::Bad)?;
+
+    // Wave64 puts the wave GUID and its size between the outer header and the
+    // first chunk. Verify it, then start the walk after both.
+    let mut pos: u64 = if kind == Container::W64 { 24 } else { 12 };
+    if kind == Container::W64 {
+        let mut wave = [0u8; 24];
+        read_at(&mut f, 24, &mut wave)?;
+        if wave[..16] != W64_WAVE {
+            return Err(Error::Bad);
+        }
+        pos = 48;
+    }
 
     let (mut tag, mut bits, mut channels, mut rate) = (0u16, 0u32, 0u32, 0u32);
     let mut have_fmt = false;
+    let mut ds64_data: u64 = 0;
+    let mut have_ds64 = false;
     let (mut data_offset, mut data_size) = (0u64, 0u64);
-    let mut head = [0u8; 8];
-    while f.read_exact(&mut head).is_ok() {
-        let size = le32(&head[4..]);
-        let Ok(body) = f.stream_position() else { break };
-        if &head[..4] == b"fmt " {
+
+    loop {
+        let hdr_len = if kind == Container::W64 { 24 } else { 8 };
+        if pos + hdr_len as u64 > file_end {
+            break;
+        }
+        let mut chunk = [0u8; 24];
+        read_at(&mut f, pos, &mut chunk[..hdr_len])?;
+
+        let (body, declared, next): (u64, u64, u64);
+        let id = &chunk[..4];
+        if kind == Container::W64 {
+            if chunk[4..16] != W64_SUFFIX {
+                return Err(Error::Bad);
+            }
+            let size = le64(&chunk[16..24]); // includes GUID+size
+            if size < 24 {
+                break;
+            }
+            body = pos + 24;
+            declared = size - 24;
+            next = (pos + size + 7) & !7;
+        } else {
+            let size = le32(&chunk[4..8]) as u64;
+            body = pos + 8;
+            declared = size;
+            next = body + declared + (declared & 1);
+        }
+
+        if id == b"ds64" && kind == Container::Rf64 {
+            if declared < 16 {
+                return Err(Error::Bad);
+            }
+            let mut ds = [0u8; 16];
+            read_at(&mut f, body, &mut ds)?;
+            ds64_data = le64(&ds[8..16]);
+            have_ds64 = true;
+        } else if id == b"fmt " {
             // Up to the end of WAVEFORMATEXTENSIBLE, whose sub-format GUID
             // starts with the real format tag.
             let mut fmt = [0u8; 40];
-            let want = (size as usize).min(fmt.len());
-            if size < 16 || f.read_exact(&mut fmt[..want]).is_err() {
+            let want = (declared as usize).min(fmt.len());
+            if declared < 16 {
                 return Err(Error::Bad);
             }
+            read_at(&mut f, body, &mut fmt[..want])?;
             tag = le16(&fmt);
             channels = le16(&fmt[2..]) as u32;
             rate = le32(&fmt[4..]);
@@ -96,22 +179,28 @@ pub fn parse(path: &str) -> Result<(Info, File), Error> {
                 tag = if want >= 26 { le16(&fmt[24..]) } else { 0 };
             }
             have_fmt = true;
-        } else if &head[..4] == b"data" {
+        } else if id == b"data" {
             data_offset = body;
+            let mut d = declared;
+            // RF64 writes 0xFFFFFFFF here and the real length in ds64.
+            if kind == Container::Rf64 && d == u32::MAX as u64 && have_ds64 {
+                d = ds64_data;
+            }
             // 0 and 0xFFFFFFFF are a length never filled in, past the end a
             // truncated copy: the audio runs to the end of the file.
-            let mut declared = size as u64;
-            if size == 0 || size == u32::MAX || body + declared > file_end {
-                declared = file_end - body;
+            if d == 0 || d == u32::MAX as u64 || body + d > file_end {
+                d = file_end.saturating_sub(body);
             }
-            data_size = declared;
+            data_size = d;
             break;
         }
-        // Chunks are padded to an even length.
-        if f.seek(SeekFrom::Start(body + size as u64 + (size & 1) as u64)).is_err() {
+
+        if next <= pos {
             break;
         }
+        pos = next;
     }
+
     if !have_fmt || data_offset == 0 || channels == 0 || channels > 8 || rate == 0 {
         return Err(Error::Bad);
     }

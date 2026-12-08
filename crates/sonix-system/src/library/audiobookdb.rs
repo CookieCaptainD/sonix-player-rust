@@ -759,7 +759,7 @@ fn read_folder(path: &str) -> Option<(Vec<String>, Vec<String>)> {
 }
 
 fn is_audio(name: &str) -> bool {
-    [".mp3", ".m4a", ".m4b", ".aac", ".flac", ".ogg", ".opus", ".wav", ".wv", ".ape", ".mp4"].iter().any(|e| has_extension(name, e))
+    [".mp3", ".m4a", ".m4b", ".aac", ".flac", ".ogg", ".opus", ".wav", ".rf64", ".w64", ".wv", ".ape", ".mp4"].iter().any(|e| has_extension(name, e))
 }
 
 /// A file whose chapters are marked inside it is a book of its own.

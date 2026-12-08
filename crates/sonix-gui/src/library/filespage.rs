@@ -121,7 +121,7 @@ fn acting_on() -> String {
 // ---------------------------------------------------------------------------
 
 const EXT_AUDIO: &[&str] = &[
-    "iso", "dff", "dsf", "dts", "ape", "flac", "aif", "aiff", "wav", "m4a", "aac", "mp2", "mp3", "ogg", "oga", "wma", "opus",
+    "iso", "dff", "dsf", "dts", "ape", "flac", "aif", "aiff", "wav", "rf64", "w64", "m4a", "aac", "mp2", "mp3", "ogg", "oga", "wma", "opus",
     "dsd", "wv", "mpc", "tak", "tta",
 ];
 const EXT_AUDIOBOOK: &[&str] = &["m4b", "aa", "aax"];

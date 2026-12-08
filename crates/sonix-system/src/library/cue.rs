@@ -188,8 +188,8 @@ fn match_in_dir(dir: &str, name: &str) -> Option<String> {
 /// The audio under another extension: a disc ripped to WAV and converted
 /// afterwards, the sheet still naming the .wav. The earlier extensions first.
 fn match_other_extension(dir: &str, name: &str) -> Option<String> {
-    const EXTS: [&str; 13] =
-        [".flac", ".wav", ".wv", ".ape", ".m4a", ".alac", ".aif", ".aiff", ".mp3", ".ogg", ".opus", ".dsf", ".dff"];
+    const EXTS: [&str; 15] =
+        [".flac", ".wav", ".rf64", ".w64", ".wv", ".ape", ".m4a", ".alac", ".aif", ".aiff", ".mp3", ".ogg", ".opus", ".dsf", ".dff"];
     let stem = name.rfind('.').unwrap_or(name.len());
     if stem == 0 {
         return None;
