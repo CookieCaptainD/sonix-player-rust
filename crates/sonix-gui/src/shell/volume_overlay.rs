@@ -2,6 +2,7 @@
 //! real slider that takes the finger while the pill is up. It follows the
 //! theme: a fixed dark pill would be the only black thing on a light screen.
 
+use super::confirm;
 use super::gui::{GuiConfig, VOLUME_WARN_COLOR, VOLUME_WARN_PERCENT};
 use super::icons::{ICON_VOLUME_HIGH, ICON_VOLUME_LOW, ICON_VOLUME_MUTE};
 use super::theme;
@@ -74,13 +75,42 @@ fn show_level(p: &Parts, percent: i32) {
 }
 
 /// The finger moved the slider: applied, and what the output really is at
-/// shown (line out holds a fixed level).
+/// shown (line out holds a fixed level). If the user tries to go above the
+/// configured safety limit, ask for explicit confirmation before allowing it.
 fn slider_changed() {
     let Some(p) = PARTS.get() else { return };
-    alsa::set_volume_percent(p.slider.get_slider_value());
-    let percent = alsa::volume_percent();
-    p.slider.slider_value(percent, false);
-    show_level(&p, percent);
+    let percent = p.slider.get_slider_value();
+
+    let out = alsa::volume_profile_output();
+    let ceiling = alsa::volume_limit_configured_ceiling(out);
+    if alsa::volume_limit_enabled() && ceiling < 100 && percent > ceiling && !alsa::volume_limit_override_active(out) {
+        // Hold at the limit until the user explicitly confirms going above it.
+        alsa::set_volume_percent(ceiling);
+        let actual = alsa::volume_percent();
+        p.slider.slider_value(actual, false);
+        show_level(&p, actual);
+        confirm::show(
+            Some("volume_limit_confirm_title"),
+            Some("volume_limit_confirm_note"),
+            Some("allow"),
+            Some(Box::new(move || {
+                let out = alsa::volume_profile_output();
+                alsa::set_volume_limit_override_above(out, true);
+                alsa::set_volume_percent(percent);
+                if let Some(p) = PARTS.get() {
+                    let actual = alsa::volume_percent();
+                    p.slider.slider_value(actual, false);
+                    show_level(&p, actual);
+                }
+            })),
+        );
+        return;
+    }
+
+    alsa::set_volume_percent(percent);
+    let actual = alsa::volume_percent();
+    p.slider.slider_value(actual, false);
+    show_level(&p, actual);
 }
 
 /// Pages that want the pill without the player open.

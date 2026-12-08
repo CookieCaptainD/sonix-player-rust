@@ -116,6 +116,9 @@ struct State {
     limit_loaded: bool,
     limit_on: bool,
     limit_level: [i32; OUTPUTS],
+    /// Temporary, in-memory overrides granted after explicit user confirmation.
+    /// Never persisted: a restart or output/limit change falls back to the limit.
+    limit_override: [bool; OUTPUTS],
     /// The volume index to announce to the listeners once the lock is gone.
     notify: Option<i32>,
 }
@@ -144,6 +147,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     limit_loaded: false,
     limit_on: false,
     limit_level: [100; OUTPUTS],
+    limit_override: [false; OUTPUTS],
     notify: None,
 });
 
@@ -733,13 +737,40 @@ fn limit_load(s: &mut State) {
     }
 }
 
-/// The ceiling for `out` now: 100 with the limit off or for Bluetooth.
-fn ceiling(s: &mut State, out: VolumeOutput) -> i32 {
+/// The configured ceiling for `out` (100 with the limit off or for Bluetooth),
+/// ignoring any temporary user override.
+fn configured_ceiling(s: &mut State, out: VolumeOutput) -> i32 {
     limit_load(s);
     if !s.limit_on || LIMIT_KEYS[out as usize].is_none() {
         100
     } else {
         s.limit_level[out as usize]
+    }
+}
+
+/// The configured ceiling, ignoring any temporary user override.
+pub fn volume_limit_configured_ceiling(out: VolumeOutput) -> i32 {
+    with(|s| configured_ceiling(s, out))
+}
+
+/// After an explicit confirmation, allow the output above its configured
+/// limit until the override is cleared (output/limit change, or reboot).
+pub fn set_volume_limit_override_above(out: VolumeOutput, allow: bool) {
+    with(|s| s.limit_override[out as usize] = allow);
+}
+
+pub fn volume_limit_override_active(out: VolumeOutput) -> bool {
+    with(|s| s.limit_override[out as usize])
+}
+
+/// The ceiling in force for `out` now: the configured limit, unless the user
+/// explicitly confirmed going above it for this output (session override).
+fn ceiling(s: &mut State, out: VolumeOutput) -> i32 {
+    let c = configured_ceiling(s, out);
+    if s.limit_on && c < 100 && s.limit_override[out as usize] {
+        100
+    } else {
+        c
     }
 }
 
@@ -800,6 +831,7 @@ pub fn set_volume_limit_enabled(on: bool) {
     with(|s| {
         limit_load(s);
         s.limit_on = on;
+        s.limit_override = [false; OUTPUTS];
     });
     {
         let mut c = config::main();
@@ -834,16 +866,58 @@ pub fn set_volume_limit(out: VolumeOutput, percent: i32) {
     let v = with(|s| {
         limit_load(s);
         s.limit_level[out as usize] = percent.clamp(VOLUME_LIMIT_MIN, 100);
+        s.limit_override[out as usize] = false; // changed limit revokes the confirmation
         s.limit_level[out as usize]
     });
     config::main().set_int("audio", key, v as i64);
     with(|s| limit_enforce(s, out));
 }
 
+/// Safety net: if the volume ever ends up above the configured limit (a stale
+/// restore, a firmware/hardware quirk, or any path that bypassed a user-confirmed
+/// raise), pull it down before audio is allowed to play. This deliberately
+/// ignores temporary overrides so an unexpected jump never plays loud without an
+/// explicit user action in context.
+pub fn volume_safety_enforce_active() -> i32 {
+    let (percent, persist) = with(|s| {
+        limit_load(s);
+        let out = s.profile_out;
+        let c = configured_ceiling(s, out);
+
+        // Keep the remembered level for this output within bounds too, so a later
+        // profile switch cannot resurrect an unsafe value.
+        if s.level[out as usize] > c {
+            s.level[out as usize] = c;
+            s.profile_dirty = true;
+        }
+
+        if s.current_percent > c {
+            crate::log_err!("volume: safety clamp {}% -> {c}% (limit)", s.current_percent);
+            if s.lineout_on {
+                // The user's level underneath a fixed line-out drive must come down;
+                // the hardware index itself stays where line out needs it.
+                s.lineout_saved_percent = s.lineout_saved_percent.min(c);
+                s.current_percent = c;
+                s.level[out as usize] = c;
+                s.profile_dirty = true;
+            } else {
+                s.profile_dirty = true;
+                apply_volume_hw(s, c);
+            }
+            return (s.current_percent, true);
+        }
+        (s.current_percent, false)
+    });
+    if persist {
+        volume_profile_persist();
+    }
+    percent
+}
+
 /// Seeds one output's level; outside 0..100 is "no level yet".
 pub fn volume_profile_set_level(out: VolumeOutput, percent: i32) {
     with(|s| {
-        let c = ceiling(s, out);
+        let c = configured_ceiling(s, out);
         s.level[out as usize] = if (0..=100).contains(&percent) { percent.min(c) } else { -1 };
     })
 }
@@ -911,6 +985,9 @@ pub fn volume_profile_set_output(out: VolumeOutput) {
         let leaving = s.profile_out;
         s.level[leaving as usize] = s.current_percent;
         s.profile_out = out;
+        // Changing output drops any "allow above limit" confirmation for the new
+        // output so it cannot be carried across accidentally.
+        s.limit_override[out as usize] = false;
         s.profile_dirty = true;
         let wanted = if s.level[out as usize] < 0 { s.current_percent } else { s.level[out as usize] };
         crate::log_info!("volume: {} -> {}, {wanted}%", PROFILE_NAMES[leaving as usize], PROFILE_NAMES[out as usize]);

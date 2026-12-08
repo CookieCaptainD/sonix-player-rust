@@ -426,6 +426,37 @@ pub fn notify_volume(percent: i32) {
     });
 }
 
+/// Ask the user to explicitly confirm raising the volume above the configured
+/// safety limit to `target_percent`. Runs on the UI thread.
+pub fn request_volume_above_limit(target: i32) {
+    post(move || {
+        use sonix_system::audio::alsa_controls as alsa;
+        let out = alsa::volume_profile_output();
+        let ceiling = alsa::volume_limit_configured_ceiling(out);
+        if !(alsa::volume_limit_enabled() && ceiling < 100 && target > ceiling) {
+            return;
+        }
+        // Keep the user at the safe level and ask explicitly before going above it.
+        alsa::set_volume_percent(ceiling);
+        let p = alsa::volume_percent();
+        volume_overlay::show(p);
+        topbar::refresh_volume(p);
+        confirm::show(
+            Some("volume_limit_confirm_title"),
+            Some("volume_limit_confirm_note"),
+            Some("allow"),
+            Some(Box::new(move || {
+                let out = alsa::volume_profile_output();
+                alsa::set_volume_limit_override_above(out, true);
+                alsa::set_volume_percent(target);
+                let p = alsa::volume_percent();
+                volume_overlay::show(p);
+                topbar::refresh_volume(p);
+            })),
+        );
+    });
+}
+
 pub fn notify_power_menu() {
     post(powermenu::show);
 }

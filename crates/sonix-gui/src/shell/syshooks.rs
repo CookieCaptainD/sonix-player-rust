@@ -116,6 +116,21 @@ fn card_attach(root: &str) {
 }
 
 fn volume_step(delta: i32) {
+    let current = device_state::volume_percent();
+    let target = (current + delta).clamp(0, 100);
+    let out = sonix_system::audio::alsa_controls::volume_profile_output();
+    let ceiling = sonix_system::audio::alsa_controls::volume_limit_configured_ceiling(out);
+    if delta > 0
+        && sonix_system::audio::alsa_controls::volume_limit_enabled()
+        && ceiling < 100
+        && target > ceiling
+        && !sonix_system::audio::alsa_controls::volume_limit_override_active(out)
+    {
+        // Explicit confirmation required before allowing the volume above the
+        // configured safety limit.
+        gui::request_volume_above_limit(target);
+        return;
+    }
     device_state::change_volume_percent(delta);
     gui::notify_volume(device_state::volume_percent());
 }

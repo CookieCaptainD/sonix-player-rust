@@ -265,12 +265,14 @@ fn request(path: &str, command: Command, start_secs: f64) {
 
 pub fn play(path: &str) {
     crate::log_err!("audio[{}]: play requested '{path}'", now_ms());
+    super::alsa_controls::volume_safety_enforce_active();
     request(path, Command::Play, 0.0);
 }
 
 /// An audiobook picked up where it was left.
 pub fn play_at(path: &str, start_secs: f64) {
     crate::log_err!("audio[{}]: play requested '{path}' from {start_secs:.1} s", now_ms());
+    super::alsa_controls::volume_safety_enforce_active();
     request(path, Command::Play, start_secs);
 }
 
@@ -278,6 +280,7 @@ pub fn play_at(path: &str, start_secs: f64) {
 /// until play is pressed.
 pub fn play_paused(path: &str, start_secs: f64) {
     crate::log_err!("audio[{}]: restore requested '{path}' at {start_secs:.1} s (paused)", now_ms());
+    super::alsa_controls::volume_safety_enforce_active();
     request(path, Command::Pause, start_secs);
 }
 
