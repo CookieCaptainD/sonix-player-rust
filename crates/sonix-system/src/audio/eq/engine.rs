@@ -206,18 +206,35 @@ fn mseb_gain(s: &Settings, d: &MsebDef) -> f64 {
 
 /// The MSEB bank as the settings describe it, on biquads of its own: the
 /// rebuild and the settings page both want it, the latter while the audio
-/// thread uses the chain.
-fn mseb_bank(s: &Settings, rate: i32) -> Vec<Biquad> {
+/// thread uses the chain. Reports whether any built filter boosts and the
+/// analytic DC/Nyquist asymptotes (a low shelf holds its gain at DC, a high
+/// shelf at Nyquist, a peak is unity at both).
+fn mseb_bank(s: &Settings, rate: i32) -> (Vec<Biquad>, bool, f32, f32) {
     if !MSEB_ENABLED.load(Relaxed) {
-        return Vec::new();
+        return (Vec::new(), false, 0.0, 0.0);
     }
-    MSEB_DEFS
-        .iter()
-        .filter_map(|d| {
-            let mut f = Biquad::default();
-            set_coeffs(&mut f, d.shape, d.freq, mseb_gain(s, d), d.q as f64, rate).then_some(f)
-        })
-        .collect()
+    let mut bank = Vec::new();
+    let mut boosts = false;
+    let (mut dc_db, mut nyq_db) = (0.0f32, 0.0f32);
+    for d in &MSEB_DEFS {
+        let gain = mseb_gain(s, d);
+        let mut f = Biquad::default();
+        if set_coeffs(&mut f, d.shape, d.freq, gain, d.q as f64, rate) {
+            // Only a filter that made it into the chain counts. The declared gain
+            // decides, not the combined peak: Temperature is -0.06 dB/step, so a
+            // negative slider value is a boost.
+            if gain > 0.0 {
+                boosts = true;
+            }
+            match d.shape {
+                Shape::LowShelf => dc_db += gain as f32,
+                Shape::HighShelf => nyq_db += gain as f32,
+                _ => {}
+            }
+            bank.push(f);
+        }
+    }
+    (bank, boosts, dc_db, nyq_db)
 }
 
 // MSEB's own pre-gain. The stock module does not take headroom off the peak of
@@ -227,6 +244,15 @@ fn mseb_bank(s: &Settings, rate: i32) -> Vec<Biquad> {
 // a level normalisation, not a clip guard. The numbers -- 128 points over three
 // decades from 20 Hz, the weight ramps, ten halvings between -100 and +100 dB,
 // the 0.2 ratio and the 1e-6 floor -- are the stock module's.
+//
+// That search is kept exactly, but on its own it is not a clip guard: only
+// about a fifth of the probe mass sits under the 70 Hz corner, so a low-shelf
+// boost is cancelled only about a sixth of the way and the rest reaches the
+// output (Extended Bass 60 was +12.4 dB net, hard-clipped into distortion --
+// issue #180). So the stock value is the base and `mseb_effective_db()` below
+// corrects it: scale the positive net gain to 0.73 of stock net and hold the
+// net at or below +10.3 dB (the stock onset level). A cut-only bank keeps the
+// stock value verbatim, make-up gain included.
 const PROBE_POINTS: usize = 128;
 const PROBE_DECADES: f64 = 3.0;
 const PROBE_START_HZ: f64 = 20.0;
@@ -234,6 +260,20 @@ const PROBE_RISING: usize = 30;
 const SEARCH_ROUNDS: usize = 10;
 const SEARCH_RATIO: f32 = 0.2;
 const SEARCH_FLOOR: f32 = 1.0e-6;
+
+// Calibration points tied to issue #180 (stock clean at 60, distorts at 70,
+// no worse than this build at 100). Retune together if the reporter says so.
+const MSEB_STOCK_NET_SCALE: f32 = 0.73;
+const MSEB_NET_CEILING_DB: f32 = 10.3;
+
+struct MsebLevel {
+    /// The stock-style weighted normalisation; may be positive.
+    pregain_db: f32,
+    /// Highest |H| of the bank: grid plus analytic endpoints.
+    peak_db: f32,
+    /// At least one built filter has a declared gain > 0 dB.
+    boosts: bool,
+}
 
 /// Heaviest around 100 Hz, falling towards the top: what happens under the
 /// voice counts for more.
@@ -249,13 +289,17 @@ fn mseb_weights() -> [f32; PROBE_POINTS] {
     w
 }
 
-fn mseb_auto_preamp_db(s: &Settings, rate: i32) -> f32 {
-    let bank = mseb_bank(s, rate);
+/// Stock search and peak in one sweep. `peak_db` is the maximum response of
+/// the cascade over the audio band; `pregain_db` is the stock's own weighted
+/// bisection, unchanged.
+fn mseb_level_measure(s: &Settings, rate: i32) -> MsebLevel {
+    let (bank, boosts, dc_db, nyq_db) = mseb_bank(s, rate);
     if bank.is_empty() {
-        return 0.0; // nothing to normalise: unity, as the stock leaves it
+        return MsebLevel { pregain_db: 0.0, peak_db: 0.0, boosts: false };
     }
     let weight = mseb_weights();
     let mut response = [0f32; PROBE_POINTS];
+    let mut peak = -200.0f32;
     for (i, r) in response.iter_mut().enumerate() {
         let freq = 10f64.powf(PROBE_START_HZ.log10() + PROBE_DECADES * i as f64 / PROBE_POINTS as f64);
         let w = 2.0 * PI * freq / rate as f64;
@@ -266,7 +310,21 @@ fn mseb_auto_preamp_db(s: &Settings, rate: i32) -> f32 {
         let (c1, s1, c2, s2) = (w.cos(), w.sin(), (2.0 * w).cos(), (2.0 * w).sin());
         let power: f64 = bank.iter().map(|f| power_ratio_at(f, c1, s1, c2, s2)).product();
         *r = if power > 0.0 { (10.0 * power.log10()) as f32 } else { 0.0 };
+        if *r > peak {
+            peak = *r;
+        }
     }
+
+    // Analytic endpoints, not a numerical probe at z = +1 / -1: with the
+    // stored float coefficients a DC probe loses precision, while the asymptote
+    // is exact. A low shelf holds its declared gain at DC and a high shelf at
+    // Nyquist (a 22.05 kHz file can reach it); a peak is unity at both. They do
+    // not enter response[] or the bisection, so the stock search is unchanged.
+    peak = peak.max(dc_db).max(nyq_db);
+    if peak < -199.0 {
+        peak = 0.0;
+    }
+
     let (mut low, mut high, mut p) = (-100f32, 100f32, 0f32);
     for _ in 0..SEARCH_ROUNDS {
         p = (low + high) * 0.5;
@@ -289,7 +347,33 @@ fn mseb_auto_preamp_db(s: &Settings, rate: i32) -> f32 {
             low = p;
         }
     }
-    p
+    MsebLevel { pregain_db: p, peak_db: peak, boosts }
+}
+
+/// The stock value corrected by the #180 policy. A cut-only bank keeps the
+/// stock number verbatim, including its positive make-up gain. A bank that
+/// boosts anything has its net (pregain + peak) scaled to 0.73 of the stock
+/// net and then held at the +10.3 dB ceiling.
+fn mseb_effective_db(level: &MsebLevel) -> (f32, bool) {
+    let mut p = level.pregain_db;
+    if !level.boosts {
+        return (p, false); // cutting-only: stock value, even if positive
+    }
+    let mut net = p + level.peak_db;
+    if net > 0.0 {
+        p -= (1.0 - MSEB_STOCK_NET_SCALE) * net;
+        net = p + level.peak_db;
+    }
+    if net > MSEB_NET_CEILING_DB {
+        p -= net - MSEB_NET_CEILING_DB;
+        return (p, true);
+    }
+    (p, false)
+}
+
+fn mseb_auto_preamp_db(s: &Settings, rate: i32) -> f32 {
+    let level = mseb_level_measure(s, rate);
+    mseb_effective_db(&level).0
 }
 
 // ---------------------------------------------------------------------------
@@ -313,6 +397,10 @@ struct Engine {
     pregain_target: f32,
     mseb_pregain: f32,
     mseb_pregain_target: f32,
+    // Whether anything in the chain can raise the level, which decides if the
+    // output needs the soft clip. False for a flat/cut-only chain, so it stays
+    // bit-transparent above the knee.
+    clip_guard: bool,
     built_version: u32,
     built_rate: i32,
     pass: Vec<f32>,
@@ -331,6 +419,7 @@ impl Engine {
             pregain_target: 1.0,
             mseb_pregain: 1.0,
             mseb_pregain_target: 1.0,
+            clip_guard: false,
             built_version: 0,
             built_rate: 0,
             pass: vec![0.0; PASS_FRAMES * MAX_CHANNELS],
@@ -387,12 +476,22 @@ impl Engine {
             }
         }
 
-        let mseb_db = mseb_auto_preamp_db(&s, rate);
+        // MSEB's own level, from its own bank: stock search plus the #180
+        // correction (scaled/capped positive net; cut-only keeps stock value).
+        let level = mseb_level_measure(&s, rate);
+        let stock_db = level.pregain_db;
+        let (mseb_db, capped) = mseb_effective_db(&level);
         self.mseb_pregain_target = 10f64.powf(mseb_db as f64 / 20.0) as f32;
         // The anti-clip headroom (the stock's geq_pre_gain) and the PEQ preamp
         // are one budget: an AutoEq preamp is already its curve's clip guard.
         let manual = if peq_on { s.peq_preamp_tenths as f64 / 10.0 } else { 0.0 };
         self.pregain_target = 10f64.powf(headroom_db(max_boost, manual) / 20.0) as f32;
+
+        // Anything that can put a sample above unity needs the soft clip; a
+        // chain that cannot exceed unity stays bit-transparent above the knee.
+        let mseb_net_db = mseb_db as f64 + level.peak_db as f64;
+        self.clip_guard = level.boosts || mseb_net_db > 0.0 || max_boost > 0.0 || manual > 0.0;
+
         if rate_changed {
             self.pregain = self.pregain_target;
             self.mseb_pregain = self.mseb_pregain_target;
@@ -400,9 +499,13 @@ impl Engine {
         self.built_version = version;
         self.built_rate = rate;
         crate::log_err!(
-            "eq: rebuilt ({} filters at {rate} Hz, mseb pregain {:+.2} dB -> {:.4}, geq/peq pregain -> {:.3})",
+            "eq: rebuilt ({} filters at {rate} Hz, mseb stock {:+.2}, peak {:+.2}, pregain {:+.2} (net {:+.2}{}) -> {:.4}, geq/peq pregain -> {:.3})",
             self.active.iter().filter(|&&a| a).count(),
+            stock_db,
+            level.peak_db,
             mseb_db,
+            mseb_net_db,
+            if capped { ", capped" } else { "" },
             self.mseb_pregain_target,
             self.pregain_target
         );
@@ -518,6 +621,24 @@ fn run_pair(f: &mut Biquad, g: &mut Biquad, buf: &mut [f32], channels: usize) {
     }
 }
 
+// The final guard: an asymptotic soft clip in the 16-bit sample scale. Below
+// the knee it is the identity. Above it y = sign(x) * (FS - A^2 / (A + |x| - T))
+// is continuous at T, monotonic, never boosts and never reaches FS -- so an
+// overload compresses instead of becoming the hard flat-topped square wave.
+const CLIP_FS: f32 = 32767.0;
+const CLIP_KNEE: f32 = 0.95 * CLIP_FS;
+const CLIP_ROOM: f32 = CLIP_FS - CLIP_KNEE;
+
+#[inline(always)]
+fn soft_clip_sample(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= CLIP_KNEE {
+        return x;
+    }
+    let y = CLIP_FS - (CLIP_ROOM * CLIP_ROOM) / (CLIP_ROOM + (a - CLIP_KNEE));
+    if x < 0.0 { -y } else { y }
+}
+
 /// Runs `body` with the engine, rebuilt when the settings or the rate moved.
 /// `None` when the chain is off or the stream is not mono/stereo.
 fn with_engine(frames: usize, channels: usize, rate: i32, body: impl FnOnce(&mut Engine)) {
@@ -534,12 +655,16 @@ fn with_engine(frames: usize, channels: usize, rate: i32, body: impl FnOnce(&mut
 }
 
 /// MSEB + graphic EQ + PEQ in place on interleaved 16-bit PCM, with the
-/// automatic pre-gains. A no-op when all are off. Audio thread only.
+/// automatic pre-gains and an asymptotic soft clip as the final guard when the
+/// chain can raise the level. A no-op when all are off. Audio thread only.
 pub fn process(frames: &mut [i16], channels: usize, rate: i32) {
     let n_frames = frames.len() / channels.max(1);
     with_engine(n_frames, channels, rate, |e| {
         // A ~20 ms glide at this rate.
         let step = 1.0 / (rate as f32 * 0.02);
+        // The settled guard can be false while a make-up gain is still gliding
+        // down from a louder setting; keep the soft clip on for that buffer.
+        let guard = e.clip_guard || e.mseb_pregain > 1.0 || e.pregain > 1.0;
         for chunk in frames[..n_frames * channels].chunks_mut(PASS_FRAMES * channels) {
             let n = chunk.len() / channels;
             for (p, &s) in e.pass.iter_mut().zip(chunk.iter()) {
@@ -547,6 +672,7 @@ pub fn process(frames: &mut [i16], channels: usize, rate: i32) {
             }
             e.run_pass(n, channels, step);
             for (s, &x) in chunk.iter_mut().zip(e.pass.iter()) {
+                let x = if guard { soft_clip_sample(x) } else { x };
                 let x = x.clamp(-32768.0, 32767.0);
                 *s = (if x >= 0.0 { x + 0.5 } else { x - 0.5 }) as i16;
             }
@@ -562,6 +688,9 @@ pub fn process_s32(frames: &mut [i32], channels: usize, rate: i32) {
     with_engine(n_frames, channels, rate, |e| {
         let step = 1.0 / (rate as f32 * 0.02);
         let down = 1.0f32 / 65536.0;
+        // Same transient rule as process(): keep the soft clip on while a
+        // make-up gain above unity is gliding down.
+        let guard = e.clip_guard || e.mseb_pregain > 1.0 || e.pregain > 1.0;
         for chunk in frames[..n_frames * channels].chunks_mut(PASS_FRAMES * channels) {
             let n = chunk.len() / channels;
             for (p, &s) in e.pass.iter_mut().zip(chunk.iter()) {
@@ -569,6 +698,7 @@ pub fn process_s32(frames: &mut [i32], channels: usize, rate: i32) {
             }
             e.run_pass(n, channels, step);
             for (s, &x) in chunk.iter_mut().zip(e.pass.iter()) {
+                let x = if guard { soft_clip_sample(x) } else { x };
                 *s = (x.clamp(-32768.0, 32767.0) * 65536.0) as i32;
             }
         }
