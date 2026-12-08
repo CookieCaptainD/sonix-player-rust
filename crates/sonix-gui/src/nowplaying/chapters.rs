@@ -10,9 +10,10 @@ use crate::shell::{settingsrow, switcher};
 use sonix_system::core::lang::tr;
 use sonix_system::playback::{audiobook, device_state};
 
-/// Books run to a couple of hundred chapters at most; the cap is for a
-/// pathological file.
-const MAX_ROWS: usize = 400;
+/// Books can have hundreds of chapters (e.g. 900+ in some editions); the list
+/// is plainly rebuilt each time it opens. The cap is there for a pathological
+/// file, not for real books.
+const MAX_ROWS: usize = 2048;
 const ROW_HEIGHT: i32 = 68;
 const ROW_RADIUS: i32 = 12;
 
