@@ -16,7 +16,7 @@ use crate::shell::gui::{self, GuiConfig};
 use crate::shell::icons::*;
 use crate::shell::theme::{self, STYLE_ACCENT_BG, STYLE_CARD, STYLE_CARD_PRESSED, STYLE_ICON, STYLE_SCREEN, STYLE_TEXT};
 use crate::shell::{settingsrow, switcher, toast};
-use sonix_system::core::{thread, utils};
+use sonix_system::core::{config, thread, utils};
 use sonix_system::core::lang::tr;
 use sonix_system::library::{cue, folderorder};
 use sonix_system::playback::{device_state, playlist};
@@ -457,6 +457,164 @@ const SCROLL_STACK_DEPTH: usize = 12;
 static SCROLL_STACK: UiRef<Vec<i32>> = UiRef::new(Vec::new());
 static PENDING_SCROLL: Ui<i32> = Ui::new(-1);
 
+// Browser position kept across restart: saved after a listing loads and on
+// navigation/scroll (debounced), then restored the first time the page is opened.
+static BROWSER_STARTED: Ui<bool> = Ui::new(false);
+static BROWSER_USER_CHOSE: Ui<bool> = Ui::new(false);
+static LISTING_LOADED: Ui<bool> = Ui::new(false);
+static SUPPRESS_SCROLL_SAVE: Ui<bool> = Ui::new(false);
+static SAVE_AFTER_LISTING: Ui<bool> = Ui::new(false);
+static BROWSER_STATE_DIRTY: Ui<bool> = Ui::new(false);
+static STATE_TIMER: Ui<Option<Timer>> = Ui::new(None);
+
+fn state_file_path() -> Option<std::path::PathBuf> {
+    let c = config::main();
+    let p = c.path()?;
+    let mut s = p.as_os_str().to_os_string();
+    s.push(".browser");
+    Some(std::path::PathBuf::from(s))
+}
+
+fn save_browser_state() {
+    if !BROWSER_STATE_DIRTY.get() || !LISTING_LOADED.get() {
+        return;
+    }
+    let Some(file) = state_file_path() else { return };
+    let folder = current();
+    if folder.is_empty() {
+        return;
+    }
+    let scroll = FILE_LIST.get().map(|l| l.scroll_y().max(0)).unwrap_or(0);
+    let stack: Vec<i32> = SCROLL_STACK.with(|s| s.clone());
+    let mut text = String::from("SNXBRW3\n");
+    text.push_str(&scroll.to_string());
+    text.push('\n');
+    text.push_str(&stack.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","));
+    text.push('\n');
+    text.push_str(&folder);
+    let tmp = file.with_extension("browser.tmp");
+    let ok = std::fs::write(&tmp, text.as_bytes()).is_ok() && std::fs::rename(&tmp, &file).is_ok();
+    if ok {
+        BROWSER_STATE_DIRTY.set(false);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn state_timer_cb() {
+    save_browser_state();
+    if let Some(t) = STATE_TIMER.get() {
+        t.pause();
+    }
+}
+
+fn browser_user_navigation() {
+    BROWSER_USER_CHOSE.set(true);
+    save_browser_state();
+    SAVE_AFTER_LISTING.set(true);
+}
+
+pub fn state_flush() {
+    save_browser_state();
+}
+
+fn load_browser_state() -> Option<(String, i32, Vec<i32>)> {
+    let file = state_file_path()?;
+    let text = std::fs::read_to_string(file).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != "SNXBRW3" {
+        return None;
+    }
+    let scroll: i32 = lines.next()?.parse().ok()?;
+    let stack_line = lines.next()?;
+    let stack: Vec<i32> = if stack_line.is_empty() {
+        Vec::new()
+    } else {
+        stack_line
+            .split(',')
+            .map(|v| v.parse::<i32>().ok())
+            .collect::<Option<Vec<_>>>()?
+    };
+    let folder = lines.collect::<Vec<_>>().join("\n");
+    if scroll < 0 || folder.is_empty() || stack.len() > SCROLL_STACK_DEPTH || stack.iter().any(|v| *v < 0) {
+        return None;
+    }
+    Some((folder, scroll, stack))
+}
+
+fn inside_root(root: &str, path: &str) -> bool {
+    if root.is_empty() {
+        return false;
+    }
+    if root == "/" {
+        return path.starts_with('/');
+    }
+    path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn canonical_dir(root: &str, folder: &str) -> Option<String> {
+    let real_root = std::fs::canonicalize(root).ok()?;
+    let real_folder = std::fs::canonicalize(folder).ok()?;
+    if !inside_root(&real_root.to_string_lossy(), &real_folder.to_string_lossy()) {
+        return None;
+    }
+    let meta = std::fs::metadata(&real_folder).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let real_root_s = real_root.to_string_lossy();
+    let real_folder_s = real_folder.to_string_lossy();
+    let suffix = if real_root_s == "/" {
+        real_folder_s.trim_start_matches('/').to_owned()
+    } else {
+        real_folder_s
+            .strip_prefix(real_root_s.as_ref())
+            .unwrap_or("")
+            .trim_start_matches('/')
+            .to_owned()
+    };
+    if suffix.is_empty() {
+        Some(root.to_owned())
+    } else if root.ends_with('/') {
+        Some(format!("{root}{suffix}"))
+    } else {
+        Some(format!("{root}/{suffix}"))
+    }
+}
+
+fn choose_start_dir(root: &str, saved: Option<(String, i32, Vec<i32>)>, track: Option<String>) -> (String, i32, Vec<i32>, bool) {
+    if let Some((saved_folder, saved_scroll, saved_stack)) = saved {
+        if let Some(chosen) = canonical_dir(root, &saved_folder) {
+            return (chosen, saved_scroll.max(0), saved_stack, true);
+        }
+    }
+
+    // The remembered track's folder, when it is still there and on this card.
+    if let Some(track) = track {
+        if !track.is_empty() {
+            let (sheet, _) = cue::split_path(&track);
+            let parent = match sheet.rfind('/') {
+                Some(0) => "/".to_owned(),
+                Some(i) => sheet[..i].to_owned(),
+                None => String::new(),
+            };
+            if !parent.is_empty() && std::fs::metadata(sheet).is_ok_and(|m| m.is_file()) {
+                if let Some(chosen) = canonical_dir(root, &parent) {
+                    return (chosen, 0, Vec::new(), false);
+                }
+            }
+        }
+    }
+
+    // A card laid out the usual way, with no history at all.
+    let music = format!("{root}/Music");
+    if let Some(chosen) = canonical_dir(root, &music) {
+        return (chosen, 0, Vec::new(), false);
+    }
+
+    (root.to_owned(), 0, Vec::new(), false)
+}
+
 fn row_of_button(b: Obj) -> Option<usize> {
     (0..ROW_POOL).find(|i| ROW_W.get()[*i].is_some_and(|w| w.button == b))
 }
@@ -666,6 +824,7 @@ fn entry_clicked(e: Event) {
             }
         });
         PENDING_SCROLL.set(-1);
+        browser_user_navigation();
         open_dir(&full);
     } else {
         player::play_file(&full);
@@ -715,13 +874,52 @@ fn shuffle_clicked() {
 }
 
 pub fn open_dir_public(path: &str) {
+    browser_user_navigation();
+    // A direct open is not a step down from the folder on screen, so the old
+    // ancestor scrolls no longer describe the walk back from here.
+    SCROLL_STACK.with(|s| s.clear());
+    PENDING_SCROLL.set(-1);
     open_dir(path);
 }
 
 pub fn refresh() {
+    let root = root();
+    if !BROWSER_STARTED.get() || !BROWSER_USER_CHOSE.get() {
+        let saved = load_browser_state();
+        let track = if config::main().get_int("player", "remember_track", 0) != 0 {
+            sonix_system::library::library::state::playback_state_load().map(|(vp, _)| {
+                let (sheet, _) = cue::split_path(&vp);
+                sheet.to_owned()
+            })
+        } else {
+            None
+        };
+        let (chosen, scroll, stack, used_saved) = choose_start_dir(&root, saved, track);
+        CURRENT_PATH.with(|p| *p = chosen);
+        PENDING_SCROLL.set(scroll);
+        SCROLL_STACK.with(|s| {
+            s.clear();
+            if used_saved {
+                s.extend(stack.into_iter().take(SCROLL_STACK_DEPTH));
+            }
+        });
+        BROWSER_STARTED.set(true);
+    } else if LISTING_LOADED.get() {
+        // Re-read the folder on the way back in (the card may have changed):
+        // put the position down first, and come back to it after the listing.
+        save_browser_state();
+        let y = FILE_LIST.get().map(|l| l.scroll_y()).unwrap_or(0);
+        PENDING_SCROLL.set(y);
+    }
+
     let cur = current();
     if !cur.is_empty() {
         open_dir(&cur);
+    } else if !root.is_empty() {
+        CURRENT_PATH.with(|p| *p = root.clone());
+        PENDING_SCROLL.set(0);
+        SCROLL_STACK.with(|s| s.clear());
+        open_dir(&root);
     }
 }
 
@@ -745,6 +943,7 @@ pub fn go_up() -> bool {
         parent = root;
     }
     PENDING_SCROLL.set(SCROLL_STACK.with(|s| s.pop()).unwrap_or(-1));
+    browser_user_navigation();
     open_dir(&parent);
     true
 }
@@ -768,6 +967,7 @@ fn clear_message() {
 }
 
 fn open_dir(path: &str) {
+    LISTING_LOADED.set(false);
     // The chosen rows belong to the listing about to go.
     selection_stop();
     CURRENT_PATH.with(|p| *p = path.to_owned());
@@ -819,7 +1019,14 @@ fn adopt_listing() {
     // A walk back up resumes where the level was left, within the folder.
     let max = count as i32 * ROW_PITCH - list.get_height();
     let target = PENDING_SCROLL.replace(-1).max(0).min(max.max(0));
+    SUPPRESS_SCROLL_SAVE.set(true);
     list.scroll_to_y(target, false);
+    SUPPRESS_SCROLL_SAVE.set(false);
+    LISTING_LOADED.set(!failed);
+    if SAVE_AFTER_LISTING.replace(false) && LISTING_LOADED.get() {
+        BROWSER_STATE_DIRTY.set(true);
+        save_browser_state();
+    }
 
     if failed {
         set_message("browser_open_failed");
@@ -935,7 +1142,12 @@ pub fn init(cfg: &GuiConfig) {
 
     // Straight back to the top of the card; and this folder shuffled, where
     // there is something to play.
-    ROOT_BTN.set(Some(corner_button(screen, cfg, 0, &ICON_FOLDER_ROOT, || open_dir(&root()))));
+    ROOT_BTN.set(Some(corner_button(screen, cfg, 0, &ICON_FOLDER_ROOT, || {
+        browser_user_navigation();
+        SCROLL_STACK.with(|s| s.clear());
+        PENDING_SCROLL.set(-1);
+        open_dir(&root());
+    })));
     SHUFFLE_BTN.set(Some(corner_button(screen, cfg, 1, &ICON_SHUFFLE, shuffle_clicked)));
     // Selection mode's buttons, from the right: close, playlist, favourites,
     // queue.
@@ -944,7 +1156,13 @@ pub fn init(cfg: &GuiConfig) {
     let fav = corner_button(screen, cfg, 2, &ICON_STAR_PLUS, || selection_send(Send::Favourites));
     let queue = corner_button(screen, cfg, 3, &ICON_LIST_QUEUE, || selection_send(Send::Queue));
     SEL_BTNS.set([Some(queue), Some(fav), Some(add), Some(close)]);
-    screen.on(LV_EVENT_SCREEN_UNLOADED, |_| selection_stop());
+    screen.on(LV_EVENT_SCREEN_UNLOADED, |_| {
+        save_browser_state();
+        if let Some(t) = STATE_TIMER.get() {
+            t.pause(); // nothing is moving on a page that is gone
+        }
+        selection_stop();
+    });
 
     let top = settingsrow::content_top(cfg);
     let c = Obj::new_obj(screen);
@@ -974,6 +1192,16 @@ pub fn init(cfg: &GuiConfig) {
     list.on(LV_EVENT_SCROLL, |_| {
         window_update();
         thumb_timer_run(true);
+        if BROWSER_STARTED.get() && LISTING_LOADED.get() && !SUPPRESS_SCROLL_SAVE.get()
+            && screens::BROWSER.get().is_some_and(|s| s == lv::screen_active())
+        {
+            BROWSER_USER_CHOSE.set(true);
+            BROWSER_STATE_DIRTY.set(true);
+            if let Some(t) = STATE_TIMER.get() {
+                t.reset();
+                t.resume();
+            }
+        }
     });
     FILE_LIST.set(Some(list));
 
@@ -1002,7 +1230,12 @@ pub fn init(cfg: &GuiConfig) {
     let t = Timer::new(THUMB_TICK_PERIOD_MS, |_| thumbs_update());
     t.pause();
     THUMB_TIMER.set(Some(t));
-    open_dir(&root());
+
+    let st = Timer::new(1000, |_| state_timer_cb());
+    st.pause();
+    STATE_TIMER.set(Some(st));
+    // The first refresh() (on screen entry) chooses the folder so "remember
+    // track" has had time to restore before we pick a default.
 }
 
 #[cfg(test)]
