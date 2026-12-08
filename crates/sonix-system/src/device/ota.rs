@@ -40,6 +40,8 @@ pub enum Outcome {
     DownloadFailed,
     /// Arrived whole but size or SHA-256 do not match.
     Corrupt,
+    /// The image on the card is for another player.
+    ModelMismatch,
     Cancelled,
 }
 
