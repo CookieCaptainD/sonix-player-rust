@@ -901,7 +901,7 @@ pub fn open(path: &str) {
 
     TATEGAKI.set(bk.is_vertical());
     let root = SD_ROOT.with(|s| s.clone());
-    ebookfonts::open(&root, OPT_SIZE.get(), bk.is_japanese());
+    ebookfonts::open(&root, OPT_SIZE.get(), bk.is_japanese(), bk.is_korean());
     choose_word_gap();
 
     // The strip may have grown or shrunk since the last book: its options are

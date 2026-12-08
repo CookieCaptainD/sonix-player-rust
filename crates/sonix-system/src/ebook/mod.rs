@@ -185,6 +185,12 @@ impl Book {
         l.len() >= 2 && l[..2].eq_ignore_ascii_case(b"ja") && matches!(l.get(2), None | Some(b'-') | Some(b'_'))
     }
 
+    /// dc:language "ko", "ko-KR": used to guide ebook font selection.
+    pub fn is_korean(&self) -> bool {
+        let l = self.language.as_deref().unwrap_or("").as_bytes();
+        l.len() >= 2 && l[..2].eq_ignore_ascii_case(b"ko") && matches!(l.get(2), None | Some(b'-') | Some(b'_'))
+    }
+
     /// Japanese with a right-to-left spine: vertical columns.
     pub fn is_vertical(&self) -> bool {
         self.rtl && self.is_japanese()
