@@ -1084,9 +1084,9 @@ fn build_scan_page(cfg: &GuiConfig) {
     let (_, sw) = settingsrow::toggle(container, "musicsettings_do_not_ignore_articles", |e| {
         let keep = e.target().checked();
         cfg_set_int("player", "skip_articles", if keep { 0 } else { 1 });
-        // Straight away, so a scan started from the row above it uses the
-        // answer the switch is showing.
+        // Straight away, so ordering and scans use the answer the switch is showing.
         lib::set_skip_articles(!keep);
+        lib::sortkeys_regenerate();
     });
     sw.set_state(LV_STATE_CHECKED, !lib::skip_articles());
 

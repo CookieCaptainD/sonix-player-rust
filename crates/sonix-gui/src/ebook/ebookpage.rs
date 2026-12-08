@@ -74,7 +74,7 @@ pub(crate) fn epub_files(dir: &str, max: usize, mut keep: impl FnMut(&str) -> bo
             }
         }
     }
-    out.sort_by(|a, b| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()));
+    out.sort_by(|a, b| sonix_system::library::library::natural_compare(&a.1, &b.1));
     out
 }
 

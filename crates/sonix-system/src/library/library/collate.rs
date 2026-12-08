@@ -185,14 +185,82 @@ pub fn compare(a: &[u8], b: &[u8]) -> Ordering {
     }
 }
 
+/// Case-blind name order with digit runs compared as numbers: "2" before "10".
+pub fn natural_compare(a: &str, b: &str) -> Ordering {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            let (zi, zj) = (i, j);
+            while i < a.len() && a[i] == b'0' {
+                i += 1;
+            }
+            while j < b.len() && b[j] == b'0' {
+                j += 1;
+            }
+            let ni = a[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+            let nj = b[j..].iter().take_while(|c| c.is_ascii_digit()).count();
+            let by_num = ni.cmp(&nj).then_with(|| a[i..i + ni].cmp(&b[j..j + nj]));
+            if by_num != Ordering::Equal {
+                return by_num;
+            }
+            // Same value: fewer leading zeros first, so the order is stable.
+            let by_lead = (i - zi).cmp(&(j - zj));
+            if by_lead != Ordering::Equal {
+                return by_lead;
+            }
+            i += ni;
+            j += nj;
+        } else {
+            let (ca, cb) = (a[i].to_ascii_lowercase(), b[j].to_ascii_lowercase());
+            match ca.cmp(&cb) {
+                Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+    match (i >= a.len(), j >= b.len()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => Ordering::Equal,
+    }
+}
+
 /// The collation's order as bytes: the group as a digit, then the folded
-/// code points as UTF-8. Never empty, no NUL.
+/// code points as UTF-8. Digit runs are encoded by numeric value so byte
+/// order is natural. Never empty, no NUL.
 pub fn sort_key(name: &str) -> String {
     let t = name.as_bytes();
     let mut pos = skip_article(t);
     let mut peek = pos;
     let mut out = vec![b'0' + group_of(utf8_next(t, &mut peek)) as u8];
-    loop {
+    while pos < t.len() {
+        let ch = t[pos];
+        if ch.is_ascii_digit() {
+            let start = pos;
+            while pos < t.len() && t[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            let mut sig = start;
+            while sig + 1 < pos && t[sig] == b'0' {
+                sig += 1;
+            }
+            let lead = (sig - start).min(99);
+            let sig_len = (pos - sig).min(20);
+            if out.len() + 4 + sig_len >= SORT_KEY_MAX {
+                break;
+            }
+            out.push(b'0' + (sig_len / 10) as u8);
+            out.push(b'0' + (sig_len % 10) as u8);
+            out.extend_from_slice(&t[sig..sig + sig_len]);
+            out.push(b'0' + (lead / 10) as u8);
+            out.push(b'0' + (lead % 10) as u8);
+            continue;
+        }
         let c = utf8_next(t, &mut pos);
         if c == 0 {
             break;
