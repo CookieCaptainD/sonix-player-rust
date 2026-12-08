@@ -508,6 +508,10 @@ pub fn charging_release() {
         s.charger_run(true);
         s.charging_suspended = false;
     }
+    drop(s);
+    if axpcharge::applies() {
+        axpcharge::release_charging();
+    }
 }
 
 /// 80..100; 100 means no limit.
@@ -528,6 +532,11 @@ pub fn set_charging_allowed(allowed: bool) {
     s.find_charge_node();
     s.charging_blocked = !allowed;
     if !s.charge_node {
+        if axpcharge::applies() {
+            drop(s);
+            axpcharge::set_charging_enabled(allowed);
+            return;
+        }
         crate::log_info!("power: charging cannot be controlled on this firmware");
         return;
     }
@@ -1224,6 +1233,10 @@ pub fn init(cfg: Config) {
     };
     LAST_BUTTON_ACTIVITY.store(now, SeqCst);
     set_standby_after(mem_secs.max(0) as u32);
+    // A stale DAC-stop bit must not survive a reboot into a normal boot.
+    if axpcharge::applies() {
+        axpcharge::release_charging();
+    }
     let c = config();
     crate::log_info!(
         "power: initialized (max_brightness={max}, on={b}, screen_off={}/{}ms, mem={}/{mem_secs}s)",
