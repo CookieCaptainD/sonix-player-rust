@@ -22,7 +22,10 @@ fn create_locked(l: &Lib, quoted: &str) -> bool {
 }
 
 fn exists_locked(l: &Lib, name: &str) -> bool {
-    let Some(mut s) = l.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?") else { return false };
+    // Table identifiers are case-insensitive to SQLite, so "hits" and "Hits"
+    // are the same playlist table: compare case-insensitively or a differently-
+    // cased import would be missed as a replacement.
+    let Some(mut s) = l.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE") else { return false };
     s.bind_text(1, &format!("{PLAYLIST_PREFIX}{name}"));
     s.step() == Step::Row
 }

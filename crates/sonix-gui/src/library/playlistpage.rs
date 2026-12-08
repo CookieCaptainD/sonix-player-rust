@@ -577,6 +577,7 @@ static IMPORT_HEADING: Ui<Option<Obj>> = Ui::new(None);
 static IMPORT_BODY: Ui<Option<Obj>> = Ui::new(None);
 static IMPORT_ACTION: Ui<Option<Obj>> = Ui::new(None);
 static IMPORT_ACTION_LABEL: Ui<Option<Obj>> = Ui::new(None);
+static IMPORT_SELECT_ALL: Ui<Option<Obj>> = Ui::new(None);
 
 struct Import {
     candidates: Vec<Candidate>,
@@ -663,6 +664,9 @@ fn import_body_clear() -> Obj {
     let body = IMPORT_BODY.obj();
     body.clean();
     import(|i| i.ticks.iter_mut().for_each(|t| *t = None));
+    if let Some(b) = IMPORT_SELECT_ALL.get() {
+        b.hidden(true);
+    }
     body
 }
 
@@ -692,6 +696,21 @@ fn tick_paint(index: usize) {
     let t = theme::theme();
     tick.style_image_recolor(if on { t.accent } else { t.text_secondary }, 0);
     tick.style_image_opa(if on { OPA_COVER } else { OPA_30 }, 0);
+}
+
+fn import_select_all() {
+    if dragging() || import(|i| i.running || i.candidates.is_empty()) {
+        return;
+    }
+    let n = import(|i| {
+        for s in &mut i.selected {
+            *s = true;
+        }
+        i.candidates.len()
+    });
+    for i in 0..n {
+        tick_paint(i);
+    }
 }
 
 /// False when nothing was started: nothing ticked, or no thread.
@@ -730,8 +749,19 @@ fn import_start() -> bool {
 /// Ticked playlists whose names are taken are named before anything is
 /// replaced. True when the question is asked.
 fn import_confirm_overwrite() -> bool {
-    let taken: Vec<String> =
-        import(|i| i.candidates.iter().zip(&i.selected).filter(|(c, s)| **s && c.exists).map(|(c, _)| c.name.clone()).collect());
+    let taken: Vec<String> = import(|i| {
+        let mut named: Vec<String> = Vec::new();
+        for (c, sel) in i.candidates.iter().zip(&i.selected) {
+            if !*sel || !c.exists {
+                continue;
+            }
+            if named.iter().any(|n| n.eq_ignore_ascii_case(&c.name)) {
+                continue;
+            }
+            named.push(c.name.clone());
+        }
+        named
+    });
     if taken.is_empty() {
         return false;
     }
@@ -743,7 +773,14 @@ fn import_confirm_overwrite() -> bool {
     if taken.len() > IMPORT_OVERWRITE_NAMED {
         names.push_str("\n...");
     }
-    let message = tr("playlist_overwrite_note") + &names;
+    let count = taken.len() as i64;
+    let message = format!(
+        "{}\n{}{}\n\n{}",
+        trf("playlist_overwrite_count_d", &[&count]),
+        tr("playlist_overwrite_note"),
+        names,
+        tr("playlist_overwrite_warning")
+    );
     confirm::show(
         Some("playlist_overwrite_title"),
         Some(&message),
@@ -877,6 +914,9 @@ fn import_open() {
         i.ticks = vec![None; n];
     });
     let body = import_body_clear();
+    if let Some(b) = IMPORT_SELECT_ALL.get() {
+        b.hidden(false);
+    }
     for (k, c) in candidates.iter().enumerate() {
         import_add_candidate_row(body, k, c);
     }
@@ -1190,7 +1230,27 @@ pub fn init(cfg: &GuiConfig) {
     al.style_text_color(lv::WHITE, 0);
     al.center();
     IMPORT_ACTION_LABEL.set(Some(al));
-    let ibody = scroll_column(il, cfg.screen_width, cfg.screen_height - top - 62 - 2 * cfg.padding, top, cfg);
+
+    // One tap marks every candidate, including ones that would replace a
+    // playlist on the player. Above the list so a long scroll can't hide it.
+    let select_all = Obj::button(il);
+    select_all.size(cfg.screen_width - 2 * cfg.padding, 52);
+    select_all.align(LV_ALIGN_TOP_LEFT, cfg.padding, top);
+    select_all.add_style(&STYLE_CARD, 0);
+    select_all.style_radius(ROW_RADIUS, 0);
+    select_all.style_border_width(0, 0);
+    select_all.style_shadow_width(0, 0);
+    select_all.on(LV_EVENT_CLICKED, |_| import_select_all());
+    select_all.hidden(true);
+    let sal = Obj::label(select_all);
+    sal.text(&tr("playlist_select_all"));
+    sal.style_text_font(font::ui24(), 0);
+    sal.style_text_color(theme::theme().accent, 0);
+    sal.center();
+    IMPORT_SELECT_ALL.set(Some(select_all));
+
+    let body_top = top + 52 + ROW_GAP;
+    let ibody = scroll_column(il, cfg.screen_width, cfg.screen_height - body_top - 62 - 2 * cfg.padding, body_top, cfg);
     ibody.style_pad_ver(4, 0);
     IMPORT_BODY.set(Some(ibody));
 

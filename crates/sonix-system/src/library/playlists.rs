@@ -470,6 +470,8 @@ pub struct Candidate {
     pub location: Location,
     /// A playlist already answers to `name`: importing replaces it.
     pub exists: bool,
+    /// File mtime, to decide which copy of a name to keep.
+    pub modified: i64,
 }
 
 fn has_playlist_extension(f: &str) -> bool {
@@ -498,28 +500,67 @@ fn name_from_file(file: &str) -> String {
     }
 }
 
+fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.mtime()
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64)
+    }
+}
+
 fn consider(folder: &str, location: Location, max: usize, out: &mut Vec<Candidate>) {
     let Ok(rd) = std::fs::read_dir(folder) else { return };
     for e in rd.flatten() {
-        if out.len() >= max {
-            return;
-        }
         let file = e.file_name().to_string_lossy().into_owned();
         if !has_playlist_extension(&file) {
             continue;
         }
         let full = format!("{folder}/{file}");
-        if full.len() >= 512 || !std::fs::metadata(&full).is_ok_and(|m| m.is_file()) {
+        if full.len() >= 512 {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&full) else { continue };
+        if !meta.is_file() {
             continue;
         }
         let name = name_from_file(&file);
+        let modified = mtime_secs(&meta);
+        // The folders can hold copies of the same list. Offering both would
+        // import the second over the first and silently lose one. Keep one
+        // candidate per name, the most recently changed copy; on a tie the
+        // copy found first (root, then Playlist, then playlist_data) stays.
+        if let Some(existing) = out.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&name)) {
+            if modified <= existing.modified {
+                continue;
+            }
+            // The name must follow the winning file: import() derives the
+            // playlist name from the path, so keeping the old name would
+            // misdescribe what gets imported (and the overwrite warning).
+            existing.name = name;
+            existing.path = full;
+            existing.location = location;
+            existing.modified = modified;
+            existing.exists = table::exists(&existing.name);
+            continue;
+        }
+        if out.len() >= max {
+            continue;
+        }
         let exists = table::exists(&name);
-        out.push(Candidate { name, path: full, location, exists });
+        out.push(Candidate { name, path: full, location, exists, modified });
     }
 }
 
 /// Loose lists at the root of the card, the Playlist folder (where Backup
-/// writes) and the stock player's playlist_data; by name.
+/// writes) and the stock player's playlist_data; by name -- one candidate
+/// per name, even when several folders hold a copy.
 pub fn importable(max: usize) -> Vec<Candidate> {
     let (root, dir, data) = {
         let d = dirs();
