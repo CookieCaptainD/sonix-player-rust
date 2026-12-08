@@ -51,3 +51,6 @@ impl ImageSrc for Icon {
 }
 
 pub use super::icons_gen::*;
+
+/// Placeholder until a dedicated WireGuard icon is packed into icons.bin.
+pub static ICON_MENU_WIREGUARD: Icon = icon!(3103088, 50176, 16, 112, 112, 448);

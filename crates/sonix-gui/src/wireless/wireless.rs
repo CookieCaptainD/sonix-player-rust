@@ -23,9 +23,11 @@ pub fn init(cfg: &GuiConfig) {
         Entry { label: "transfer", icon: &ICON_MENU_WIFI_TRANSFER, target: Some(&screens::WIFITRANSFER), action: None },
         Entry { label: "sonixlink", icon: &ICON_MENU_SONIXLINK, target: Some(&screens::SONIXLINK), action: None },
         Entry { label: "dlna", icon: &ICON_MENU_DLNA, target: Some(&screens::DLNA), action: None },
+        Entry { label: "WireGuard", icon: &ICON_MENU_WIREGUARD, target: Some(&screens::WGSETTINGS), action: None },
     ];
     // Two columns and three rows, like the Music section, so a tile here is
-    // exactly the size of a tile there. Six entries fill the grid exactly.
-    gridpage::build(screen, cfg, &entries, 2, 3, true);
+    // exactly the size of a tile there. The extra row is scrollable.
+    let grid = gridpage::build(screen, cfg, &entries, 2, 3, true);
+    gridpage::set_scrolling(Some(grid));
     settingsrow::title(screen, cfg, "wireless");
 }

@@ -2,6 +2,7 @@
 pub mod airplay;
 pub mod dlna;
 pub mod sonixlink;
+pub mod wgsettings;
 pub mod wifisettings;
 pub mod wifitransfer;
 pub mod wireless;
@@ -27,6 +28,7 @@ mod tests {
             super::dlna::init(&cfg);
             super::sonixlink::init(&cfg);
             super::wifitransfer::init(&cfg);
+            super::wgsettings::init(&cfg);
             let pages = [
                 super::wireless::screen(),
                 super::wifisettings::screen(),
@@ -34,6 +36,7 @@ mod tests {
                 super::dlna::screen(),
                 super::sonixlink::screen(),
                 super::wifitransfer::screen(),
+                super::wgsettings::screen(),
             ];
             for s in pages.into_iter().flatten() {
                 for code in [LV_EVENT_SCREEN_LOAD_START, LV_EVENT_SCREEN_LOADED, LV_EVENT_REFRESH, LV_EVENT_SCREEN_UNLOADED] {
