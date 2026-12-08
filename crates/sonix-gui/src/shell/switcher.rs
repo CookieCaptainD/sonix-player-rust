@@ -22,6 +22,14 @@ const BACK_COMMIT_FRACTION: i32 = 3;
 const BACK_ANIM_MS: u32 = 140;
 const BACK_GUARDS_MAX: usize = 16;
 
+// Swipe-up from the bottom edge to go home. Same feel as swipe-back: the page
+// follows the finger, the main menu shows underneath, release past a third of
+// the height commits.
+const HOME_DRAG_EDGE_PX: i32 = 96;
+const HOME_DRAG_COMMIT_PX: i32 = 10;
+const HOME_COMMIT_FRACTION: i32 = 3;
+const HOME_ANIM_MS: u32 = 140;
+
 static BACK_BTN: Ui<Option<Obj>> = Ui::new(None);
 static BACK_ICON: Ui<Option<Obj>> = Ui::new(None);
 /// White only over the player's dark artwork backdrop.
@@ -126,15 +134,27 @@ static UNDERLAY: Ui<Option<Obj>> = Ui::new(None);
 static SNAPSHOT: Ui<*mut lv_draw_buf_t> = Ui::new(std::ptr::null_mut());
 static GESTURE_OFF: Ui<bool> = Ui::new(false);
 
+static HOME_DRAGGING: Ui<bool> = Ui::new(false);
+static HOME_ENGAGED: Ui<bool> = Ui::new(false);
+static HOME_CLICK_GUARD: Ui<bool> = Ui::new(false);
+static HOME_ANIM_RUNNING: Ui<bool> = Ui::new(false);
+static HOME_DRAG_START: Ui<lv_point_t> = Ui::new(lv_point_t { x: 0, y: 0 });
+
 /// True during (and for the tap at the end of) a swipe-back drag: click
 /// handlers check it, as they check player::sheet_drag_active().
 pub fn back_drag_active() -> bool {
-    CLICK_GUARD.get()
+    CLICK_GUARD.get() || HOME_CLICK_GUARD.get()
 }
 
 fn drag_offset(x: i32) {
     if let Some(b) = BACK_BTN.get() {
         b.style_translate_x(x, 0);
+    }
+}
+
+fn home_drag_offset(y: i32) {
+    if let Some(b) = BACK_BTN.get() {
+        b.style_translate_y(y, 0);
     }
 }
 
@@ -259,6 +279,7 @@ pub fn back_gesture_blocked(blocked: bool) {
     GESTURE_OFF.set(blocked);
     if blocked {
         DRAGGING.set(false);
+        HOME_DRAGGING.set(false);
     }
 }
 
@@ -266,6 +287,163 @@ fn indev_point(indev: *mut lv_indev_t) -> lv_point_t {
     let mut p = lv_point_t::default();
     unsafe { lv_indev_get_point(indev, &mut p) };
     p
+}
+
+fn home_underlay_build() {
+    underlay_destroy();
+    let u = Obj::new_obj(lv::layer_bottom());
+    u.size(lv::pct(100), lv::pct(100));
+    u.pos(0, 0);
+    u.style_bg_color(theme::theme().screen_bg, 0);
+    u.style_bg_opa(OPA_COVER, 0);
+    u.bare();
+    u.clickable(false);
+    UNDERLAY.set(Some(u));
+
+    // Home is always the main menu. Snapshot it like the back gesture does for
+    // its target so the page slides away to reveal it.
+    let target = main_menu();
+    let was_hidden = target.is_hidden();
+    if was_hidden {
+        target.hidden(false);
+    }
+    animpark::wake(target);
+    let snap = unsafe { lv_snapshot_take(target.raw(), LV_COLOR_FORMAT_RGB565) };
+    if was_hidden {
+        target.hidden(true);
+    }
+    if !snap.is_null() {
+        SNAPSHOT.set(snap);
+        let img = Obj::image(u);
+        img.src_raw(snap as *const c_void);
+        img.pos(0, 0);
+    }
+
+    // Dim the parked home screen slightly, same as the back underlay.
+    let veil = Obj::new_obj(u);
+    veil.size(lv::pct(100), lv::pct(100));
+    veil.pos(0, 0);
+    veil.style_bg_color(lv::BLACK, 0);
+    veil.style_bg_opa(OPA_30, 0);
+    veil.style_border_width(0, 0);
+    veil.style_radius(0, 0);
+    veil.scrollable(false);
+    veil.clickable(false);
+}
+
+unsafe extern "C" fn home_anim_exec(var: *mut c_void, v: i32) {
+    lv_obj_set_y(var.cast(), v);
+    home_drag_offset(v);
+}
+
+unsafe extern "C" fn home_anim_commit_done(a: *mut lv_anim_t) {
+    let screen = (*a).var as *mut lv_obj_t;
+    switch_screen(main_menu());
+    unsafe { lv_obj_set_y(screen, 0) };
+    home_drag_offset(0);
+    underlay_destroy();
+    HOME_ANIM_RUNNING.set(false);
+    back_btn_sync_visibility();
+}
+
+unsafe extern "C" fn home_anim_cancel_done(_: *mut lv_anim_t) {
+    home_drag_offset(0);
+    underlay_destroy();
+    HOME_ANIM_RUNNING.set(false);
+    back_btn_sync_visibility();
+}
+
+fn home_drag(e: Event) {
+    if GESTURE_OFF.get() {
+        return;
+    }
+    let code = e.code();
+    let indev = unsafe { lv_indev_active() };
+    if indev.is_null() {
+        return;
+    }
+    if code == LV_EVENT_PRESSED {
+        if ANIM_RUNNING.get() || HOME_ANIM_RUNNING.get() || player::sheet_is_open() {
+            return;
+        }
+        let s = lv::screen_active();
+        if screens::MAIN_MENU.is(s) || screens::LIBRARYSCAN.is(s) || screens::AUDIOBOOKSCAN.is(s) {
+            return;
+        }
+        let point = indev_point(indev);
+        let screen_h = s.get_height();
+        // The Music page reserves a bottom-edge swipe for Cover Flow when it is
+        // enabled, and back-swipe already reaches home from there.
+        if screens::MUSIC.is(s) && coverflow::enabled() {
+            return;
+        }
+        // Only a swipe that starts at the bottom edge counts -- otherwise it
+        // would fight normal vertical scrolling.
+        if point.y < screen_h - HOME_DRAG_EDGE_PX {
+            return;
+        }
+        HOME_DRAG_START.set(point);
+        HOME_DRAGGING.set(true);
+        HOME_ENGAGED.set(false);
+        return;
+    }
+    if !HOME_DRAGGING.get() {
+        return;
+    }
+    let point = indev_point(indev);
+    let start = HOME_DRAG_START.get();
+    let (dy, dx) = (point.y - start.y, point.x - start.x);
+    if code == LV_EVENT_PRESSING {
+        if !HOME_ENGAGED.get() {
+            if !unsafe { lv_indev_get_scroll_obj(indev) }.is_null() {
+                HOME_DRAGGING.set(false);
+                return;
+            }
+            // Decisively horizontal -> let the back gesture own it.
+            if dx.abs() >= BACK_DRAG_COMMIT_PX && dx.abs() > dy.abs() {
+                HOME_DRAGGING.set(false);
+                return;
+            }
+            // Only commit on a clear upward swipe.
+            if dy > -HOME_DRAG_COMMIT_PX || dy.abs() < 2 * dx.abs() {
+                // A clear downward pull is just not our gesture.
+                if dy >= HOME_DRAG_COMMIT_PX && dy.abs() > dx.abs() {
+                    HOME_DRAGGING.set(false);
+                }
+                return;
+            }
+            HOME_ENGAGED.set(true);
+            HOME_CLICK_GUARD.set(true);
+            DRAGGING.set(false); // this press is a home drag, not a back drag
+            home_underlay_build();
+        }
+
+        let y = dy.min(0);
+        lv::screen_active().y(y);
+        home_drag_offset(y);
+        return;
+    }
+    if code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST {
+        HOME_DRAGGING.set(false);
+        if !HOME_ENGAGED.replace(false) {
+            return;
+        }
+
+        let screen = lv::screen_active();
+        let height = screen.get_height();
+        let from = dy.min(0);
+        let go = -dy > height / HOME_COMMIT_FRACTION;
+
+        HOME_ANIM_RUNNING.set(true);
+        Anim::new(screen, home_anim_exec)
+            .values(from, if go { -height } else { 0 })
+            .duration(HOME_ANIM_MS)
+            .path(lv_anim_path_ease_out)
+            .completed(if go { home_anim_commit_done } else { home_anim_cancel_done })
+            .start();
+
+        lv::async_call(|| HOME_CLICK_GUARD.set(false));
+    }
 }
 
 fn back_drag(e: Event) {
@@ -278,7 +456,7 @@ fn back_drag(e: Event) {
         return;
     }
     if code == LV_EVENT_PRESSED {
-        if ANIM_RUNNING.get() || player::sheet_is_open() {
+        if ANIM_RUNNING.get() || HOME_ANIM_RUNNING.get() || player::sheet_is_open() {
             return; // the sheet has its own horizontal gestures
         }
         let s = lv::screen_active();
@@ -317,6 +495,7 @@ fn back_drag(e: Event) {
             }
             ENGAGED.set(true);
             CLICK_GUARD.set(true);
+            HOME_DRAGGING.set(false); // this press is a back drag, not a home drag
             underlay_build();
         }
         lv::screen_active().x(dx.max(0));
@@ -350,6 +529,11 @@ pub fn attach_back_gesture(obj: Option<Obj>) {
     o.clickable(true);
     for code in [LV_EVENT_PRESSED, LV_EVENT_PRESSING, LV_EVENT_RELEASED, LV_EVENT_PRESS_LOST] {
         o.on(code, back_drag);
+    }
+
+    // Bottom-edge swipe up goes home (main menu), mirroring back-swipe.
+    for code in [LV_EVENT_PRESSED, LV_EVENT_PRESSING, LV_EVENT_RELEASED, LV_EVENT_PRESS_LOST] {
+        o.on(code, home_drag);
     }
 }
 
@@ -564,6 +748,7 @@ pub fn back_btn_sync_visibility() {
     } else if page_has_no_chevron(lv::screen_active()) {
         b.hidden(true);
         b.style_translate_x(0, 0);
+        b.style_translate_y(0, 0);
     } else {
         b.hidden(false);
     }
