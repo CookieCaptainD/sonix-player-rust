@@ -551,7 +551,11 @@ pub fn init(cfg: &GuiConfig) {
     wd.elapsed_label = Some(clock(LV_ALIGN_LEFT_MID, &STYLE_TEXT, font::ui22(), "0:00"));
     wd.remaining_label = Some(clock(LV_ALIGN_RIGHT_MID, &STYLE_TEXT, font::ui22(), "0:00"));
     // A bearing, not a reading: dimmer and a step smaller.
-    wd.queue_position_label = Some(clock(LV_ALIGN_CENTER, &STYLE_TEXT_DIM, font::ui18(), ""));
+    let q = clock(LV_ALIGN_CENTER, &STYLE_TEXT_DIM, font::ui18(), "");
+    q.long_mode(LV_LABEL_LONG_MODE_DOTS);
+    q.width(crate::lv::pct(56));
+    q.style_text_align(LV_TEXT_ALIGN_CENTER, 0);
+    wd.queue_position_label = Some(q);
     wd.below_slider = Some(below);
 
     let row = plain(menu);

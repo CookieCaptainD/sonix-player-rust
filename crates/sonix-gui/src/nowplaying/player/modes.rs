@@ -237,9 +237,20 @@ pub fn queue_position() -> Option<(usize, usize)> {
     Some((playlist::current_entry() + 1, total))
 }
 
-pub(super) fn update_queue_position() {
+fn current_chapter_title(position: f64) -> Option<String> {
+    if !AUDIOBOOK_MODE.get() || !AUDIOBOOK_HAS_CHAPTERS.get() {
+        return None;
+    }
+    let i = audiobook::chapter_at(position)?;
+    Some(audiobook::chapter(i)?.title)
+}
+
+pub(super) fn update_queue_position(position: f64) {
     if let Some(l) = w().queue_position_label {
-        l.text(&queue_position().map(|(p, n)| format!("{p}/{n}")).unwrap_or_default());
+        let text = queue_position()
+            .map(|(p, n)| format!("{p}/{n}"))
+            .or_else(|| current_chapter_title(position));
+        l.text(&text.unwrap_or_default());
     }
 }
 
@@ -294,5 +305,5 @@ pub(super) fn set_progress_label(current: f64, total: f64) {
     if let Some(l) = w.remaining_label {
         l.text(&utils::format_seconds(length));
     }
-    update_queue_position();
+    update_queue_position(current);
 }
