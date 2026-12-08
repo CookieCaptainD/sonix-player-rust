@@ -1226,6 +1226,54 @@ fn simple_toggle(parent: Obj, name: &str, on: bool, set: fn(bool)) {
     sw.set_state(LV_STATE_CHECKED, on);
 }
 
+// ---------------------------------------------------------------------------
+// Scroll long names in library lists.
+// ---------------------------------------------------------------------------
+
+static SCROLL_SWITCH: Slot = Ui::new(None);
+static SCROLL_PILLS: Slot = Ui::new(None);
+static SCROLL_PILL: Ui<[Option<Obj>; 3]> = Ui::new([None; 3]);
+const SCROLL_SPEEDS: [i64; 3] = [
+    crate::shell::scrolltext::SPEED_SLOW,
+    crate::shell::scrolltext::SPEED_NORMAL,
+    crate::shell::scrolltext::SPEED_FAST,
+];
+
+fn scroll_refresh() {
+    let (Some(sw), Some(pills)) = (SCROLL_SWITCH.get(), SCROLL_PILLS.get()) else { return };
+    let on = crate::shell::scrolltext::auto_enabled();
+    sw.set_state(LV_STATE_CHECKED, on);
+    pills.hidden(false);
+    let speed = crate::shell::scrolltext::speed_px_s();
+    let mut best = 0usize;
+    let mut best_gap = (speed - SCROLL_SPEEDS[0]).abs();
+    for i in 1..SCROLL_SPEEDS.len() {
+        let gap = (speed - SCROLL_SPEEDS[i]).abs();
+        if gap < best_gap {
+            best_gap = gap;
+            best = i;
+        }
+    }
+    for (i, p) in SCROLL_PILL.get().into_iter().enumerate() {
+        settingsrow::pill_active(p, i == best);
+    }
+}
+
+fn scroll_toggle_cb(e: Event) {
+    cfg_set_bool("ui", "scroll_names", e.target().checked());
+    crate::shell::scrolltext::settings_changed();
+    scroll_refresh();
+}
+
+fn scroll_pick_cb(_: Event, v: i32) {
+    if dragging() {
+        return;
+    }
+    cfg_set_int("ui", "scroll_speed", v as i64);
+    crate::shell::scrolltext::settings_changed();
+    scroll_refresh();
+}
+
 fn build_library_page(cfg: &GuiConfig) {
     let (screen, container) = sub_page(&LIBRARY_SCREEN, cfg, "musicsettings_library", true);
 
@@ -1269,6 +1317,25 @@ fn build_library_page(cfg: &GuiConfig) {
     option_note(container, "musicsettings_show_artist_note");
     artist_refresh();
     theme::register_refresh(artist_refresh);
+
+    // Long names in lists scroll instead of ending in dots. The speed is also
+    // used by the player and the other labels that scroll.
+    let (_, sw, pills) = settingsrow::toggle_pills(
+        container,
+        "musicsettings_scroll_names",
+        Some(Box::new(scroll_toggle_cb)),
+    );
+    SCROLL_SWITCH.set(Some(sw));
+    SCROLL_PILLS.set(Some(pills));
+    let mut ps = [None; 3];
+    let names = ["musicsettings_scroll_slow", "musicsettings_scroll_normal", "musicsettings_scroll_fast"];
+    for i in 0..3 {
+        ps[i] = Some(settingsrow::pill(pills, names[i], SCROLL_SPEEDS[i] as i32, scroll_pick_cb));
+    }
+    SCROLL_PILL.set(ps);
+    option_note(container, "musicsettings_scroll_names_note");
+    scroll_refresh();
+    theme::register_refresh(scroll_refresh);
 
     // A small mark under a track's title saying what the file is. It comes
     // from what the scan wrote down, so an older index wears no badges until
