@@ -104,8 +104,12 @@ fn resume_if_waiting() {
 fn track_is_playable(path: &str) -> bool {
     let id = qobuzcache::track_id(path);
     // Fully downloaded, under this name or under another container.
-    if qobuzcache::find(id).is_some() {
-        return true;
+    if let Some(found) = qobuzcache::find(id) {
+        if found != path && std::fs::metadata(path).is_err() {
+            // The queue may know a guessed name that differs from the real one.
+            let _ = std::fs::hard_link(&found, path);
+        }
+        return std::fs::metadata(path).is_ok_and(|m| m.len() > 0);
     }
     // Or downloading RIGHT NOW: the decoder reads a growing file. Two
     // questions, not one -- growfile compares paths, the cache compares the
