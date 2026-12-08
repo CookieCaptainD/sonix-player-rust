@@ -60,13 +60,14 @@ const ART_KEPT: usize = 3;
 const ART_PREPARE_FOR_MS: u128 = 10 * 60 * 1000;
 const ACCENT_DEFAULT: &str = "#3584e4";
 
-/// The five orders, in the order the phone cycles them.
+/// Playback orders, in the order the phone cycles them.
 pub mod mode {
     pub const NORMAL: i32 = 0;
     pub const REPEAT_ALL: i32 = 1;
     pub const REPEAT_ONE: i32 = 2;
     pub const SHUFFLE: i32 = 3;
     pub const SHUFFLE_REPEAT: i32 = 4;
+    pub const STOP_AFTER_TRACK: i32 = 5;
 }
 
 /// Which list a track was started from, so the queue becomes that list.
@@ -579,6 +580,7 @@ fn mode_name(m: i32) -> &'static str {
         mode::REPEAT_ONE => "repeat_one",
         mode::SHUFFLE => "shuffle",
         mode::SHUFFLE_REPEAT => "shuffle_repeat",
+        mode::STOP_AFTER_TRACK => "stop_after_track",
         _ => "normal",
     }
 }
@@ -589,6 +591,7 @@ fn mode_from_name(name: &str) -> Option<i32> {
         "repeat_one" => mode::REPEAT_ONE,
         "shuffle" => mode::SHUFFLE,
         "shuffle_repeat" => mode::SHUFFLE_REPEAT,
+        "stop_after_track" => mode::STOP_AFTER_TRACK,
         "normal" | "off" => mode::NORMAL,
         _ => return None,
     })
