@@ -15,7 +15,7 @@ use crate::settings::musicsettings;
 use crate::shell::gui::{self, GuiConfig};
 use crate::shell::icons::*;
 use crate::shell::theme::{self, STYLE_ACCENT_BG, STYLE_CARD, STYLE_CARD_PRESSED, STYLE_ICON, STYLE_SCREEN, STYLE_TEXT};
-use crate::shell::{settingsrow, switcher, toast};
+use crate::shell::{azindex, settingsrow, switcher, toast};
 use sonix_system::core::{thread, utils};
 use sonix_system::core::lang::tr;
 use sonix_system::library::{cue, folderorder};
@@ -279,6 +279,26 @@ static GENERATION: Ui<u32> = Ui::new(1);
 static FILE_LIST: Ui<Option<Obj>> = Ui::new(None); // the viewport
 static LIST_BODY: Ui<Option<Obj>> = Ui::new(None); // as tall as the list
 static THUMB_TIMER: Ui<Option<Timer>> = Ui::new(None);
+static AZ: Ui<Option<azindex::AzIndex>> = Ui::new(None);
+
+fn rebuild_index() {
+    let Some(ix) = AZ.get() else { return };
+    let count = shown_count();
+    if count < azindex::MIN_ROWS {
+        azindex::set_rows(Some(ix), None, count, false);
+        return;
+    }
+    let mut first = [-1i32; sonix_system::library::library::INDEX_BUCKETS];
+    SHOWN.with(|s| {
+        for (i, e) in s.iter().enumerate() {
+            let b = sonix_system::library::library::index_slot(sonix_system::library::library::index_letter(e.file()));
+            if first[b] < 0 {
+                first[b] = i as i32;
+            }
+        }
+    });
+    azindex::set_rows(Some(ix), Some(&first), count, false);
+}
 static STYLE_LIST_BTN: Style = Style::new();
 static STYLE_LIST_ERROR: Style = Style::new();
 static ROOT_PATH: UiRef<String> = UiRef::new(String::new());
@@ -777,6 +797,7 @@ fn open_dir(path: &str) {
     SHOWN.with(|s| s.clear());
     LIST_BODY.obj().height(ROW_PITCH);
     FILE_LIST.obj().scroll_to_y(0, false);
+    rebuild_index();
     clear_message();
     set_message("reading");
     reader_submit(path);
@@ -820,6 +841,7 @@ fn adopt_listing() {
     let max = count as i32 * ROW_PITCH - list.get_height();
     let target = PENDING_SCROLL.replace(-1).max(0).min(max.max(0));
     list.scroll_to_y(target, false);
+    rebuild_index();
 
     if failed {
         set_message("browser_open_failed");
@@ -973,6 +995,7 @@ pub fn init(cfg: &GuiConfig) {
     list.scroll_dir(LV_DIR_VER);
     list.on(LV_EVENT_SCROLL, |_| {
         window_update();
+        azindex::flash(AZ.get());
         thumb_timer_run(true);
     });
     FILE_LIST.set(Some(list));
@@ -992,6 +1015,8 @@ pub fn init(cfg: &GuiConfig) {
 
     player::sheet_attach_drag(list, true);
     switcher::attach_back_gesture(Some(list));
+
+    AZ.set(azindex::create(screen, cfg, list, ROW_PITCH, Some(window_update)));
 
     coverloader::start();
     if !READER_STARTED.replace(true) && std::thread::Builder::new().name("browser reader".into()).spawn(reader_loop).is_err() {
