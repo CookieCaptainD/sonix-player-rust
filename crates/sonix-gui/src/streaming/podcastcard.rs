@@ -22,6 +22,7 @@ use crate::shell::popover::{self, Item};
 use crate::shell::tabbar::Tabbar;
 use crate::shell::theme::{self, theme, STYLE_ACCENT_BG, STYLE_CARD, STYLE_CARD_PRESSED, STYLE_ICON, STYLE_SCREEN, STYLE_TEXT, STYLE_TEXT_DIM};
 use crate::shell::{confirm, pagetimer, settingsrow, spinner, switcher, toast};
+use crate::library::playlistpage;
 use crate::streaming::podcastpage;
 use sonix_system::audio::player::Status;
 use sonix_system::core::config;
@@ -1353,6 +1354,46 @@ fn delete() {
     confirm::show(Some("podcast_delete_from_card"), Some(&e.title), Some("delete"), Some(Box::new(delete_confirmed)));
 }
 
+fn add_to_playlist() {
+    let Some((p, e)) = menu_episode() else { return };
+    if p == Which::Feed {
+        let Some(item) = podcastpage::feed_episode(e.item) else {
+            toast::error("playlist_cannot_add_the_track");
+            return;
+        };
+        let (feed_title, feed_url, feed_image) = OPEN_FEED.with(|f| (f.title.clone(), f.url.clone(), f.image.clone()));
+        playlistpage::add_podcast_episode(&item, &feed_title, &feed_url, &feed_image, None);
+        if let Some(s) = playlistpage::screen() { switcher::set_player_return(Some(s)); }
+        return;
+    }
+
+    // Local/card episode: build a best-effort podcast entry.
+    let mut ep = podcast::Episode::default();
+    ep.id = e.id;
+    ep.title = e.title.clone();
+    if let Some(st) = podcaststate::get(&e.path) {
+        if ep.id <= 0 { ep.id = st.episode_id; }
+        ep.feed_id = st.feed_id;
+        if ep.title.is_empty() { ep.title = st.title; }
+        ep.feed_title = st.show;
+        ep.image = st.image;
+    }
+    if ep.id <= 0 { ep.id = podcastcache::episode_id(&e.path); }
+    if ep.feed_id <= 0 { ep.feed_id = podcastcache::feed_id(&e.path).unwrap_or(0); }
+    if ep.title.is_empty() { ep.title = name_title(&e.path); }
+    if ep.enclosure.is_empty() {
+        // no direct tag API here; leave empty and rely on local path
+    }
+    let feed_title = ep.feed_title.clone();
+    let feed_image = ep.image.clone();
+    if ep.id <= 0 && ep.feed_id <= 0 && ep.enclosure.is_empty() && e.path.is_empty() {
+        toast::error("playlist_cannot_add_the_track");
+        return;
+    }
+    playlistpage::add_podcast_episode(&ep, &feed_title, "", &feed_image, Some(&e.path));
+    if let Some(s) = playlistpage::screen() { switcher::set_player_return(Some(s)); }
+}
+
 fn open_menu(p: Which, anchor: Obj, index: i32) {
     MENU_PAGE.set(Some(p));
     data(p, |d| d.menu_shown = index);
@@ -1364,6 +1405,7 @@ fn open_menu(p: Which, anchor: Obj, index: i32) {
             Item::new("podcast_mark_heard", || mark(true))
         },
         Item::new("podcast_play_next", play_next),
+        Item::new("add_to_playlist", add_to_playlist),
         if p == Which::Feed {
             Item::new("podcast_download", download)
         } else {

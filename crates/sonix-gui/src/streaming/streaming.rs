@@ -19,6 +19,7 @@ pub fn init(cfg: &GuiConfig) {
     crate::streaming::tidalpage::init(cfg);
     crate::streaming::qobuzpage::init(cfg);
     crate::streaming::podcastpage::init(cfg);
+    crate::streaming::podcastplaylist::init(cfg);
     fn open(page: Option<crate::lv::Obj>) {
         if let Some(p) = page {
             crate::shell::switcher::switch_screen(p);

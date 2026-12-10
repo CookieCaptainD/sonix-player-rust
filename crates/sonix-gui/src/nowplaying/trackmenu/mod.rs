@@ -63,6 +63,27 @@ fn add_to_playlist() {
     if s.current_file.is_empty() {
         return;
     }
+    // Podcast episode: add as podcast playlist entry (metadata), not music path.
+    if podcastcache::is_episode(&s.current_file) {
+        let mut ep = sonix_system::streaming::podcast::Episode::default();
+        ep.id = podcastcache::episode_id(&s.current_file);
+        ep.feed_id = podcastcache::feed_id(&s.current_file).unwrap_or(0);
+        if let Some(st) = sonix_system::streaming::podcaststate::get(&s.current_file) {
+            if ep.id <= 0 { ep.id = st.episode_id; }
+            if ep.feed_id <= 0 { ep.feed_id = st.feed_id; }
+            ep.title = st.title.clone();
+            ep.feed_title = st.show.clone();
+            ep.image = st.image.clone();
+        }
+        if ep.title.is_empty() { ep.title = s.metadata.title.clone(); }
+        if ep.feed_title.is_empty() { ep.feed_title = s.metadata.album.clone(); }
+        let feed_title = ep.feed_title.clone();
+        let feed_image = ep.image.clone();
+        player::sheet_close(false);
+        playlistpage::add_podcast_episode(&ep, &feed_title, "", &feed_image, Some(&s.current_file));
+        switcher::set_player_return(playlistpage::screen());
+        return;
+    }
     player::sheet_close(false);
     playlistpage::add_track(&s.current_file);
     switcher::set_player_return(playlistpage::screen());
