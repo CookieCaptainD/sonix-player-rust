@@ -39,7 +39,7 @@ const SPLIT_NAME_MAX: usize = 256;
 
 /// Everything the player plays, but .m4b (audiobooks) and .mp4 (films).
 pub fn is_playable(name: &str) -> bool {
-    [".wav", ".mp3", ".flac", ".ogg", ".dsf", ".dff", ".aif", ".aiff", ".aifc", ".caf", ".opus", ".wv", ".m4a", ".alac", ".aac", ".ape", ".cue"].iter().any(|e| has_extension(name, e))
+    [".wav", ".rf64", ".w64", ".mp3", ".flac", ".ogg", ".dsf", ".dff", ".aif", ".aiff", ".aifc", ".caf", ".opus", ".wv", ".m4a", ".alac", ".aac", ".ape", ".cue"].iter().any(|e| has_extension(name, e))
 }
 
 fn le32(p: &[u8]) -> u32 {
@@ -72,24 +72,57 @@ fn probe_flac(f: &mut std::fs::File) -> Option<(i32, i32)> {
 }
 
 fn probe_wav(f: &mut std::fs::File) -> Option<(i32, i32)> {
-    let mut head = [0u8; 12];
+    let mut head = [0u8; 16];
     f.read_exact(&mut head).ok()?;
-    if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
+    let riff_like = (&head[..4] == b"RIFF" || &head[..4] == b"RF64") && &head[8..12] == b"WAVE";
+    let w64 = &head[..16]
+        == &[
+            0x72, 0x69, 0x66, 0x66, 0x2e, 0x91, 0xcf, 0x11, 0xa5, 0xd6, 0x28, 0xdb, 0x04, 0xc1, 0x00, 0x00u8,
+        ];
+    if riff_like {
+        // RIFF/RF64: 8-byte chunk headers; ds64 may appear before fmt.
+        f.seek(SeekFrom::Start(12)).ok()?;
+        for _ in 0..64 {
+            let mut ch = [0u8; 8];
+            f.read_exact(&mut ch).ok()?;
+            let size = le32(&ch[4..]);
+            if &ch[..4] == b"fmt " {
+                let mut fmt = [0u8; 16];
+                if size < 16 {
+                    return None;
+                }
+                f.read_exact(&mut fmt).ok()?;
+                return Some((le32(&fmt[4..]) as i32, u16::from_le_bytes([fmt[14], fmt[15]]) as i32));
+            }
+            f.seek(SeekFrom::Current(size as i64 + (size & 1) as i64)).ok()?;
+        }
         return None;
     }
-    for _ in 0..32 {
-        let mut ch = [0u8; 8];
-        f.read_exact(&mut ch).ok()?;
-        let size = le32(&ch[4..]);
-        if &ch[..4] == b"fmt " {
-            let mut fmt = [0u8; 16];
-            if size < 16 {
+    if w64 {
+        // Wave64: 16-byte GUID + 8-byte size (includes header), 8-byte padded.
+        f.seek(SeekFrom::Start(48)).ok()?;
+        for _ in 0..64 {
+            let mut ch = [0u8; 24];
+            if f.read_exact(&mut ch).is_err() {
                 return None;
             }
-            f.read_exact(&mut fmt).ok()?;
-            return Some((le32(&fmt[4..]) as i32, u16::from_le_bytes([fmt[14], fmt[15]]) as i32));
+            let size = u64::from_le_bytes(ch[16..24].try_into().ok()?);
+            if size < 24 {
+                return None;
+            }
+            let payload = size - 24;
+            if &ch[..4] == b"fmt " {
+                let mut fmt = [0u8; 16];
+                if payload < 16 {
+                    return None;
+                }
+                f.read_exact(&mut fmt).ok()?;
+                return Some((le32(&fmt[4..]) as i32, u16::from_le_bytes([fmt[14], fmt[15]]) as i32));
+            }
+            let next = (f.stream_position().ok()? - 24) + size;
+            let next = (next + 7) & !7;
+            f.seek(SeekFrom::Start(next)).ok()?;
         }
-        f.seek(SeekFrom::Current(size as i64 + (size & 1) as i64)).ok()?;
     }
     None
 }
@@ -121,7 +154,7 @@ pub fn probe_stream_format(path: &str, name: &str) -> (i32, i32, bool) {
     let Ok(mut f) = std::fs::File::open(path) else { return (0, 0, false) };
     let r = if has_extension(name, ".flac") {
         probe_flac(&mut f)
-    } else if has_extension(name, ".wav") {
+    } else if has_extension(name, ".wav") || has_extension(name, ".rf64") || has_extension(name, ".w64") {
         probe_wav(&mut f)
     } else if has_extension(name, ".dsf") {
         probe_dsf(&mut f)

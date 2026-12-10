@@ -104,7 +104,7 @@ pub fn is_junk_name(name: &str) -> bool {
 
 /// By extension, the queue's own rule.
 pub fn is_playable_file(name: &str) -> bool {
-    const EXTS: [&str; 17] = [".wav", ".mp3", ".flac", ".ogg", ".m4b", ".m4a", ".alac", ".aac", ".dsf", ".dff", ".aif", ".aiff", ".aifc", ".caf", ".opus", ".wv", ".ape"];
+    const EXTS: [&str; 19] = [".wav", ".rf64", ".w64", ".mp3", ".flac", ".ogg", ".m4b", ".m4a", ".alac", ".aac", ".dsf", ".dff", ".aif", ".aiff", ".aifc", ".caf", ".opus", ".wv", ".ape"];
     let base = name.rsplit('/').next().unwrap_or(name);
     !is_junk_name(base) && EXTS.iter().any(|e| crate::core::utils::has_extension(name, e))
 }

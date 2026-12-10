@@ -369,9 +369,20 @@ impl Decoder {
                 dec.imp = Some(Impl::Opus(o));
             }
             Format::WavPack => {
+                // A .wv can hold PCM or DSD. The name says neither, so the file
+                // decides: DSD goes to the same DoP stage as .dsf/.dff, PCM
+                // stays on this decoder's 32-bit path.
                 let w = WavpackDec::open(path)?;
-                (dec.channels, dec.sample_rate, dec.total_pcm_frames) = (w.channels(), w.sample_rate(), w.total_frames());
-                dec.imp = Some(Impl::Wv(w));
+                if w.is_dsd() {
+                    // Hand the already-open context over instead of reopening.
+                    dec.format = Format::Dsd;
+                    let d = DsdFile::open_wavpack_owned(w)?;
+                    (dec.channels, dec.sample_rate, dec.total_pcm_frames) = (d.channels(), d.output_rate(), d.total_frames());
+                    dec.imp = Some(Impl::Dsd(d));
+                } else {
+                    (dec.channels, dec.sample_rate, dec.total_pcm_frames) = (w.channels(), w.sample_rate(), w.total_frames());
+                    dec.imp = Some(Impl::Wv(w));
+                }
             }
             Format::Ape => {
                 let a = ApeDec::open(path)?;

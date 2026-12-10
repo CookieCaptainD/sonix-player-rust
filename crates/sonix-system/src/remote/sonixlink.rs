@@ -1388,7 +1388,7 @@ struct BrowseEntry {
 }
 
 fn browse_playable(name: &str) -> bool {
-    const EXTS: &[&str] = &[".wav", ".mp3", ".flac", ".ogg", ".m4b", ".m4a", ".alac", ".aac", ".dsf", ".dff", ".aif", ".aiff", ".aifc", ".caf", ".opus", ".wv", ".ape"];
+    const EXTS: &[&str] = &[".wav", ".rf64", ".w64", ".mp3", ".flac", ".ogg", ".m4b", ".m4a", ".alac", ".aac", ".dsf", ".dff", ".aif", ".aiff", ".aifc", ".caf", ".opus", ".wv", ".ape"];
     !is_junk_name(name) && EXTS.iter().any(|e| crate::core::utils::has_extension(name, e))
 }
 

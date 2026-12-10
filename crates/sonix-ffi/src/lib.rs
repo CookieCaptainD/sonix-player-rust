@@ -466,8 +466,12 @@ pub mod wavpack {
 
     pub const OPEN_WVC: c_int = 0x1;
     pub const OPEN_NORMALIZE: c_int = 0x10;
+    /// Deliver DSD as its native bitstream (one byte per sample) instead of
+    /// decimating to PCM; required for DoP/DSD passthrough.
+    pub const OPEN_DSD_NATIVE: c_int = 0x100;
     pub const OPEN_DSD_AS_PCM: c_int = 0x200;
     pub const MODE_FLOAT: c_int = 0x8;
+    pub const QMODE_DSD_AUDIO: c_int = 0x20;
 
     extern "C" {
         pub fn WavpackGetLibraryVersionString() -> *const c_char;
@@ -482,7 +486,9 @@ pub mod wavpack {
         pub fn WavpackGetSampleRate(wpc: *mut WavpackContext) -> u32;
         pub fn WavpackGetBitsPerSample(wpc: *mut WavpackContext) -> c_int;
         pub fn WavpackGetMode(wpc: *mut WavpackContext) -> c_int;
+        pub fn WavpackGetQualifyMode(wpc: *mut WavpackContext) -> c_int;
         pub fn WavpackGetNumSamples64(wpc: *mut WavpackContext) -> i64;
+        pub fn WavpackGetNativeSampleRate(wpc: *mut WavpackContext) -> u32;
         pub fn WavpackUnpackSamples(wpc: *mut WavpackContext, buf: *mut i32, frames: u32) -> u32;
         pub fn WavpackSeekSample64(wpc: *mut WavpackContext, sample: i64) -> c_int;
     }
