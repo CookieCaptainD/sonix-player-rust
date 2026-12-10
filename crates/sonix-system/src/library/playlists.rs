@@ -288,7 +288,7 @@ fn rows_from_file(name: &str, file: &str) -> usize {
         let (seconds, extinf) = pending.take().unwrap_or((-1, String::new()));
         let (title, artist) = name_entry(&path, Some(&extinf), &mut budget);
         let present = entry_is_present(&path);
-        ok = w.row(&table::Row { path, title, artist, seconds, present });
+        ok = w.row(&table::Row { path, title, artist, seconds, present, ..Default::default() });
         if ok {
             count += 1;
         }
@@ -353,12 +353,25 @@ pub fn names() -> Vec<String> {
     table::names()
 }
 
+pub fn names_by_kind(kind: table::Kind) -> Vec<String> {
+    migrate_folder_once();
+    table::names_by_kind(kind)
+}
+
+pub fn kind(name: &str) -> table::Kind {
+    table::get_kind(name)
+}
+
 pub fn exists(name: &str) -> bool {
     name_is_usable(name) && table::exists(name)
 }
 
 pub fn create(name: &str) -> bool {
     name_is_usable(name) && table::create(name)
+}
+
+pub fn create_kind(name: &str, kind: table::Kind) -> bool {
+    name_is_usable(name) && table::create_kind(name, kind)
 }
 
 /// The seconds an #EXTINF wants; -1 when it cannot be had cheaply.
@@ -389,7 +402,38 @@ pub fn add_track(name: &str, path: &str) -> bool {
         return false;
     }
     let (title, artist) = track_names(path);
-    table::append(name, &table::Row { path: path.to_string(), title, artist, seconds: track_seconds(path), present: true })
+    table::append(name, &table::Row { path: path.to_string(), title, artist, seconds: track_seconds(path), present: true, ..Default::default() })
+}
+
+pub fn add_podcast_episode(
+    name: &str,
+    ep: &crate::streaming::podcast::Episode,
+    feed_title: &str,
+    feed_url: &str,
+    feed_image: &str,
+    local_path: Option<&str>,
+) -> bool {
+    if !name_is_usable(name) {
+        return false;
+    }
+    let local = local_path.unwrap_or("");
+    let present = !local.is_empty() && std::path::Path::new(local).exists();
+    let row = table::Row {
+        path: if present { local.to_string() } else { String::new() },
+        title: if !ep.title.is_empty() { ep.title.clone() } else { ep.enclosure.clone() },
+        artist: if !ep.feed_title.is_empty() { ep.feed_title.clone() } else { feed_title.to_string() },
+        seconds: ep.duration_secs.max(0) as i64,
+        present,
+        entry_kind: table::EntryKind::Podcast as i32,
+        feed_id: ep.feed_id,
+        episode_id: ep.id,
+        enclosure: ep.enclosure.clone(),
+        feed_title: if !feed_title.is_empty() { feed_title.to_string() } else { ep.feed_title.clone() },
+        image: if !ep.image.is_empty() { ep.image.clone() } else { feed_image.to_string() },
+        feed_url: feed_url.to_string(),
+        guid: String::new(),
+    };
+    table::append(name, &row)
 }
 
 pub fn remove_track(name: &str, path: &str) -> bool {
@@ -559,6 +603,30 @@ struct Entry {
     seconds: i64,
     found: bool,
     by_name: bool,
+    podcast: Option<table::Row>,
+}
+
+fn parse_sonix_podcast(line: &str) -> Option<table::Row> {
+    let rest = line.strip_prefix("#SONIX-PODCAST;")?;
+    let mut row = table::Row { entry_kind: table::EntryKind::Podcast as i32, present: false, seconds: -1, ..Default::default() };
+    for part in rest.split(';') {
+        let Some((k,v)) = part.split_once('=') else { continue };
+        let v = v.replace("%3B", ";");
+        match k {
+            "feed_id" => row.feed_id = v.parse().unwrap_or(0),
+            "episode_id" => row.episode_id = v.parse().unwrap_or(0),
+            "feed_url" => row.feed_url = v,
+            "guid" => row.guid = v,
+            "image" => row.image = v,
+            "enclosure" => row.enclosure = v,
+            "feed_title" => row.feed_title = v,
+            "title" => row.title = v,
+            "artist" => row.artist = v,
+            "seconds" => row.seconds = v.parse().unwrap_or(-1),
+            _ => {}
+        }
+    }
+    Some(row)
 }
 
 /// The source's name, or with a number added while one answers to it.
@@ -630,7 +698,7 @@ pub fn import(source: &str, overwrite: bool) -> Option<ImportResult> {
             }
         }
         let (seconds, title) = pending.take().map_or((-1, None), |(s, t)| (s, (!t.is_empty()).then_some(t)));
-        entries.push(Entry { path, title, seconds, found, by_name: false });
+        entries.push(Entry { path, title, seconds, found, by_name: false, podcast: None });
     }
     out.total = entries.len();
     if entries.is_empty() {
@@ -703,7 +771,7 @@ pub fn import(source: &str, overwrite: bool) -> Option<ImportResult> {
     let (mut written, mut ok) = (0, true);
     for e in entries.iter().filter(|e| e.found) {
         let (title, artist) = name_entry(&e.path, e.title.as_deref(), &mut budget);
-        ok = w.row(&table::Row { path: e.path.clone(), title, artist, seconds: e.seconds, present: true });
+        ok = w.row(&table::Row { path: e.path.clone(), title, artist, seconds: e.seconds, present: true, ..Default::default() });
         if !ok {
             break;
         }
@@ -738,12 +806,21 @@ pub fn backup(name: &str) -> Option<String> {
         loop {
             let page = table::page(name, offset, PAGE);
             for r in &page {
+                if r.entry_kind == table::EntryKind::Podcast as i32 {
+                    writeln!(w, "#SONIX-PODCAST;feed_id={};episode_id={};feed_url={};guid={};image={};enclosure={};feed_title={};title={};artist={};seconds={}",
+                        r.feed_id, r.episode_id, r.feed_url.replace(';', "%3B"), r.guid.replace(';', "%3B"),
+                        r.image.replace(';', "%3B"), r.enclosure.replace(';', "%3B"), r.feed_title.replace(';', "%3B"),
+                        r.title.replace(';', "%3B"), r.artist.replace(';', "%3B"), r.seconds)?;
+                }
                 if r.artist.is_empty() {
                     writeln!(w, "#EXTINF:{},{}", r.seconds, r.title)?;
                 } else {
                     writeln!(w, "#EXTINF:{},{} - {}", r.seconds, r.artist, r.title)?;
                 }
-                writeln!(w, "{}", r.path)?;
+                let line = if !r.path.is_empty() { r.path.clone() } else { r.enclosure.clone() };
+                if !line.is_empty() {
+                    writeln!(w, "{}", line)?;
+                }
             }
             if page.len() < PAGE {
                 break;

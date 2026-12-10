@@ -34,6 +34,13 @@ const IMPORT_MAX_CANDIDATES: usize = 24;
 const IMPORT_ALERT_COLOUR: u32 = 0xE0A030;
 const IMPORT_OVERWRITE_NAMED: usize = 6;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    Music,
+    Podcast,
+}
+
+static SCOPE: UiRef<Scope> = UiRef::new(Scope::Music);
 static CFG: UiRef<Option<GuiConfig>> = UiRef::new(None);
 static LIST: Ui<Option<Obj>> = Ui::new(None);
 static EMPTY: Ui<Option<Obj>> = Ui::new(None);
@@ -51,9 +58,15 @@ struct Pending {
     tidal_id: i64,
     /// A set at once, from the library lists' selection: local files.
     many: Vec<String>,
+    /// Podcast episode add mode.
+    podcast: Option<sonix_system::streaming::podcast::Episode>,
+    podcast_feed_title: String,
+    podcast_feed_url: String,
+    podcast_feed_image: String,
+    podcast_local_path: String,
 }
 static PENDING: UiRef<Pending> =
-    UiRef::new(Pending { picking: false, track: String::new(), qobuz_id: 0, tidal_id: 0, many: Vec::new() });
+    UiRef::new(Pending { picking: false, track: String::new(), qobuz_id: 0, tidal_id: 0, many: Vec::new(), podcast: None, podcast_feed_title: String::new(), podcast_feed_url: String::new(), podcast_feed_image: String::new(), podcast_local_path: String::new() });
 
 fn pending<R>(f: impl FnOnce(&mut Pending) -> R) -> R {
     PENDING.with(f)
@@ -166,6 +179,10 @@ fn open_playlist(name: &str) {
         gui::notify_popup("playlist_empty_playlist");
         return;
     }
+    if SCOPE.with(|s| *s) == Scope::Podcast {
+        crate::streaming::podcastplaylist::open(name);
+        return;
+    }
     medialist::open(name, List::Playlist, Filter::None, Some(name));
 }
 
@@ -177,9 +194,21 @@ fn row_clicked(name: &str) {
     if dragging() {
         return; // a swipe across the list
     }
-    let (picking, many, track) = pending(|p| (p.picking, std::mem::take(&mut p.many), p.track.clone()));
+    let (picking, many, track, pod) = pending(|p| {
+        (p.picking, std::mem::take(&mut p.many), p.track.clone(), p.podcast.take().map(|ep| (ep, p.podcast_feed_title.clone(), p.podcast_feed_url.clone(), p.podcast_feed_image.clone(), p.podcast_local_path.clone())))
+    });
     if !picking {
         open_playlist(name);
+        return;
+    }
+    if let Some((ep, feed_title, feed_url, feed_image, local_path)) = pod {
+        let local = if local_path.is_empty() { None } else { Some(local_path.as_str()) };
+        if playlists::add_podcast_episode(name, &ep, &feed_title, &feed_url, &feed_image, local) {
+            toast::success("playlist_track_added");
+            switcher::back();
+        } else {
+            gui::notify_popup("playlist_cannot_add_the_track");
+        }
         return;
     }
     if !many.is_empty() {
@@ -496,10 +525,18 @@ fn rebuild_rows() {
     nl.style_text_color(accent, 0);
 
     let (picking, q, t) = pending(|p| (p.picking, p.qobuz_id, p.tidal_id));
+    let scope = SCOPE.with(|s| *s);
     // The filter narrows the playlists by name; "New playlist" always stays.
     let query = Query::new(&QUERY.with(|q| q.clone()));
     let mut count = 0;
-    if picking && q > 0 {
+    if picking && scope == Scope::Podcast {
+        let all = playlists::names_by_kind(sonix_system::library::library::playlists::Kind::Podcast);
+        for k in textmatch::filter_staged(&all, &query, |n| n.as_str()).0 {
+            let name = &all[k];
+            add_row(list, name, &tracks_subtitle(playlists::count_tracks(name)), RowKind::Local);
+            count += 1;
+        }
+    } else if picking && q > 0 {
         let all = qobuzsync::SYNC.playlists();
         for k in textmatch::filter_staged(&all, &query, |p| p.name.as_str()).0 {
             let p = &all[k];
@@ -521,7 +558,10 @@ fn rebuild_rows() {
             tidalsync::SYNC.playlists_refresh(Some(tidal_playlists_changed));
         }
     } else {
-        let all = playlists::names();
+        let all = match scope {
+            Scope::Music => playlists::names_by_kind(sonix_system::library::library::playlists::Kind::Music),
+            Scope::Podcast => playlists::names_by_kind(sonix_system::library::library::playlists::Kind::Podcast),
+        };
         for k in textmatch::filter_staged(&all, &query, |n| n.as_str()).0 {
             let name = &all[k];
             add_row(list, name, &tracks_subtitle(playlists::count_tracks(name)), RowKind::Local);
@@ -530,7 +570,7 @@ fn rebuild_rows() {
     }
     // The proxy's playlists below the card's own; not offered while picking:
     // they are the server's to change.
-    let synced = if picking { Vec::new() } else { sync::offline_playlists() };
+    let synced = if picking || scope == Scope::Podcast { Vec::new() } else { sync::offline_playlists() };
     let shown = textmatch::filter_staged(&synced, &query, |p| p.name.as_str()).0;
     if !shown.is_empty() {
         add_section_heading(list, "sync_playlists_section");
@@ -971,13 +1011,26 @@ fn name_accept() {
         gui::notify_popup("playlist_name_taken");
         return;
     }
-    if !playlists::create(&name) {
+    let scope = SCOPE.with(|s| *s);
+    let kind = match scope { Scope::Music => sonix_system::library::library::playlists::Kind::Music, Scope::Podcast => sonix_system::library::library::playlists::Kind::Podcast };
+    if !playlists::create_kind(&name, kind) {
         gui::notify_popup("playlist_cannot_create_the_playlist");
         return;
     }
     name_layer_hide();
 
-    let (many, track) = pending(|p| (std::mem::take(&mut p.many), p.track.clone()));
+    let (many, track, pod) = pending(|p| (std::mem::take(&mut p.many), p.track.clone(), p.podcast.take().map(|ep| (ep, p.podcast_feed_title.clone(), p.podcast_feed_url.clone(), p.podcast_feed_image.clone(), p.podcast_local_path.clone()))));
+    if picking {
+        if let Some((ep, feed_title, feed_url, feed_image, local_path)) = pod {
+            let local = if local_path.is_empty() { None } else { Some(local_path.as_str()) };
+            if playlists::add_podcast_episode(&name, &ep, &feed_title, &feed_url, &feed_image, local) {
+                toast::success("playlist_track_added");
+                switcher::back();
+                return;
+            }
+            gui::notify_popup("playlist_cannot_add_the_track");
+        }
+    }
     if picking && !many.is_empty() {
         batch_start(name, many);
         switcher::back();
@@ -1016,19 +1069,29 @@ fn show(title_key: &str, import_hidden: bool) {
     }
 }
 
-pub fn open() {
+pub fn open() { open_scope(Scope::Music); }
+
+pub fn open_scope(scope: Scope) {
+    SCOPE.with(|s| *s = scope);
     pending(|p| *p = Pending::default());
     show("playlists", false);
 }
 
 /// Picks a playlist for one track. The title says where it will be written:
 /// an account or the card.
-pub fn add_track(path: &str) {
+pub fn add_track(path: &str) { add_track_scope(path, Scope::Music); }
+
+pub fn add_track_scope(path: &str, scope: Scope) {
     if path.is_empty() {
         return;
     }
+    SCOPE.with(|s| *s = scope);
+    if scope == Scope::Podcast {
+        toast::error("playlist_cannot_add_the_track");
+        return;
+    }
     let (q, t) = (qobuzcache::track_id(path), tidalcache::track_id(path));
-    pending(|p| *p = Pending { picking: true, track: path.to_owned(), qobuz_id: q, tidal_id: t, many: Vec::new() });
+    pending(|p| *p = Pending { picking: true, track: path.to_owned(), qobuz_id: q, tidal_id: t, many: Vec::new(), ..Default::default() });
     let title = if q > 0 {
         "playlist_qobuz_playlist"
     } else if t > 0 {
@@ -1039,12 +1102,27 @@ pub fn add_track(path: &str) {
     show(title, true);
 }
 
+pub fn add_podcast_episode(ep: &sonix_system::streaming::podcast::Episode, feed_title: &str, feed_url: &str, feed_image: &str, local_path: Option<&str>) {
+    SCOPE.with(|s| *s = Scope::Podcast);
+    pending(|p| *p = Pending {
+        picking: true,
+        podcast: Some(ep.clone()),
+        podcast_feed_title: feed_title.to_string(),
+        podcast_feed_url: feed_url.to_string(),
+        podcast_feed_image: feed_image.to_string(),
+        podcast_local_path: local_path.unwrap_or("").to_string(),
+        ..Default::default()
+    });
+    show("playlist_add_to_playlist_2", true);
+}
+
 /// Picks a playlist for a set of local tracks.
 pub fn add_tracks(paths: &[String]) {
     if paths.is_empty() {
         pending(|p| p.many.clear());
         return;
     }
+    SCOPE.with(|s| *s = Scope::Music);
     pending(|p| *p = Pending { picking: true, many: paths.to_vec(), ..Default::default() });
     show("playlist_add_to_playlist_2", true);
 }

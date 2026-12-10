@@ -54,6 +54,7 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS PLAYBACK_QUEUE_QUERY(id INT PRIMARY KEY, kind INT, filter INT, ord INT, desc INT, value TEXT, pos INT, updated_at INT)",
     "CREATE TABLE IF NOT EXISTS PLAYBACK_QUEUE_ALBUM(id INT PRIMARY KEY, album TEXT)",
     "CREATE TABLE IF NOT EXISTS PLAYLIST_COUNTS(path TEXT PRIMARY KEY, mtime INT, size INT, tracks INT, mount INT)",
+    "CREATE TABLE IF NOT EXISTS PLAYLIST_META(name TEXT PRIMARY KEY, kind INT NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS MOUNT_SERIAL(id INT PRIMARY KEY, serial INT)",
     "CREATE TABLE IF NOT EXISTS PLAYLIST_MIGRATION(id INT PRIMARY KEY, done INT)",
     "CREATE TABLE IF NOT EXISTS FOLDER_TABLE(path TEXT COLLATE NOCASE PRIMARY KEY, mtime INT, files INT, names INT)",
@@ -128,7 +129,7 @@ const ALBUM_GROUP_NEWEST: &str = "(SELECT MAX(m.ctime) FROM MEDIA_TABLE m WHERE 
 const ALBUM_GROUP_YEAR: &str = "(SELECT MAX(CASE WHEN m.year > 0 THEN m.year END) FROM MEDIA_TABLE m WHERE m.album = g.album AND m.album_key = g.album_key)";
 const TRACK_YEAR: &str = "(CASE WHEN year > 0 THEN year END)";
 const ALBUM_ORDER_KEY: &str = "sortkey(album), album_key";
-pub(crate) const PLAYLIST_SHOWN: &str = "(p.present<>0 OR EXISTS(SELECT 1 FROM MEDIA_TABLE m WHERE m.path = p.path))";
+pub(crate) const PLAYLIST_SHOWN: &str = "(COALESCE(p.entry_kind,0)=1 OR p.present<>0 OR EXISTS(SELECT 1 FROM MEDIA_TABLE m WHERE m.path = p.path))";
 pub(crate) const PLAYLIST_TITLE: &str = "COALESCE(NULLIF((SELECT m.name FROM MEDIA_TABLE m WHERE m.path = p.path LIMIT 1), ''), p.title)";
 pub(crate) const PLAYLIST_ARTIST: &str = "COALESCE(NULLIF((SELECT m.artist FROM MEDIA_TABLE m WHERE m.path = p.path LIMIT 1), ''), p.artist)";
 

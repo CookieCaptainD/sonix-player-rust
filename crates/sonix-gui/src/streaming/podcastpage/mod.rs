@@ -97,7 +97,8 @@ const TOP_BLOCK_GAP: i32 = ROW_GAP + 18;
 
 const TAB_FOLLOWED: i32 = 0;
 const TAB_CARD: i32 = 1;
-const TAB_TRENDING: i32 = 2;
+const TAB_PLAYLISTS: i32 = 2;
+const TAB_TRENDING: i32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum Kind {
@@ -2097,10 +2098,20 @@ fn build_page(cfg: &GuiConfig) -> W {
 
     let mut tabs = TABS.with(std::mem::take);
     tabs.create(pill_row);
-    for (key, kind) in [("podcast_pill_followed", Kind::Followed), ("podcast_pill_card", Kind::Card), ("podcast_pill_trending", Kind::Trending)] {
+    for (key, kind) in [("podcast_pill_followed", Kind::Followed), ("podcast_pill_card", Kind::Card)] {
         if let Some(tab) = tabs.add(key, None) {
             tab.on(LV_EVENT_CLICKED, move |_| pill_clicked(kind));
         }
+    }
+    if let Some(tab) = tabs.add("podcast_pill_playlists", None) {
+        tab.on(LV_EVENT_CLICKED, move |_| {
+            if !gesture_active() {
+                crate::library::playlistpage::open_scope(crate::library::playlistpage::Scope::Podcast);
+            }
+        });
+    }
+    if let Some(tab) = tabs.add("podcast_pill_trending", None) {
+        tab.on(LV_EVENT_CLICKED, move |_| pill_clicked(Kind::Trending));
     }
     TABS.with(|t| *t = tabs);
 
