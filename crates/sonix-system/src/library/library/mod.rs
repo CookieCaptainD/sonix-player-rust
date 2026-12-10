@@ -12,7 +12,7 @@ pub mod playlists;
 pub mod scan;
 pub mod state;
 
-pub use collate::{album_same, album_title, index_letter, index_letter_of_key, index_slot, set_skip_articles, skip_articles, sort_key, ALBUM_KEY_SEP, INDEX_BUCKETS, INDEX_PAST_Z, INDEX_PAST_Z_SLOT, SORT_KEY_MAX};
+pub use collate::{album_same, album_title, index_letter, index_letter_of_key, index_slot, natural_compare, set_skip_articles, skip_articles, sort_key, ALBUM_KEY_SEP, INDEX_BUCKETS, INDEX_PAST_Z, INDEX_PAST_Z_SLOT, SORT_KEY_MAX};
 
 use crate::core::utils::FileIdentity;
 use crate::db::{Db, Step, Stmt};
@@ -417,6 +417,33 @@ fn index_steps(l: &Lib, steps: &[&str], what: &str) {
     }
 }
 
+// Bump when the sort key format changes so stored keys are regenerated.
+const SORTKEY_VERSION: i64 = 3;
+
+fn sortkey_version_read() -> i64 {
+    let l = lib();
+    let mut out = 0;
+    if let Some(mut s) = l.prepare("PRAGMA user_version") {
+        if s.step() == Step::Row {
+            out = s.i64(0);
+        }
+    }
+    out
+}
+
+fn sortkey_version_write(v: i64) {
+    let l = lib();
+    l.exec(&format!("PRAGMA user_version={v}"));
+}
+
+fn sortkeys_invalidate_all() {
+    let l = lib();
+    for (t, _) in &KEYED_TABLES {
+        l.exec(&format!("UPDATE {t} SET sortkey=NULL"));
+    }
+    SORTKEYS_READY.store(false, SeqCst);
+}
+
 fn sortkeys_missing() -> bool {
     let l = lib();
     KEYED_TABLES.iter().any(|(t, _)| l.count_rows(&format!("SELECT 1 FROM {t} WHERE sortkey IS NULL LIMIT 1")) > 0)
@@ -461,12 +488,19 @@ fn backfill_worker() {
     }
     if !BACKFILL_STOP.load(SeqCst) && !sortkeys_missing() {
         build_sort_indexes();
+        sortkey_version_write(SORTKEY_VERSION);
         SORTKEYS_READY.store(true, SeqCst);
         crate::log_info!("library: {filled} sort keys filled in in {} ms; the lists are indexed from now on", started.elapsed().as_millis());
     }
 }
 
 fn sortkeys_start_backfill() {
+    if sortkey_version_read() != SORTKEY_VERSION {
+        crate::log_info!("library: sort key version changed; regenerating sort keys");
+        sortkeys_invalidate_all();
+        sortkey_version_write(0);
+    }
+
     if !sortkeys_missing() {
         build_sort_indexes();
         SORTKEYS_READY.store(true, SeqCst);
@@ -478,6 +512,16 @@ fn sortkeys_start_backfill() {
         Ok(h) => *BACKFILL.lock().unwrap_or_else(|e| e.into_inner()) = Some(h),
         Err(_) => crate::log_err!("library: cannot fill in the sort keys; the lists keep the old ordering"),
     }
+}
+
+/// Drops the stored sort keys and rebuilds them in the background.
+pub fn sortkeys_regenerate() {
+    if lib().db.is_none() {
+        return;
+    }
+    backfill_stop_and_wait();
+    sortkey_version_write(0);
+    sortkeys_start_backfill();
 }
 
 fn backfill_stop_and_wait() {

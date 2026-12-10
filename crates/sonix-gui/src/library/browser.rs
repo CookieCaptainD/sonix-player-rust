@@ -69,12 +69,10 @@ fn entry_cmp(a: &Entry, b: &Entry) -> Ordering {
         return if a.is_dir { Ordering::Less } else { Ordering::Greater };
     }
     folderorder::cmp(&a.place, &b.place)
-        .then_with(|| cue::order_tracks(a.file(), b.file()).unwrap_or_else(|| strcasecmp(a.file(), b.file())))
-}
-
-/// C's strcasecmp: ASCII letters folded, bytes compared.
-fn strcasecmp(a: &str, b: &str) -> Ordering {
-    a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+        .then_with(|| {
+            cue::order_tracks(a.file(), b.file())
+                .unwrap_or_else(|| sonix_system::library::library::natural_compare(a.file(), b.file()))
+        })
 }
 
 /// From the name alone: .mp4 is left out, it is almost always a film.

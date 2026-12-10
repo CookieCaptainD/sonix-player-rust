@@ -217,9 +217,7 @@ fn read_folder(dir: &str) -> Vec<Entry> {
     if skipped > 0 {
         log_err!("files: '{dir}' holds more than {MAX_ENTRIES} entries, {skipped} not listed");
     }
-    out.sort_by(|a, b| {
-        b.dir.cmp(&a.dir).then_with(|| a.name.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.name.bytes().map(|c| c.to_ascii_lowercase())))
-    });
+    out.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| sonix_system::library::library::natural_compare(&a.name, &b.name)));
     out
 }
 
