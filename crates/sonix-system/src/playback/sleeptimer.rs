@@ -315,11 +315,16 @@ pub fn set_auto_config(cfg: AutoConfig) {
     c.save();
 }
 
-/// Whether the tick has to run for the automatic timer: on and something
-/// plays (the window is the tick's to check).
+fn eligible(kind: Option<Kind>) -> bool {
+    matches!(kind, Some(Kind::Music) | Some(Kind::Audiobook))
+}
+
+/// Whether the tick has to run for the automatic timer: on and an eligible
+/// kind plays (music or audiobook). The window is the tick's to check; the
+/// clock must be set for the window to mean anything.
 pub fn auto_armed() -> bool {
     let c = auto().cfg;
-    c.enabled && c.minutes > 0 && s().playing.is_some()
+    c.enabled && c.minutes > 0 && eligible(s().playing) && local_minute().is_some()
 }
 
 pub fn auto_running() -> bool {
@@ -339,7 +344,7 @@ pub fn auto_remaining() -> i32 {
 /// The automatic timer's tick, on the sleep tick: true exactly once, when it
 /// runs out.
 pub fn auto_expired() -> bool {
-    let playing = s().playing.is_some();
+    let playing = eligible(s().playing);
     let minute = local_minute();
     let idle = input_idle();
     let mut a = auto();
