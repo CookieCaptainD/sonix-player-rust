@@ -59,6 +59,7 @@ pub(super) fn update_repeat_button() {
         playlist::Mode::RepeatAll => (&ICON_REPEAT_ALL, true),
         playlist::Mode::Shuffle => (&ICON_SHUFFLE, true),
         playlist::Mode::ShuffleRepeat => (&ICON_SHUFFLE_REPEAT, true),
+        playlist::Mode::StopAfterTrack => (&ICON_REPEAT_OFF, true),
         playlist::Mode::Normal => (&ICON_REPEAT_OFF, false),
     };
     i.src(&**icon);

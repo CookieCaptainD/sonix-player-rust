@@ -25,6 +25,8 @@ pub enum Mode {
     Shuffle,
     /// A new deal each round. Last so the saved numbers do not move.
     ShuffleRepeat,
+    /// Play the current track, then stop.
+    StopAfterTrack,
 }
 
 impl Mode {
@@ -34,6 +36,7 @@ impl Mode {
             2 => Mode::RepeatOne,
             3 => Mode::Shuffle,
             4 => Mode::ShuffleRepeat,
+            5 => Mode::StopAfterTrack,
             _ => Mode::Normal,
         }
     }
@@ -743,6 +746,9 @@ pub fn advance_auto() -> Option<String> {
                 q.pos += 1;
             }
         }
+        Mode::StopAfterTrack => {
+            return None;
+        }
         Mode::Shuffle | Mode::Normal => {
             if q.pos + 1 >= q.entry_count {
                 return None;
@@ -768,6 +774,7 @@ pub fn peek_auto() -> Option<String> {
         match q.mode {
             Mode::RepeatOne => q.pos,
             Mode::RepeatAll => (q.pos + 1) % q.entry_count,
+            Mode::StopAfterTrack => return None,
             _ => {
                 if q.pos + 1 >= q.entry_count {
                     return None;
@@ -844,7 +851,8 @@ pub fn cycle_mode() -> Mode {
         Mode::RepeatAll => Mode::RepeatOne,
         Mode::RepeatOne => Mode::Shuffle,
         Mode::Shuffle => Mode::ShuffleRepeat,
-        Mode::ShuffleRepeat => Mode::Normal,
+        Mode::ShuffleRepeat => Mode::StopAfterTrack,
+        Mode::StopAfterTrack => Mode::Normal,
     };
     apply_mode_change(&mut q, old);
     let m = q.mode;
