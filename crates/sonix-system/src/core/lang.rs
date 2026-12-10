@@ -219,6 +219,8 @@ impl Lang {
 
     /// The `.ini` files in the directory (at most 16), one per declared
     /// language: `Francais.ini` and `Fran#U00e7ais.ini` count once.
+    /// Sorted by the library collation (file name), with a byte tie-break so
+    /// equal-folded spellings keep a fixed order.
     pub fn list(&self) -> Vec<String> {
         let Ok(rd) = fs::read_dir(&self.dir) else { return Vec::new() };
         let mut names: Vec<String> = Vec::new();
@@ -235,6 +237,10 @@ impl Lang {
                 names.push(name.to_owned());
             }
         }
+        names.sort_by(|a, b| {
+            crate::library::library::collate::compare(a.as_bytes(), b.as_bytes())
+                .then_with(|| a.as_bytes().cmp(b.as_bytes()))
+        });
         names
     }
 
