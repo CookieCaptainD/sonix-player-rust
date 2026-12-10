@@ -17,7 +17,7 @@ use crate::nowplaying::{chapters, coverflow, lyricsearch, player, trackmenu};
 use crate::screens;
 use crate::settings::{appearance, ccsettings, devoptions, kblayoutpage, language, musicsettings, powersettings, processespage, remap, screensaver, settings, systempage, timeset};
 use crate::streaming::{qobuzart, radiopage, streaming};
-use crate::wireless::{airplay, dlna, sonixlink, wifisettings, wifitransfer, wireless};
+use crate::wireless::{airplay, dlna, sonixlink, wgsettings, wifisettings, wifitransfer, wireless};
 use sonix_system::audio::usbdac;
 use sonix_system::bluetooth::btreceiver;
 use sonix_system::core::lang::{self, tr, Table};
@@ -551,6 +551,7 @@ pub fn init(cfg: &GuiConfig) {
     btreceiverpage::init(cfg); // likewise, the button beside the gear
     btsettings::init(cfg);
     wireless::init(cfg);
+    wgsettings::init(cfg);
 
     // Radio before the section, so its tile has somewhere to point.
     radiopage::init(cfg);
