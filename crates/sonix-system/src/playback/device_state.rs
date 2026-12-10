@@ -906,8 +906,11 @@ pub fn advance_auto() -> Option<String> {
         return Some(next);
     }
     resync_to_current();
-    // Asked before advancing: repeat-all would wrap first.
-    if playlist::at_end() && playlist::mode() != playlist::Mode::RepeatOne && chain_beside(true) {
+    // Asked before advancing: repeat modes wrap or reshuffle, so the
+    // queue does not end for them (and chaining must not steal them).
+    let mode = playlist::mode();
+    let repeats = matches!(mode, playlist::Mode::RepeatOne | playlist::Mode::RepeatAll | playlist::Mode::ShuffleRepeat);
+    if playlist::at_end() && !repeats && chain_beside(true) {
         return playlist::current_path().or_else(|| Some(String::new()));
     }
     let Some(path) = playlist::advance_auto() else {
