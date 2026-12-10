@@ -57,6 +57,13 @@ static PW_EYE_ICON: Ui<Option<Obj>> = Ui::new(None);
 static PW_KEYBOARD: Ui<Option<Keyboard>> = Ui::new(None);
 static PENDING_SSID: UiRef<String> = UiRef::new(String::new());
 
+// Manual hidden-network page.
+static MANUAL_SCREEN: Ui<Option<Obj>> = Ui::new(None);
+static MANUAL_SSID: Ui<Option<Obj>> = Ui::new(None);
+static MANUAL_PW: Ui<Option<Obj>> = Ui::new(None);
+static MANUAL_EYE_ICON: Ui<Option<Obj>> = Ui::new(None);
+static MANUAL_KEYBOARD: Ui<Option<Keyboard>> = Ui::new(None);
+
 // The details page: everything about the link that does not belong on the list.
 static DETAILS_SCREEN: Ui<Option<Obj>> = Ui::new(None);
 static DETAILS: Ui<[Option<Obj>; 5]> = Ui::new([None; 5]); // ssid, ip, mac, signal, security
@@ -164,7 +171,7 @@ fn password_accept() {
     let Some(field) = PW_FIELD.get() else { return };
     let psk = field.ta_get_text();
     let ssid = PENDING_SSID.with(|s| s.clone());
-    wifi::connect(&ssid, &psk);
+    wifi::connect(&ssid, &psk, false);
     field.ta_text("");
     if let Some(s) = screen() {
         switcher::switch_screen(s);
@@ -192,6 +199,68 @@ fn ask_for_password(ssid: &str) {
     }
 }
 
+// --- manual hidden-network page -------------------------------------------------
+
+fn manual_eye_refresh() {
+    let (Some(icon), Some(field)) = (MANUAL_EYE_ICON.get(), MANUAL_PW.get()) else { return };
+    icon.src(if field.ta_get_password_mode() { &ICON_EYE } else { &ICON_EYE_OFF });
+    keyboard::refresh_password(field);
+}
+
+fn manual_focus_field(field: Obj) {
+    let (Some(ssid), Some(pw)) = (MANUAL_SSID.get(), MANUAL_PW.get()) else { return };
+    let other = if field == ssid { pw } else { ssid };
+    if let Some(kb) = MANUAL_KEYBOARD.get() {
+        keyboard::set_field(kb, field);
+    }
+    field.add_state(LV_STATE_FOCUSED);
+    other.remove_state(LV_STATE_FOCUSED);
+    keyboard::show_caret(field, true);
+    keyboard::show_caret(other, false);
+}
+
+fn manual_carets_off() {
+    for f in [MANUAL_SSID.get(), MANUAL_PW.get()].into_iter().flatten() {
+        keyboard::show_caret(f, false);
+    }
+}
+
+fn manual_accept() {
+    let (Some(ssid_f), Some(pw_f)) = (MANUAL_SSID.get(), MANUAL_PW.get()) else { return };
+    let ssid = ssid_f.ta_get_text();
+    let psk = pw_f.ta_get_text();
+    if ssid.is_empty() {
+        return;
+    }
+    if ssid.len() > 32 {
+        toast::error("wifi_connection_failed");
+        return;
+    }
+    wifi::connect(&ssid, &psk, true);
+    ssid_f.ta_text("");
+    pw_f.ta_text("");
+    manual_carets_off();
+    if let Some(s) = screen() {
+        switcher::switch_screen(s);
+    }
+}
+
+fn manual_open() {
+    let (Some(ssid), Some(pw), Some(screen), Some(kb)) =
+        (MANUAL_SSID.get(), MANUAL_PW.get(), MANUAL_SCREEN.get(), MANUAL_KEYBOARD.get())
+    else {
+        return;
+    };
+    ssid.ta_text("");
+    pw.ta_text("");
+    pw.ta_password_mode(true);
+    manual_eye_refresh();
+    keyboard::reset(kb);
+    keyboard::set_visible(kb, true);
+    manual_focus_field(ssid);
+    switcher::switch_screen(screen);
+}
+
 /// The menu behind the three dots and a long press on a saved network, so
 /// "forget" stays reachable without a button on every row.
 fn show_row_menu(anchor: Obj, current: bool) {
@@ -199,7 +268,7 @@ fn show_row_menu(anchor: Obj, current: bool) {
     if current {
         popover::show(anchor, &[Item::new("details", details_action), Item::new("disconnect", wifi::disconnect), forget]);
     } else {
-        popover::show(anchor, &[Item::new("connect", || wifi::connect(&menu_ssid(), "")), forget]);
+        popover::show(anchor, &[Item::new("connect", || wifi::connect(&menu_ssid(), "", false)), forget]);
     }
 }
 
@@ -219,7 +288,7 @@ fn row_clicked(row: Obj, ssid: &str, f: Flags) {
     if f.current {
         show_row_menu(row, true);
     } else if f.saved || !f.secured {
-        wifi::connect(ssid, "");
+        wifi::connect(ssid, "", false);
     } else {
         ask_for_password(ssid);
     }
@@ -575,6 +644,80 @@ fn build_password_page(cfg: &GuiConfig) {
     switcher::attach_back_gesture(Some(screen));
 }
 
+fn build_manual_page(cfg: &GuiConfig) {
+    let screen = Obj::screen();
+    screen.add_style(&STYLE_SCREEN, 0);
+    MANUAL_SCREEN.set(Some(screen));
+    settingsrow::title(screen, cfg, "wifi_add_network");
+    let top = settingsrow::content_top(cfg);
+
+    let ssid_hint = dim_note(screen, "wifi_network_name");
+    ssid_hint.align(LV_ALIGN_TOP_LEFT, cfg.padding, top);
+
+    let ssid = Obj::textarea(screen);
+    ssid.ta_one_line(true);
+    ssid.ta_max_length(32);
+    ssid.ta_placeholder(&tr("wifi_network_name"));
+    ssid.size(cfg.screen_width - 2 * cfg.padding, FIELD_H);
+    ssid.scrollbar_mode(LV_SCROLLBAR_MODE_OFF);
+    ssid.align(LV_ALIGN_TOP_LEFT, cfg.padding, top + 36);
+    ssid.add_style(&STYLE_CARD, 0);
+    ssid.style_radius(12, 0);
+    ssid.style_border_width(0, 0);
+    ssid.style_shadow_width(0, 0);
+    ssid.style_pad_all(14, 0);
+    ssid.style_text_font(font::ui24(), 0);
+    keyboard::style_caret(ssid);
+    ssid.on(LV_EVENT_CLICKED, move |_| manual_focus_field(ssid));
+    MANUAL_SSID.set(Some(ssid));
+
+    let pw_top = top + 36 + FIELD_H + 12;
+    let pw_hint = dim_note(screen, "wifi_network_password");
+    pw_hint.align(LV_ALIGN_TOP_LEFT, cfg.padding, pw_top);
+
+    let pw = Obj::textarea(screen);
+    pw.ta_one_line(true);
+    pw.ta_placeholder(&tr("password"));
+    pw.size(cfg.screen_width - 2 * cfg.padding, FIELD_H);
+    pw.scrollbar_mode(LV_SCROLLBAR_MODE_OFF);
+    pw.align(LV_ALIGN_TOP_LEFT, cfg.padding, pw_top + 36);
+    pw.add_style(&STYLE_CARD, 0);
+    pw.style_radius(12, 0);
+    pw.style_border_width(0, 0);
+    pw.style_shadow_width(0, 0);
+    pw.style_pad_all(14, 0);
+    pw.style_text_font(font::ui24(), 0);
+    keyboard::style_caret(pw);
+    keyboard::style_password(pw, PASSWORD_SHOW_MS);
+    pw.style_pad_right(60, 0);
+    pw.on(LV_EVENT_CLICKED, move |_| manual_focus_field(pw));
+    MANUAL_PW.set(Some(pw));
+
+    let eye = Obj::button(screen);
+    eye.size(56, 56);
+    eye.align(LV_ALIGN_TOP_RIGHT, -cfg.padding - 4, pw_top + 36 + (FIELD_H - 56) / 2);
+    eye.style_bg_opa(OPA_TRANSP, 0);
+    eye.style_shadow_width(0, 0);
+    eye.style_border_width(0, 0);
+    eye.style_pad_all(0, 0);
+    eye.on(LV_EVENT_CLICKED, move |_| {
+        pw.ta_password_mode(!pw.ta_get_password_mode());
+        manual_eye_refresh();
+    });
+    let icon = Obj::image(eye);
+    icon.add_style(&STYLE_ICON, 0);
+    icon.style_image_opa(OPA_70, 0);
+    icon.center();
+    MANUAL_EYE_ICON.set(Some(icon));
+    manual_eye_refresh();
+
+    let kb = keyboard::create(screen, cfg.screen_width, KEYBOARD_H, ssid, Accept::Text("ok"), manual_accept);
+    MANUAL_KEYBOARD.set(Some(kb));
+
+    screen.on(LV_EVENT_SCREEN_UNLOADED, |_| manual_carets_off());
+    switcher::attach_back_gesture(Some(screen));
+}
+
 fn build_details_page(cfg: &GuiConfig) {
     let screen = Obj::screen();
     DETAILS_SCREEN.set(Some(screen));
@@ -640,7 +783,13 @@ pub fn init(cfg: &GuiConfig) {
     SCAN_BTN.set(Some(b));
     SCAN_ICON.set(Some(icon));
 
+    // Manual entry shares the corner with scan; scan moves left to make room.
+    let (manual_btn, _) = corner_button(screen, cfg, &ICON_PLUS);
+    manual_btn.on(LV_EVENT_CLICKED, |_| manual_open());
+    b.align(LV_ALIGN_TOP_RIGHT, -(cfg.padding as i32) - CORNER_BTN_SIZE - 12, cfg.padding + cfg.top_bar_height);
+
     build_password_page(cfg);
+    build_manual_page(cfg);
     build_details_page(cfg);
 
     let t = Timer::new(POLL_MS, |_| poll());

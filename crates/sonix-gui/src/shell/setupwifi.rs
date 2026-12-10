@@ -31,6 +31,13 @@ static PW_TITLE: Ui<Option<Obj>> = Ui::new(None);
 static PW_FIELD: Ui<Option<Obj>> = Ui::new(None);
 static PW_KEYBOARD: Ui<Option<Keyboard>> = Ui::new(None);
 
+// Manual entry for a router whose SSID is not in any scan.
+static MANUAL_BTN: Ui<Option<Obj>> = Ui::new(None);
+static MANUAL_PANEL: Ui<Option<Obj>> = Ui::new(None);
+static MANUAL_SSID: Ui<Option<Obj>> = Ui::new(None);
+static MANUAL_PW: Ui<Option<Obj>> = Ui::new(None);
+static MANUAL_KEYBOARD: Ui<Option<Keyboard>> = Ui::new(None);
+
 /// The switch before the page turned it on.
 static RADIO_WAS_ON: Ui<bool> = Ui::new(false);
 /// A connect asked for from here is under way.
@@ -88,6 +95,12 @@ fn kb_visible(on: bool) {
     }
 }
 
+fn manual_carets_off() {
+    for f in [MANUAL_SSID.get(), MANUAL_PW.get()].into_iter().flatten() {
+        keyboard::show_caret(f, false);
+    }
+}
+
 /// On to the date and time, the page put away. A radio that was off before
 /// the page is turned off again when no network was joined.
 fn finish(joined: bool) {
@@ -95,7 +108,11 @@ fn finish(joined: bool) {
         t.delete();
     }
     kb_visible(false);
-    for p in [PW_PANEL.get(), PANEL.get()].into_iter().flatten() {
+    if let Some(kb) = MANUAL_KEYBOARD.get() {
+        keyboard::set_visible(kb, false);
+    }
+    manual_carets_off();
+    for p in [PW_PANEL.get(), MANUAL_PANEL.get(), MANUAL_BTN.get(), PANEL.get()].into_iter().flatten() {
         p.hidden(true);
     }
     if !joined && !RADIO_WAS_ON.get() {
@@ -113,10 +130,13 @@ fn pw_close() {
     if let Some(p) = PW_PANEL.get() {
         p.hidden(true);
     }
+    if let Some(b) = MANUAL_BTN.get() {
+        b.hidden(false);
+    }
 }
 
-fn join(ssid: &str, psk: &str) {
-    wifi::connect(ssid, psk);
+fn join(ssid: &str, psk: &str, hidden: bool) {
+    wifi::connect(ssid, psk, hidden);
     JOINING.set(true);
     status_set(&trf("setupwifi_connecting", &[&ssid]));
 }
@@ -129,7 +149,7 @@ fn pw_accept() {
     }
     pw_close();
     let ssid = PENDING_SSID.with(|s| s.clone());
-    join(&ssid, &psk);
+    join(&ssid, &psk, false);
 }
 
 fn ask_password(ssid: &str) {
@@ -142,6 +162,70 @@ fn ask_password(ssid: &str) {
         keyboard::set_visible(kb, true);
     }
     panel.hidden(false);
+    if let Some(b) = MANUAL_BTN.get() {
+        b.hidden(true);
+    }
+    panel.move_foreground();
+}
+
+// --- Manual hidden-network entry ---
+
+fn manual_close() {
+    manual_carets_off();
+    if let Some(kb) = MANUAL_KEYBOARD.get() {
+        keyboard::set_visible(kb, false);
+    }
+    if let Some(p) = MANUAL_PANEL.get() {
+        p.hidden(true);
+    }
+    if let Some(b) = MANUAL_BTN.get() {
+        b.hidden(false);
+    }
+}
+
+fn manual_focus_field(field: Obj) {
+    let (Some(ssid), Some(pw)) = (MANUAL_SSID.get(), MANUAL_PW.get()) else { return };
+    let other = if field == ssid { pw } else { ssid };
+    if let Some(kb) = MANUAL_KEYBOARD.get() {
+        keyboard::set_field(kb, field);
+    }
+    field.add_state(LV_STATE_FOCUSED);
+    other.remove_state(LV_STATE_FOCUSED);
+    keyboard::show_caret(field, true);
+    keyboard::show_caret(other, false);
+}
+
+fn manual_accept() {
+    let (Some(ssid_f), Some(pw_f)) = (MANUAL_SSID.get(), MANUAL_PW.get()) else { return };
+    let ssid = ssid_f.ta_get_text();
+    let psk = pw_f.ta_get_text();
+    if ssid.is_empty() {
+        return;
+    }
+    if ssid.len() > 32 {
+        toast::error("wifi_connection_failed");
+        return;
+    }
+    PENDING_SSID.with(|s| *s = ssid.clone());
+    manual_close();
+    join(&ssid, &psk, true);
+}
+
+fn manual_show() {
+    let (Some(ssid), Some(pw), Some(panel), Some(kb)) =
+        (MANUAL_SSID.get(), MANUAL_PW.get(), MANUAL_PANEL.get(), MANUAL_KEYBOARD.get())
+    else {
+        return;
+    };
+    ssid.ta_text("");
+    pw.ta_text("");
+    keyboard::reset(kb);
+    keyboard::set_visible(kb, true);
+    manual_focus_field(ssid);
+    panel.hidden(false);
+    if let Some(b) = MANUAL_BTN.get() {
+        b.hidden(true);
+    }
     panel.move_foreground();
 }
 
@@ -172,7 +256,7 @@ fn add_row(list: Obj, net: &Network) {
         if ask {
             ask_password(&ssid);
         } else {
-            join(&ssid, "");
+            join(&ssid, "", false);
         }
     });
 
@@ -271,6 +355,10 @@ pub fn show() {
     status_set(&tr("wifi_searching_again"));
     panel.hidden(false);
     panel.move_foreground();
+    if let Some(b) = MANUAL_BTN.get() {
+        b.hidden(false);
+        b.move_foreground();
+    }
     power::hold_screen_on(true);
     if POLL_TIMER.get().is_none() {
         POLL_TIMER.set(Some(Timer::new(POLL_MS, |_| poll())));
@@ -348,6 +436,89 @@ fn build_password_panel(cfg: &GuiConfig) {
     PW_KEYBOARD.set(Some(kb));
 }
 
+fn build_manual_panel(cfg: &GuiConfig) {
+    let p = top_panel(cfg);
+    p.style_pad_all(0, 0);
+
+    let back = Obj::button(p);
+    back.size(HEADER_BTN, HEADER_BTN);
+    back.align(LV_ALIGN_TOP_LEFT, cfg.padding, cfg.padding);
+    back.style_bg_opa(OPA_TRANSP, 0);
+    back.style_border_width(0, 0);
+    back.style_shadow_width(0, 0);
+    back.style_pad_all(0, 0);
+    back.on(LV_EVENT_CLICKED, |_| manual_close());
+    let bi = Obj::image(back);
+    bi.src(&ICON_CHEVRON_LEFT);
+    bi.add_style(&STYLE_ICON, 0);
+    bi.center();
+
+    let title = Obj::label(p);
+    title.text(&tr("wifi_add_network"));
+    title.long_mode(LV_LABEL_LONG_MODE_DOTS);
+    title.width(cfg.screen_width - 2 * cfg.padding - HEADER_BTN - 14);
+    title.add_style(&STYLE_TEXT, 0);
+    title.style_text_font(font::ui32(), 0);
+    title.align(
+        LV_ALIGN_TOP_LEFT,
+        cfg.padding + HEADER_BTN + 14,
+        cfg.padding + (HEADER_BTN - font::ui32().line_height()) / 2,
+    );
+
+    let top = cfg.padding + HEADER_BTN + cfg.padding;
+    let ssid_hint = Obj::label(p);
+    ssid_hint.text(&tr("wifi_network_name"));
+    ssid_hint.add_style(&STYLE_TEXT_DIM, 0);
+    ssid_hint.style_text_font(font::ui22(), 0);
+    ssid_hint.align(LV_ALIGN_TOP_LEFT, cfg.padding, top);
+
+    let ssid = Obj::textarea(p);
+    ssid.ta_one_line(true);
+    ssid.ta_max_length(32);
+    ssid.ta_placeholder(&tr("wifi_network_name"));
+    ssid.size(cfg.screen_width - 2 * cfg.padding, 62);
+    ssid.scrollbar_mode(LV_SCROLLBAR_MODE_OFF);
+    ssid.align(LV_ALIGN_TOP_LEFT, cfg.padding, top + 36);
+    ssid.add_style(&STYLE_CARD, 0);
+    ssid.style_radius(12, 0);
+    ssid.style_border_width(0, 0);
+    ssid.style_shadow_width(0, 0);
+    ssid.style_pad_all(14, 0);
+    ssid.style_text_font(font::ui24(), 0);
+    keyboard::style_caret(ssid);
+    ssid.on(LV_EVENT_CLICKED, move |_| manual_focus_field(ssid));
+
+    let pw_top = top + 36 + 62 + 12;
+    let pw_hint = Obj::label(p);
+    pw_hint.text(&tr("wifi_network_password"));
+    pw_hint.add_style(&STYLE_TEXT_DIM, 0);
+    pw_hint.style_text_font(font::ui22(), 0);
+    pw_hint.align(LV_ALIGN_TOP_LEFT, cfg.padding, pw_top);
+
+    let pw = Obj::textarea(p);
+    pw.ta_one_line(true);
+    pw.ta_placeholder(&tr("password"));
+    pw.size(cfg.screen_width - 2 * cfg.padding, 62);
+    pw.scrollbar_mode(LV_SCROLLBAR_MODE_OFF);
+    pw.align(LV_ALIGN_TOP_LEFT, cfg.padding, pw_top + 36);
+    pw.add_style(&STYLE_CARD, 0);
+    pw.style_radius(12, 0);
+    pw.style_border_width(0, 0);
+    pw.style_shadow_width(0, 0);
+    pw.style_pad_all(14, 0);
+    pw.style_text_font(font::ui24(), 0);
+    keyboard::style_caret(pw);
+    keyboard::style_password(pw, 0);
+    pw.on(LV_EVENT_CLICKED, move |_| manual_focus_field(pw));
+
+    let kb = keyboard::create(p, cfg.screen_width, PASSWORD_KEYBOARD_H, ssid, Accept::Text("ok"), manual_accept);
+
+    MANUAL_PANEL.set(Some(p));
+    MANUAL_SSID.set(Some(ssid));
+    MANUAL_PW.set(Some(pw));
+    MANUAL_KEYBOARD.set(Some(kb));
+}
+
 /// No screen of its own: a panel on the top layer.
 pub fn screen() -> Option<Obj> {
     None
@@ -411,6 +582,24 @@ pub fn init(cfg: &GuiConfig) {
     STATUS.set(Some(status));
     LIST.set(Some(list));
     build_password_panel(cfg);
+    build_manual_panel(cfg);
+
+    // The button that opens manual entry. On the top layer so it sits over the
+    // page; hidden until the page is shown.
+    let btn = Obj::button(lv::layer_top());
+    btn.size(HEADER_BTN, HEADER_BTN);
+    btn.align(LV_ALIGN_TOP_RIGHT, -cfg.padding, cfg.padding);
+    btn.style_bg_opa(OPA_TRANSP, 0);
+    btn.style_border_width(0, 0);
+    btn.style_shadow_width(0, 0);
+    btn.style_pad_all(0, 0);
+    btn.on(LV_EVENT_CLICKED, |_| manual_show());
+    let plus = Obj::image(btn);
+    plus.src(&ICON_PLUS);
+    plus.add_style(&STYLE_ICON, 0);
+    plus.center();
+    btn.hidden(true);
+    MANUAL_BTN.set(Some(btn));
 }
 
 #[cfg(test)]
