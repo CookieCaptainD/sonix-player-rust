@@ -4,14 +4,17 @@
 
 use super::{gearboyplay, gearboysettings};
 use crate::lv::{self, font, sys::*, Obj, Ui, UiRef, OPA_TRANSP, RADIUS_CIRCLE, SIZE_CONTENT};
+use crate::nowplaying::cover::{self, CoverImage, Fit};
 use crate::nowplaying::player;
 use crate::screens;
 use crate::shell::gui::{self, GuiConfig};
-use crate::shell::icons::ICON_MUSIC_SETTINGS;
+use crate::shell::icons::{ICON_FILES_GAME, ICON_MUSIC_SETTINGS};
 use crate::shell::theme::{self, STYLE_ICON, STYLE_SCREEN, STYLE_TEXT_DIM};
 use crate::shell::{settingsrow, switcher};
 use sonix_system::core::lang::tr;
 use sonix_system::gearboy::gbdb::{self, Rom};
+
+const COVER_SIZE: i32 = 72;
 
 #[derive(Clone, Copy)]
 struct W {
@@ -37,6 +40,16 @@ static ROMS: UiRef<Vec<Rom>> = UiRef::new(Vec::new());
 // result is stale and gets dropped instead of overwriting the newer one.
 static SCAN_GENERATION: Ui<u32> = Ui::new(0);
 static SCANNING: Ui<bool> = Ui::new(false);
+
+struct Row {
+    img: Obj,
+    placeholder: Obj,
+    cover: Option<CoverImage>,
+    cover_path: String,
+}
+
+static ROWS: UiRef<Vec<Row>> = UiRef::new(Vec::new());
+static COVER_GENERATION: Ui<u32> = Ui::new(0);
 
 /// The page's screen, once built.
 pub fn screen() -> Option<Obj> {
@@ -65,28 +78,204 @@ fn refresh_view_buttons() {
     settingsrow::pill_active(Some(w.btn_gbc), color);
 }
 
-fn rebuild_rows() {
-    let Some(w) = WIDGETS.get() else { return };
-    w.list_box.clean();
-    let color = SHOW_COLOR.get();
-    let rows: Vec<(usize, String)> = ROMS.with(|r| visible(r, color).into_iter().map(|i| (i, r[i].name.clone())).collect());
+fn path_is_file(path: &str) -> bool {
+    std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+}
 
-    // settingsrow::action() is the canonical row of this interface: same
-    // height, radius, font and pressed state, and no chevron, because tapping
-    // it starts a game rather than opening a page.
-    //
-    // The name is not a UI label, it comes from the cartridge database. tr()
-    // passes it through unchanged, since a missing key returns the string it
-    // was given.
-    for (i, name) in &rows {
-        let i = *i;
-        settingsrow::action(w.list_box, name, move |_| open_rom(i));
+// Finds cover art for a ROM: <rom dir>/Cover Art/<rom basename>.<ext>.
+// Basename comes from the ROM file, not the database title.
+fn find_rom_cover(rom_path: &str) -> Option<String> {
+    let path = std::path::Path::new(rom_path);
+    let dir = path.parent()?;
+    let stem = path.file_stem()?.to_str()?;
+    if stem.is_empty() {
+        return None;
     }
 
-    if !rows.is_empty() {
-        w.status.hidden(true);
+    let exts = ["png", "jpg", "jpeg", "PNG", "JPG", "JPEG"];
+    for ext in exts {
+        let p = dir.join("Cover Art").join(format!("{stem}.{ext}"));
+        if let Some(s) = p.to_str() {
+            if path_is_file(s) {
+                return Some(s.to_string());
+            }
+        }
+    }
+
+    // Case-insensitive fallback for the folder/file name.
+    let mut cover_dir_name = None;
+    for de in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = de.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.eq_ignore_ascii_case("Cover Art") {
+            cover_dir_name = Some(de.path());
+            break;
+        }
+    }
+    let cdir = cover_dir_name?;
+    for de in std::fs::read_dir(&cdir).ok()?.flatten() {
+        let name = de.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with('.') {
+            continue;
+        }
+        let p = std::path::Path::new(name);
+        let Some(ext) = p.extension().and_then(|e| e.to_str()) else { continue };
+        if !ext.eq_ignore_ascii_case("png") && !ext.eq_ignore_ascii_case("jpg") && !ext.eq_ignore_ascii_case("jpeg") {
+            continue;
+        }
+        let Some(nstem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+        if nstem.eq_ignore_ascii_case(stem) {
+            let full = cdir.join(name);
+            if let Some(s) = full.to_str() {
+                if path_is_file(s) {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn stop_covers() {
+    COVER_GENERATION.set(COVER_GENERATION.get().wrapping_add(1));
+}
+
+fn free_rows(widgets_alive: bool) {
+    ROWS.with(|rows| {
+        for row in rows.iter_mut() {
+            if row.cover.is_some() {
+                if widgets_alive {
+                    row.img.src_raw(std::ptr::null());
+                }
+                row.cover = None;
+            }
+        }
+        rows.clear();
+    });
+}
+
+fn cover_ready(generation: u32, row_index: usize, cover: Option<CoverImage>) {
+    if generation != COVER_GENERATION.get() {
         return;
     }
+    ROWS.with(|rows| {
+        let Some(row) = rows.get_mut(row_index) else { return };
+        if let Some(cover) = cover {
+            // Stop using old pixels before dropping them.
+            if row.cover.is_some() {
+                row.img.src_raw(std::ptr::null());
+            }
+            row.img.src(cover.image());
+            row.img.hidden(false);
+            row.placeholder.hidden(true);
+            row.cover = Some(cover);
+        } else {
+            row.img.hidden(true);
+            row.placeholder.hidden(false);
+        }
+    });
+}
+
+fn start_cover_load() {
+    let generation = COVER_GENERATION.get();
+    let jobs: Vec<(usize, String)> = ROWS.with(|rows| {
+        rows.iter()
+            .enumerate()
+            .filter_map(|(i, r)| (!r.cover_path.is_empty()).then(|| (i, r.cover_path.clone())))
+            .collect()
+    });
+    if jobs.is_empty() {
+        return;
+    }
+
+    let spawned = std::thread::Builder::new().name("gbcovers".into()).spawn(move || {
+        sonix_system::core::thread::be_background(Some("gbcovers"));
+        for (row_index, path) in jobs {
+            let cover = cover::load_image_file(&path, COVER_SIZE, COVER_SIZE, Fit::Cover);
+            let g = generation;
+            if !gui::post(move || cover_ready(g, row_index, cover)) {
+                // closure dropped -> cover dropped
+            }
+        }
+    });
+    if spawned.is_err() {
+        // no covers; rows stay with placeholders
+    }
+}
+
+fn make_row(list_box: Obj, rom: &Rom, rom_index: usize) -> Row {
+    let btn = Obj::button(list_box);
+    btn.width(lv::pct(100));
+    btn.height(100);
+    btn.style_radius(12, 0);
+    btn.style_shadow_width(0, 0);
+    btn.style_border_width(0, 0);
+    btn.style_bg_color(theme::theme().surface, 0);
+    btn.style_bg_color(theme::theme().surface_pressed, LV_STATE_PRESSED as u32);
+    btn.style_pad_left(14, 0);
+    btn.style_pad_right(18, 0);
+    btn.style_pad_ver(10, 0);
+    btn.style_pad_gap(14, 0);
+    btn.flex_flow(LV_FLEX_FLOW_ROW);
+    btn.flex_align(LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    btn.on(LV_EVENT_CLICKED, move |_| open_rom(rom_index));
+
+    let thumb = Obj::new_obj(btn);
+    thumb.size(COVER_SIZE, COVER_SIZE);
+    thumb.style_radius(8, 0);
+    thumb.style_bg_color(theme::theme().surface_pressed, 0);
+    thumb.style_border_width(0, 0);
+    thumb.style_pad_all(0, 0);
+    thumb.scrollable(false);
+    thumb.remove_flag(LV_OBJ_FLAG_CLICKABLE);
+
+    let img = Obj::image(thumb);
+    img.center();
+    img.hidden(true);
+
+    let placeholder = Obj::image(thumb);
+    placeholder.src(&*ICON_FILES_GAME);
+    placeholder.add_style(&STYLE_ICON, 0);
+    placeholder.center();
+
+    let label = Obj::label(btn);
+    label.text(&tr(&rom.name));
+    label.long_mode(LV_LABEL_LONG_MODE_DOTS);
+    label.flex_grow(1);
+    label.style_text_font(font::ui24(), 0);
+    label.style_text_color(theme::theme().text_primary, 0);
+
+    Row {
+        img,
+        placeholder,
+        cover: None,
+        cover_path: find_rom_cover(&rom.path).unwrap_or_default(),
+    }
+}
+
+fn rebuild_rows() {
+    let Some(w) = WIDGETS.get() else { return };
+    stop_covers();
+    w.list_box.clean();
+    free_rows(false);
+
+    let color = SHOW_COLOR.get();
+    let visible_indices: Vec<usize> = ROMS.with(|r| visible(r, color));
+
+    if !visible_indices.is_empty() {
+        let new_rows: Vec<Row> = ROMS.with(|roms| {
+            visible_indices
+                .iter()
+                .map(|&i| make_row(w.list_box, &roms[i], i))
+                .collect()
+        });
+        ROWS.with(|rows| *rows = new_rows);
+        w.status.hidden(true);
+        start_cover_load();
+        return;
+    }
+
     w.status.text(&tr(if color { "gearboy_empty_note" } else { "gearboy_empty_gb_note" }));
     w.status.hidden(false);
 }
