@@ -1,6 +1,8 @@
 pub mod audiobookextras;
 pub mod audiobooks;
 pub mod browser;
+pub mod collectionpage;
+pub mod collectionspage;
 pub mod filespage;
 pub mod imageview;
 pub mod libraryscan;

@@ -8,6 +8,7 @@
 //! (remembered track, queue, playlist counts).
 
 pub mod collate;
+pub mod collections;
 pub mod playlists;
 pub mod scan;
 pub mod state;
@@ -62,6 +63,8 @@ const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS ALBUM_ARTIST_LINK(path TEXT COLLATE NOCASE, album_artist TEXT COLLATE NOCASE)",
     "CREATE TABLE IF NOT EXISTS GENRE_LINK(path TEXT COLLATE NOCASE, genre TEXT COLLATE NOCASE)",
     "CREATE TABLE IF NOT EXISTS ORGANIZE_STATE(id INT PRIMARY KEY, rules TEXT)",
+    "CREATE TABLE IF NOT EXISTS SONIX_COLLECTION(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL COLLATE NOCASE UNIQUE, created INT)",
+    "CREATE TABLE IF NOT EXISTS SONIX_COLLECTION_ITEM(collection INT NOT NULL, idx INT NOT NULL, album TEXT NOT NULL COLLATE NOCASE, album_key TEXT NOT NULL, artist TEXT, folder TEXT, first_path TEXT, PRIMARY KEY(collection, idx), UNIQUE(collection, album, album_key))",
     "CREATE TABLE IF NOT EXISTS VERSION_TABLE( version_id INT,PRIMARY KEY(version_id))",
     "CREATE TABLE IF NOT EXISTS COUNT_TABLE( cn INT)",
 ];
@@ -81,6 +84,7 @@ const SCHEMA_COLUMNS: &[&str] = &[
 ];
 
 const SCHEMA_INDEXES: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS sonix_collection_item_album_idx ON SONIX_COLLECTION_ITEM(album, album_key)",
     "CREATE INDEX IF NOT EXISTS media_path_idx ON MEDIA_TABLE(path)",
     "CREATE INDEX IF NOT EXISTS media_album_key_idx ON MEDIA_TABLE(album, album_key, year, ctime)",
     "DROP INDEX IF EXISTS media_album_idx",
@@ -111,7 +115,7 @@ const SORT_INDEXES: &[&str] = &[
 const KEYED_TABLES: [(&str, &str); 6] = [("MEDIA_TABLE", "name"), ("ALBUM_TABLE", "album"), ("ARTIST_TABLE", "artist"), ("ALBUM_ARTIST_TABLE", "album_artist"), ("GENRE_TABLE", "genre"), ("ALBUM_GROUP_TABLE", "album")];
 
 /// Copied out of a damaged file: what no scan can rebuild.
-const KEPT_TABLES: [&str; 9] = ["FAVOURITES", "PLAYBACK_STATE", "PLAYBACK_QUEUE", "PLAYBACK_QUEUE_STATE", "PLAYBACK_QUEUE_QUERY", "PLAYBACK_QUEUE_ALBUM", "PLAYLIST_MIGRATION", "PLAY_COUNTS", "PLAY_HISTORY"];
+const KEPT_TABLES: [&str; 11] = ["FAVOURITES", "PLAYBACK_STATE", "PLAYBACK_QUEUE", "PLAYBACK_QUEUE_STATE", "PLAYBACK_QUEUE_QUERY", "PLAYBACK_QUEUE_ALBUM", "PLAYLIST_MIGRATION", "PLAY_COUNTS", "PLAY_HISTORY", "SONIX_COLLECTION", "SONIX_COLLECTION_ITEM"];
 
 // SQL fragments shared by the queries.
 pub(crate) const TRACK_ORDER_IN_ALBUM: &str = "COALESCE(disc,1), dis_id";
@@ -254,6 +258,7 @@ pub(crate) enum Gen {
     Media = 0,
     Favourites,
     Playlists,
+    Collections,
 }
 
 fn domain_of(kind: List) -> Gen {
@@ -266,7 +271,7 @@ fn domain_of(kind: List) -> Gen {
 
 pub(crate) struct Lib {
     pub db: Option<Db>,
-    pub generation: [u32; 3],
+    pub generation: [u32; 4],
     pub artist_links: bool,
     pub album_artist_links: bool,
     pub genre_links: bool,
@@ -277,7 +282,7 @@ pub(crate) struct Lib {
 
 static LIB: Mutex<Lib> = Mutex::new(Lib {
     db: None,
-    generation: [1, 1, 1],
+    generation: [1, 1, 1, 1],
     artist_links: false,
     album_artist_links: false,
     genre_links: false,

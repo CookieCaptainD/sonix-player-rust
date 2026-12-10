@@ -28,10 +28,11 @@ pub enum Tile {
     Favourites,
     MostPlayed,
     Playlists,
+    Collections,
     Browse,
 }
 
-pub const TILE_COUNT: usize = 10;
+pub const TILE_COUNT: usize = 11;
 
 impl Tile {
     pub const ALL: [Tile; TILE_COUNT] = [
@@ -44,6 +45,7 @@ impl Tile {
         Tile::Favourites,
         Tile::MostPlayed,
         Tile::Playlists,
+        Tile::Collections,
         Tile::Browse,
     ];
 
@@ -59,6 +61,7 @@ impl Tile {
             Tile::Favourites => "favourites",
             Tile::MostPlayed => "most_played",
             Tile::Playlists => "playlists",
+            Tile::Collections => "collections",
             Tile::Browse => "browse",
         }
     }
@@ -75,6 +78,7 @@ impl Tile {
             Tile::Favourites => "favourites",
             Tile::MostPlayed => "music_most_played",
             Tile::Playlists => "playlists",
+            Tile::Collections => "collections",
             Tile::Browse => "music_browse",
         }
     }
@@ -90,6 +94,7 @@ impl Tile {
             Tile::Favourites => &ICON_MENU_FAVOURITES,
             Tile::MostPlayed => &ICON_MENU_MOST_PLAYED,
             Tile::Playlists => &ICON_MENU_PLAYLIST,
+            Tile::Collections => &ICON_MENU_PLAYLIST,
             Tile::Browse => &ICON_MENU_EXPLORER,
         }
     }
@@ -109,6 +114,7 @@ impl Tile {
             Tile::Favourites => || list(Tile::Favourites, List::Favourites),
             Tile::MostPlayed => || list(Tile::MostPlayed, List::MostPlayed),
             Tile::Playlists => playlistpage::open,
+            Tile::Collections => crate::library::collectionspage::open,
             Tile::Browse => || {
                 if let Some(b) = screens::BROWSER.get() {
                     switcher::switch_screen(b);

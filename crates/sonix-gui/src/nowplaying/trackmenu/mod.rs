@@ -7,7 +7,7 @@ mod queue;
 
 pub use queue::notify_now_playing;
 
-use crate::library::{medialist, playlistpage};
+use crate::library::{collectionspage, medialist, playlistpage};
 use crate::lv::{self, font, prop, sys::*, Event, Obj, Ui, UiRef, SIZE_CONTENT};
 use crate::lv::{OPA_40, OPA_COVER, OPA_TRANSP};
 use crate::nowplaying::player;
@@ -124,18 +124,39 @@ fn open_album() {
     }
 }
 
+fn add_to_collection() {
+    let s = device_state::get();
+    if s.current_file.is_empty() {
+        return;
+    }
+    let Some(album) = library::track_album_value(&s.current_file).filter(|a| !a.is_empty()) else {
+        gui::notify_popup("trackmenu_no_album");
+        return;
+    };
+    player::sheet_close(false);
+    collectionspage::add_albums(vec![album]);
+    if let Some(screen) = collectionspage::screen() {
+        switcher::switch_screen(screen);
+        switcher::set_player_return(Some(screen));
+    }
+}
+
 /// The menu under `anchor`. On a podcast "Show album" says "Show podcast":
 /// an episode has no album.
 pub fn open(anchor: Obj) {
     let s = device_state::get();
     let podcast = !s.current_file.is_empty() && podcastcache::is_episode(&s.current_file);
-    let items = [
+    let mut items = vec![
         Item::new("trackmenu_queue", open_queue),
         Item::new("add_to_playlist", add_to_playlist),
-        Item::new(if podcast { "trackmenu_show_podcast" } else { "show_album" }, open_album),
-        Item::new("details", open_details),
-        Item::new("settings", || open_from_player(screens::MUSICSETTINGS.get())),
     ];
+    // Only local library tracks have a stable album record to collect.
+    if !podcast && !s.current_file.is_empty() && library::track_album_value(&s.current_file).is_some() {
+        items.push(Item::new("add_to_collection", add_to_collection));
+    }
+    items.push(Item::new(if podcast { "trackmenu_show_podcast" } else { "show_album" }, open_album));
+    items.push(Item::new("details", open_details));
+    items.push(Item::new("settings", || open_from_player(screens::MUSICSETTINGS.get())));
     popover::show(anchor, &items);
 }
 

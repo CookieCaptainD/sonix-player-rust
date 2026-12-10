@@ -731,6 +731,19 @@ fn menu_playlist() {
     }
 }
 
+fn menu_collection() {
+    let m = menu();
+    if m.album.is_empty() {
+        gui::notify_popup("trackmenu_no_album");
+        return;
+    }
+    crate::library::collectionspage::add_albums(vec![m.album]);
+    if let Some(screen) = crate::library::collectionspage::screen() {
+        switcher::switch_screen(screen);
+        switcher::set_player_return(Some(screen));
+    }
+}
+
 /// "Add to queue": where the setting puts it, and the queue on disk written
 /// now -- a track queued and then a power-off would otherwise be a track the
 /// next boot has never heard of.
@@ -784,6 +797,9 @@ pub(super) fn menu_btn_clicked(p: usize, e: Event) {
         items.push(Item::new("medialist_remove_from_playlist", menu_playlist_remove));
     } else {
         items.push(Item::new("add_to_playlist", menu_playlist));
+    }
+    if !album.is_empty() {
+        items.push(Item::new("add_to_collection", menu_collection));
     }
     // Only when there is an album to show, and not when this list already IS
     // that album.

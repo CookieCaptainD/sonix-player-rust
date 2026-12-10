@@ -11,7 +11,7 @@ use crate::bluetooth::{airpodspage, btaudio, btreceiverpage, btsettings};
 use crate::ebook::{ebookmarkspage, ebookpage, ebookreader, ebooksettings};
 use crate::flappybird::flappybird;
 use crate::gearboy::{gearboypage, gearboyplay, gearboysettings};
-use crate::library::{audiobookextras, audiobooks, browser, filespage, imageview, libraryscan, medialist, music, playlistpage, search, textview};
+use crate::library::{audiobookextras, audiobooks, browser, collectionpage, collectionspage, filespage, imageview, libraryscan, medialist, music, playlistpage, search, textview};
 use crate::lv::{self, font, sys::*, Image, Obj, Timer, Ui, OPA_60, SIZE_CONTENT};
 use crate::nowplaying::{chapters, coverflow, lyricsearch, player, trackmenu};
 use crate::screens;
@@ -600,6 +600,8 @@ pub fn init(cfg: &GuiConfig) {
     search::init(cfg);
     medialist::init(cfg);
     playlistpage::init(cfg);
+    collectionspage::init(cfg);
+    collectionpage::init(cfg);
     audiobookextras::init(cfg); // the bookmarks and summary pages
     audiobooks::init(cfg);
     chapters::init(cfg);

@@ -2,6 +2,7 @@
 
 pub mod albumart;
 pub mod audiobookdb;
+pub mod collections;
 pub mod cue;
 pub mod flacmeta;
 pub mod folderorder;
