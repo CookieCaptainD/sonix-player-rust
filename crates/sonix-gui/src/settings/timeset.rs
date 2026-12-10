@@ -16,6 +16,7 @@ use crate::shell::settingsrow;
 use crate::shell::tabbar::Tabbar;
 use crate::shell::theme::{self, STYLE_CARD, STYLE_CARD_PRESSED, STYLE_ICON, STYLE_SCREEN, STYLE_TEXT, STYLE_TEXT_DIM};
 use crate::shell::topbar;
+use crate::nowplaying::player;
 use sonix_system::core::lang::tr;
 use sonix_system::device::{clock, power};
 use sonix_system::net::wifi;
@@ -589,6 +590,9 @@ fn confirm_clicked() {
         clock::set(year, month, day, hour, minute);
         topbar::refresh_clock();
     }
+    // A clock makes the nightly window evaluable; re-check it now rather than
+    // waiting for the next playback-status change.
+    player::sleep_timer_sync();
     leave();
 }
 
