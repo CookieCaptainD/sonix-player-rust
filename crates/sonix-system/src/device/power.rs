@@ -59,6 +59,8 @@ const BATTERY_CHECK_LOW_S: i64 = 20 * 60;
 const BATTERY_CHECK_MID_S: i64 = 60 * 60;
 const BATTERY_CHECK_HIGH_S: i64 = 4 * 60 * 60;
 const BATTERY_CHECK_AWAKE_MS: u32 = 40000;
+/// How long to stay awake after a cable check that found nothing.
+const USB_WAKE_AWAKE_MS: u32 = 6000;
 /// Clears CHG_CONFIG in the MP2731's REG04h: stops what goes into the cell
 /// and leaves the input path carrying the system.
 const STEP_CHARGING_NODE: &str = "/sys/class/power_supply/mp2731-charger/step_charging_enabled";
@@ -219,6 +221,9 @@ struct Power {
     mem_enabled: bool,
     mem_blocked_this_dark: bool,
     mem_after: u32,
+    /// How often to wake from standby to look for a cable, in seconds.
+    /// 0 disables the check. Only 0/15/30/60 are accepted.
+    usb_wake_check_s: u32,
     mem_instant_wakes: i32,
     mem_instant_wakes_max: i32,
     mem_last_attempt: u32,
@@ -227,6 +232,7 @@ struct Power {
     rtc_armed: bool,
     rtc_auto_off_armed: bool,
     rtc_battery_armed: bool,
+    rtc_usb_check_armed: bool,
     rtc_auto_off_at: u32,
     rtc_battery_at: u32,
 }
@@ -264,6 +270,7 @@ static P: Mutex<Power> = Mutex::new(Power {
     mem_enabled: false,
     mem_blocked_this_dark: false,
     mem_after: 60000,
+    usb_wake_check_s: 0,
     mem_instant_wakes: 0,
     mem_instant_wakes_max: 2,
     mem_last_attempt: 0,
@@ -271,6 +278,7 @@ static P: Mutex<Power> = Mutex::new(Power {
     rtc_armed: false,
     rtc_auto_off_armed: false,
     rtc_battery_armed: false,
+    rtc_usb_check_armed: false,
     rtc_auto_off_at: 0,
     rtc_battery_at: 0,
 });
@@ -418,16 +426,18 @@ impl Power {
         }
         self.rtc_auto_off_armed = false;
         self.rtc_battery_armed = false;
+        self.rtc_usb_check_armed = false;
         rtc_write("0");
         crate::log_info!("power: RTC wake alarm disarmed");
     }
 
-    /// The automatic shutdown's deadline, or a look at the battery, whichever
-    /// is first, programmed into the RTC across the sleep.
+    /// The automatic shutdown's deadline, a battery look, or a cable check,
+    /// whichever is first, programmed into the RTC across the sleep.
     fn rtc_arm(&mut self) {
         self.rtc_armed = false;
         self.rtc_auto_off_armed = false;
         self.rtc_battery_armed = false;
+        self.rtc_usb_check_armed = false;
         let mut auto_off_s = 0i64;
         if self.auto_off_enabled && self.auto_off_ms > 0 {
             let idle = boottime_ms().wrapping_sub(self.last_active_boot);
@@ -436,22 +446,37 @@ impl Power {
             }
         }
         let battery_s = battery_check_after_s();
+        // A cable check is only useful while asleep with no cable present.
+        let usb_s = if self.mem_enabled && !usb::vbus_present() { self.usb_wake_check_s as i64 } else { 0 };
         // Cleared on every path: a stale alarm wakes the device for nothing.
-        if !rtc_write("0") || (auto_off_s == 0 && battery_s == 0) {
+        if !rtc_write("0") || (auto_off_s == 0 && battery_s == 0 && usb_s == 0) {
             return;
         }
-        let battery_first = battery_s > 0 && (auto_off_s == 0 || battery_s < auto_off_s);
-        let remaining = if battery_first { battery_s } else { auto_off_s };
+        let mut remaining = 0i64;
+        let mut reason = "for the automatic shutdown";
+        if auto_off_s > 0 {
+            remaining = auto_off_s;
+        }
+        if battery_s > 0 && (remaining == 0 || battery_s < remaining) {
+            remaining = battery_s;
+            reason = "to look at the battery";
+        }
+        if usb_s > 0 && (remaining == 0 || usb_s < remaining) {
+            remaining = usb_s;
+            reason = "to check for a cable";
+        }
         let at = unsafe { libc::time(std::ptr::null_mut()) } as i64 + remaining;
         if !rtc_write(&at.to_string()) {
             return;
         }
+        let now = boottime_ms();
         self.rtc_armed = true;
         self.rtc_auto_off_armed = auto_off_s > 0;
-        self.rtc_battery_armed = battery_first;
-        self.rtc_auto_off_at = boottime_ms().wrapping_add(auto_off_s as u32 * 1000);
-        self.rtc_battery_at = boottime_ms().wrapping_add(battery_s as u32 * 1000);
-        crate::log_info!("power: mem: RTC wake in {remaining} s {}", if battery_first { "to look at the battery" } else { "for the automatic shutdown" });
+        self.rtc_battery_armed = battery_s > 0 && reason == "to look at the battery";
+        self.rtc_usb_check_armed = usb_s > 0 && reason == "to check for a cable";
+        self.rtc_auto_off_at = now.wrapping_add(auto_off_s as u32 * 1000);
+        self.rtc_battery_at = now.wrapping_add(battery_s as u32 * 1000);
+        crate::log_info!("power: mem: RTC wake in {remaining} s {reason}");
     }
 }
 
@@ -712,6 +737,17 @@ pub fn set_standby_after(seconds: u32) {
     p().mem_after = seconds.max(STANDBY_MEM_MIN_SECONDS) * 1000;
 }
 
+fn usb_wake_check_valid(seconds: u32) -> bool {
+    matches!(seconds, 0 | 15 | 30 | 60)
+}
+
+/// How often to wake from standby to check for a freshly plugged cable, in
+/// seconds ([power] usb_wake_check_seconds). Only 0/15/30/60 are accepted;
+/// anything else is clamped to 0. The check shares the single RTC alarm.
+pub fn set_usb_wake_check(seconds: u32) {
+    p().usb_wake_check_s = if usb_wake_check_valid(seconds) { seconds } else { 0 };
+}
+
 /// The kernel's account of the last suspend, from debugfs.
 fn log_suspend_stats() {
     for path in ["/sys/kernel/debug/suspend_stats", "/d/suspend_stats"] {
@@ -791,13 +827,16 @@ fn suspend_to_ram(path: &str) {
 
     // The RTC woke it with no user: the deadline arrived.
     let user = BUTTON_PENDING.load(SeqCst);
-    let (auto_off_due, battery_wake) = {
-        let s = p();
+    let (auto_off_due, battery_wake, usb_check_wake) = {
+        let mut s = p();
         let rtc_woke = rc.is_ok() && s.rtc_armed && !user;
-        (
-            rtc_woke && s.rtc_auto_off_armed && boottime_ms().wrapping_sub(s.rtc_auto_off_at) as i32 >= 0,
-            rtc_woke && s.rtc_battery_armed && boottime_ms().wrapping_sub(s.rtc_battery_at) as i32 >= -5000,
-        )
+        let auto_off_due = rtc_woke && s.rtc_auto_off_armed && boottime_ms().wrapping_sub(s.rtc_auto_off_at) as i32 >= 0;
+        let usb_check_wake = rtc_woke && s.rtc_usb_check_armed;
+        let battery_wake = rtc_woke && s.rtc_battery_armed && !usb_check_wake && boottime_ms().wrapping_sub(s.rtc_battery_at) as i32 >= -5000;
+        if rtc_woke {
+            s.rtc_disarm();
+        }
+        (auto_off_due, battery_wake, usb_check_wake)
     };
     if auto_off_due {
         auto_off_now("RTC wake after mem: the idle time has run out");
@@ -805,15 +844,38 @@ fn suspend_to_ram(path: &str) {
     if battery_wake {
         crate::log_info!("power: mem: RTC wake to look at the battery");
     }
-    let mut s = p();
-    let now = tick_now();
-    s.mem_active = now;
-    s.screen_off_at = now;
-    s.mem_last_attempt = now;
-    s.mem_skip_logged.clear();
-    // After a look at the battery, back to sleep sooner.
-    if battery_wake && s.mem_after > BATTERY_CHECK_AWAKE_MS {
-        s.mem_active = s.mem_active.wrapping_sub(s.mem_after - BATTERY_CHECK_AWAKE_MS);
+    let mut cable_found = false;
+    if usb_check_wake {
+        if usb::vbus_present() {
+            crate::log_info!("power: mem: RTC check for a cable -- cable found");
+            cable_found = true;
+        } else {
+            crate::log_info!("power: mem: RTC check for a cable -- none found");
+        }
+    }
+    if cable_found {
+        // A cable is a user-visible insert: bring the screen back.
+        screen_on();
+    }
+    if !screen_is_on() {
+        let mut s = p();
+        let now = tick_now();
+        s.mem_active = now;
+        s.screen_off_at = now;
+        // A real cable check slept and woke on its alarm, so the old reattempt
+        // marker stands; otherwise stamp now so a failed suspend backs off.
+        if !(usb_check_wake && !cable_found) {
+            s.mem_last_attempt = now;
+        }
+        s.mem_skip_logged.clear();
+        // After a look at the battery, back to sleep sooner.
+        if battery_wake && s.mem_after > BATTERY_CHECK_AWAKE_MS {
+            s.mem_active = s.mem_active.wrapping_sub(s.mem_after - BATTERY_CHECK_AWAKE_MS);
+        }
+        // A cable check with no cable: short awake window, then back to sleep.
+        if usb_check_wake && !cable_found && s.mem_after > USB_WAKE_AWAKE_MS {
+            s.mem_active = s.mem_active.wrapping_sub(s.mem_after - USB_WAKE_AWAKE_MS);
+        }
     }
 }
 
@@ -1006,6 +1068,20 @@ pub fn screen_on() {
 pub fn toggle_screen() {
     if screen_is_on() {
         screen_off();
+    } else {
+        screen_on();
+    }
+}
+
+/// A host on the USB cable while the screen is dark: wake so storage comes up.
+pub fn wake_for_usb_host() {
+    if screen_is_on() {
+        return;
+    }
+    crate::log_info!("power: host attached while the screen is off; waking");
+    notify_activity();
+    if let Some(post) = ui().post {
+        post(screen_on);
     } else {
         screen_on();
     }
@@ -1218,8 +1294,11 @@ pub fn init(cfg: Config) {
         let mem_secs = c.get_int("power", "standby_mem_seconds", 60);
         s.mem_instant_wakes_max = (c.get_int("power", "standby_mem_max_instant", 2) as i32).max(1);
         let park = c.get_int("power", "radio_park_seconds", (RADIO_PARK_AFTER_MS_DEFAULT / 1000) as i64).max(15);
+        let usb_wake_s = c.get_int("power", "usb_wake_check_seconds", if axpcharge::applies() { 30 } else { 0 });
         drop(c);
         s.radio_park_after = park as u32 * 1000;
+        let usb_wake_s = usb_wake_s.max(0) as u32;
+        s.usb_wake_check_s = if usb_wake_check_valid(usb_wake_s) { usb_wake_s } else { 0 };
         (s.max_brightness, b, s.mem_enabled, mem_secs)
     };
     LAST_BUTTON_ACTIVITY.store(now, SeqCst);
@@ -1296,6 +1375,7 @@ mod tests {
             mem_enabled: false,
             mem_blocked_this_dark: false,
             mem_after: 60000,
+            usb_wake_check_s: 0,
             mem_instant_wakes: 0,
             mem_instant_wakes_max: 2,
             mem_last_attempt: 0,
@@ -1303,6 +1383,7 @@ mod tests {
             rtc_armed: false,
             rtc_auto_off_armed: false,
             rtc_battery_armed: false,
+            rtc_usb_check_armed: false,
             rtc_auto_off_at: 0,
             rtc_battery_at: 0,
         }

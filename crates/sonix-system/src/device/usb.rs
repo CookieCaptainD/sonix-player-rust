@@ -551,6 +551,7 @@ fn watcher() {
         if !udc_configured() {
             continue;
         }
+        crate::device::power::wake_for_usb_host();
         locked_export();
         exported = storage_active();
     }
