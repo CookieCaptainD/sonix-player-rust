@@ -636,11 +636,13 @@ struct SortMasks {
     desc: u32,
     added: u32,
     year: u32,
+    artist: u32,
 }
 
 static SORT_DESC: Ui<u32> = Ui::new(0);
 static SORT_ADDED: Ui<u32> = Ui::new(0);
 static SORT_YEAR: Ui<u32> = Ui::new(0);
+static SORT_ARTIST: Ui<u32> = Ui::new(0);
 /// The disc button on an artist's own lists: on, an artist opened as a track
 /// list opens as their records instead.
 static ARTIST_RECORDS: Ui<bool> = Ui::new(false);
@@ -648,7 +650,7 @@ static ARTIST_RECORDS: Ui<bool> = Ui::new(false);
 static FAV_REVERSED: Ui<bool> = Ui::new(false);
 
 fn masks() -> SortMasks {
-    SortMasks { desc: SORT_DESC.get(), added: SORT_ADDED.get(), year: SORT_YEAR.get() }
+    SortMasks { desc: SORT_DESC.get(), added: SORT_ADDED.get(), year: SORT_YEAR.get(), artist: SORT_ARTIST.get() }
 }
 
 fn bit(kind: List) -> u32 {
@@ -672,17 +674,26 @@ fn sort_is_added(kind: List) -> bool {
 fn sort_is_year(kind: List) -> bool {
     SORT_YEAR.get() & bit(kind) != 0
 }
+fn sort_is_artist(kind: List) -> bool {
+    SORT_ARTIST.get() & bit(kind) != 0
+}
 
 fn sort_set_desc(kind: List, desc: bool) {
     SORT_DESC.set(with_bit(SORT_DESC.get(), kind, desc));
     conf_set(&[("sort_desc", SORT_DESC.get() as i64)]);
 }
-/// All three at once, as the sort menu picks them.
+/// All four at once, as the sort menu picks them.
 fn set_masks(m: SortMasks) {
     SORT_DESC.set(m.desc);
     SORT_ADDED.set(m.added);
     SORT_YEAR.set(m.year);
-    conf_set(&[("sort_added", m.added as i64), ("sort_year", m.year as i64), ("sort_desc", m.desc as i64)]);
+    SORT_ARTIST.set(m.artist);
+    conf_set(&[
+        ("sort_added", m.added as i64),
+        ("sort_year", m.year as i64),
+        ("sort_artist", m.artist as i64),
+        ("sort_desc", m.desc as i64),
+    ]);
 }
 
 /// The lists that can run by date as well as by name: every track, every
@@ -700,13 +711,20 @@ fn sort_can_year(kind: List, filter: Filter) -> bool {
     matches!(kind, List::Tracks | List::Albums) && filter == Filter::None
 }
 
+/// Albums can run by album artist, then release year. Unfiltered albums only.
+fn sort_can_artist(kind: List, filter: Filter) -> bool {
+    kind == List::Albums && filter == Filter::None
+}
+
 /// The order a list is opened with, and whether the handle reads it
 /// backwards. Z-A and newest first are the ascending list read backwards; by
 /// year the database runs it either way itself, so the rows without a year
 /// stay at the end in both.
 fn order_for(m: SortMasks, kind: List, filter: Filter) -> (Order, bool) {
     let reversed = m.desc & bit(kind) != 0;
-    if sort_can_year(kind, filter) && m.year & bit(kind) != 0 {
+    if sort_can_artist(kind, filter) && m.artist & bit(kind) != 0 {
+        (if reversed { Order::ArtistYearDesc } else { Order::ArtistYear }, false)
+    } else if sort_can_year(kind, filter) && m.year & bit(kind) != 0 {
         (if reversed { Order::YearDesc } else { Order::Year }, false)
     } else if sort_can_date(kind, filter) && m.added & bit(kind) != 0 {
         (Order::Added, reversed)
@@ -748,10 +766,10 @@ pub fn sort_prefs() -> SortPrefs {
 
 fn sort_prefs_of(m: SortMasks, fav_reversed: bool) -> SortPrefs {
     SortPrefs {
-        // The app knows names and dates, not years: a list the player runs by
-        // year is described to it as A-Z rather than as a direction it would
-        // apply to the names.
-        desc_mask: m.desc & !m.year,
+        // The app knows names and dates, not years/artist-year: a list the
+        // player runs by year or by album artist is described to it as A-Z
+        // rather than as a direction it would apply to the names.
+        desc_mask: m.desc & !m.year & !m.artist,
         added_mask: m.added,
         // An artist's tracks always run by title now; their records are a
         // page of their own.
@@ -1005,7 +1023,7 @@ pub fn open(title: &str, kind: List, filter: Filter, value: Option<&str>) {
     if let Some(glyph) = w.reverse_btn.and_then(|b| b.child(0)) {
         glyph.style_image_recolor(if FAV_REVERSED.get() { t.accent } else { t.text_primary }, 0);
     }
-    let by_date = menus::sort_by_date(p) || menus::sort_by_year(p);
+    let by_date = menus::sort_by_date(p) || menus::sort_by_year(p) || menus::sort_by_artist(p);
     menus::sort_icon_paint(p);
     w.corner.move_foreground();
 
@@ -1535,6 +1553,7 @@ pub fn init(cfg: &GuiConfig) {
     SORT_DESC.set(conf_get("sort_desc", 0) as u32);
     SORT_ADDED.set(conf_get("sort_added", 0) as u32);
     SORT_YEAR.set(conf_get("sort_year", 0) as u32);
+    SORT_ARTIST.set(conf_get("sort_artist", 0) as u32);
     ARTIST_RECORDS.set(conf_get("artist_records", 0) != 0);
     load_view_settings();
     FAV_REVERSED.set(conf_get("fav_reversed", 0) != 0);

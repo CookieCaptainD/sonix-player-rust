@@ -8,7 +8,7 @@ use crate::lv::{self, font, sys::*, Obj, Ui, UiRef, OPA_20, OPA_60, OPA_TRANSP, 
 use sonix_system::core::lang::tr;
 use std::rc::Rc;
 
-const MAX_ITEMS: usize = 7;
+const MAX_ITEMS: usize = 8;
 const WIDTH: i32 = 284;
 const RADIUS: i32 = 16;
 /// Gap between the anchor and the card, and to the screen edges.

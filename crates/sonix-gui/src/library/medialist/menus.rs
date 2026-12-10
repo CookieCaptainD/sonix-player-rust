@@ -281,6 +281,12 @@ pub(super) fn sort_by_year(p: usize) -> bool {
     sort_can_year(c.kind, c.filter) && sort_is_year(c.kind)
 }
 
+/// Whether it runs by album artist, then release year.
+pub(super) fn sort_by_artist(p: usize) -> bool {
+    let c = pc(p);
+    sort_can_artist(c.kind, c.filter) && sort_is_artist(c.kind)
+}
+
 /// The sort button's glyph says how the list runs now: by name, by date or by
 /// year, and which way. By name and by date the arrow points the way the list
 /// reads; the year glyphs have theirs the other way round.
@@ -324,8 +330,7 @@ fn reload_current(p: usize) {
     REOPENING_RESORTED.set(false);
 }
 
-/// The ways a datable list can run, as the menu offers them -- the last two
-/// only on the lists that have a year.
+/// The ways a list can run, as the menu offers them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SortChoice {
     NameAz,
@@ -334,16 +339,9 @@ pub(super) enum SortChoice {
     AddedOld,
     YearUp,
     YearDown,
+    ArtistAz,
+    ArtistZa,
 }
-
-const SORT_CHOICES: [(SortChoice, &str); 6] = [
-    (SortChoice::NameAz, "medialist_sort_name_az"),
-    (SortChoice::NameZa, "medialist_sort_name_za"),
-    (SortChoice::AddedNew, "medialist_sort_added_new"),
-    (SortChoice::AddedOld, "medialist_sort_added_old"),
-    (SortChoice::YearUp, "medialist_sort_year_up"),
-    (SortChoice::YearDown, "medialist_sort_year_down"),
-];
 
 /// The masks after `choice` on `kind`: each choice is a set of bits.
 pub(super) fn masks_for_choice(m: SortMasks, kind: List, choice: SortChoice) -> SortMasks {
@@ -351,14 +349,17 @@ pub(super) fn masks_for_choice(m: SortMasks, kind: List, choice: SortChoice) -> 
     SortMasks {
         added: with_bit(m.added, kind, matches!(choice, AddedNew | AddedOld)),
         year: with_bit(m.year, kind, matches!(choice, YearUp | YearDown)),
-        desc: with_bit(m.desc, kind, matches!(choice, NameZa | AddedNew | YearDown)),
+        artist: with_bit(m.artist, kind, matches!(choice, ArtistAz | ArtistZa)),
+        desc: with_bit(m.desc, kind, matches!(choice, NameZa | AddedNew | YearDown | ArtistZa)),
     }
 }
 
 /// Which choice the masks are on now, for the menu's tick.
 pub(super) fn current_choice(m: SortMasks, kind: List, filter: Filter) -> SortChoice {
     let desc = m.desc & bit(kind) != 0;
-    if sort_can_year(kind, filter) && m.year & bit(kind) != 0 {
+    if sort_can_artist(kind, filter) && m.artist & bit(kind) != 0 {
+        if desc { SortChoice::ArtistZa } else { SortChoice::ArtistAz }
+    } else if sort_can_year(kind, filter) && m.year & bit(kind) != 0 {
         if desc {
             SortChoice::YearDown
         } else {
@@ -394,9 +395,32 @@ pub(super) fn sort_clicked(p: usize) {
         return;
     }
     let current = current_choice(masks(), c.kind, c.filter);
-    let n = if sort_can_year(c.kind, c.filter) { SORT_CHOICES.len() } else { 4 };
-    let items: Vec<Item> =
-        SORT_CHOICES[..n].iter().map(|(choice, label)| Item::new(label, move || sort_picked(p, *choice)).checked(*choice == current)).collect();
+    let mut items: Vec<Item> = Vec::new();
+    // Album-artist choices first when available.
+    if sort_can_artist(c.kind, c.filter) {
+        for (choice, label) in [
+            (SortChoice::ArtistAz, "medialist_sort_artist_az"),
+            (SortChoice::ArtistZa, "medialist_sort_artist_za"),
+        ] {
+            items.push(Item::new(label, move || sort_picked(p, choice)).checked(choice == current));
+        }
+    }
+    for (choice, label) in [
+        (SortChoice::NameAz, "medialist_sort_name_az"),
+        (SortChoice::NameZa, "medialist_sort_name_za"),
+        (SortChoice::AddedNew, "medialist_sort_added_new"),
+        (SortChoice::AddedOld, "medialist_sort_added_old"),
+    ] {
+        items.push(Item::new(label, move || sort_picked(p, choice)).checked(choice == current));
+    }
+    if sort_can_year(c.kind, c.filter) {
+        for (choice, label) in [
+            (SortChoice::YearUp, "medialist_sort_year_up"),
+            (SortChoice::YearDown, "medialist_sort_year_down"),
+        ] {
+            items.push(Item::new(label, move || sort_picked(p, choice)).checked(choice == current));
+        }
+    }
     popover::show(w.sort_btn, &items);
 }
 

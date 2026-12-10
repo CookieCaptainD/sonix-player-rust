@@ -198,12 +198,16 @@ pub enum Order {
     Added,
     Year,
     YearDesc,
+    /// Albums by album artist, then release year (no year last), then title.
+    ArtistYear,
+    /// Same, but reverse only the album-artist key; year and title stay ascending.
+    ArtistYearDesc,
 }
 
 impl Order {
     pub fn from_i32(v: i32) -> Option<Order> {
         use Order::*;
-        [Default, Album, Added, Year, YearDesc].get(v as usize).copied()
+        [Default, Album, Added, Year, YearDesc, ArtistYear, ArtistYearDesc].get(v as usize).copied()
     }
 }
 
@@ -1135,7 +1139,7 @@ fn track_order_sql(order: Order, in_album: bool, by_name: &str) -> String {
             format!("{y}, {ALBUM_ORDER_KEY}, {TRACK_ORDER_IN_ALBUM}, {by_name}")
         }
         Order::Default if in_album => format!("{TRACK_ORDER_IN_ALBUM}, {by_name}"),
-        Order::Default => by_name.to_string(),
+        Order::Default | Order::ArtistYear | Order::ArtistYearDesc => by_name.to_string(),
     }
 }
 
@@ -1270,6 +1274,17 @@ fn list_sql(l: &Lib, select: &str, kind: List, filter: Filter, value: Option<&st
     if matches!(order, Order::Year | Order::YearDesc) && kind == List::Albums {
         let y = if order == Order::Year { year_key_up(ALBUM_GROUP_YEAR) } else { year_key_down(ALBUM_GROUP_YEAR) };
         return format!("SELECT {select} FROM ALBUM_GROUP_TABLE g WHERE album <> '' ORDER BY {y}, {album_name}");
+    }
+    // Albums by album artist, then release year (no year last), then title.
+    // Only the artist key reverses; year/title stay ascending. Unfiltered only.
+    if matches!(order, Order::ArtistYear | Order::ArtistYearDesc) && kind == List::Albums && filter == Filter::None {
+        let artist = album_group_first("COALESCE(NULLIF(m.album_artist,''), m.artist)");
+        let dir = if order == Order::ArtistYearDesc { "DESC" } else { "ASC" };
+        let no_artist = format!("(COALESCE({artist}, '') = '')");
+        let y = year_key_up(ALBUM_GROUP_YEAR);
+        return format!(
+            "SELECT {select} FROM ALBUM_GROUP_TABLE g WHERE album <> '' ORDER BY {no_artist}, sortkey({artist}) {dir}, {y}, sortkey(album), album_key"
+        );
     }
     if order == Order::Added && matches!(kind, List::Artists | List::AlbumArtists) {
         let (t, c) = if kind == List::Artists { ("ARTIST_TABLE", "artist") } else { ("ALBUM_ARTIST_TABLE", "album_artist") };
