@@ -12,15 +12,33 @@ use std::sync::{Mutex, MutexGuard};
 pub const MAX: usize = 100;
 const WHO: &str = "podcastsubs";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShowSettings {
+    pub auto_download: bool,
+    pub delete_played: bool,
+    /// 0 = off.
+    pub keep_limit: i32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Entry {
+    feed: Feed,
+    settings: ShowSettings,
+}
+
 struct State {
     db_path: String,
     legacy_path: String,
-    subs: Vec<Feed>,
+    subs: Vec<Entry>,
     identity: FileIdentity,
 }
 
-static S: Mutex<State> =
-    Mutex::new(State { db_path: String::new(), legacy_path: String::new(), subs: Vec::new(), identity: FileIdentity { exists: false, dev: 0, ino: 0 } });
+static S: Mutex<State> = Mutex::new(State {
+    db_path: String::new(),
+    legacy_path: String::new(),
+    subs: Vec::new(),
+    identity: FileIdentity { exists: false, dev: 0, ino: 0 },
+});
 
 fn st() -> MutexGuard<'static, State> {
     S.lock().unwrap_or_else(|e| e.into_inner())
@@ -54,6 +72,15 @@ fn open_db(path: &str) -> Option<Db> {
     if !db.has_column("PODCAST_SUBS", "episodes") {
         db.run(WHO, "ALTER TABLE PODCAST_SUBS ADD COLUMN episodes INTEGER DEFAULT 0");
     }
+    if !db.has_column("PODCAST_SUBS", "auto_download") {
+        db.run(WHO, "ALTER TABLE PODCAST_SUBS ADD COLUMN auto_download INTEGER DEFAULT 0");
+    }
+    if !db.has_column("PODCAST_SUBS", "delete_played") {
+        db.run(WHO, "ALTER TABLE PODCAST_SUBS ADD COLUMN delete_played INTEGER DEFAULT 0");
+    }
+    if !db.has_column("PODCAST_SUBS", "keep_limit") {
+        db.run(WHO, "ALTER TABLE PODCAST_SUBS ADD COLUMN keep_limit INTEGER DEFAULT 0");
+    }
     db.run(WHO, "CREATE TABLE IF NOT EXISTS PODCAST_RSS(id INTEGER PRIMARY KEY, url TEXT)");
     Some(db)
 }
@@ -65,11 +92,13 @@ fn save(s: &mut State) {
         return;
     }
     db.run(WHO, "DELETE FROM PODCAST_SUBS");
-    if let Some(mut stmt) =
-        db.prepare("INSERT INTO PODCAST_SUBS(id,title,author,image,followed_at,url,episodes) VALUES(?,?,?,?,?,?,?)")
-    {
+    if let Some(mut stmt) = db.prepare(
+        "INSERT INTO PODCAST_SUBS(id,title,author,image,followed_at,url,episodes,auto_download,delete_played,keep_limit) \
+         VALUES(?,?,?,?,?,?,?,?,?,?)",
+    ) {
         let n = s.subs.len() as i32;
-        for (i, f) in s.subs.iter().enumerate() {
+        for (i, e) in s.subs.iter().enumerate() {
+            let f = &e.feed;
             stmt.bind_i64(1, f.id)
                 .bind_text(2, &f.title)
                 .bind_text(3, &f.author)
@@ -77,7 +106,10 @@ fn save(s: &mut State) {
                 // The first entry is the most recently followed.
                 .bind_int(5, n - i as i32)
                 .bind_text(6, &f.url)
-                .bind_int(7, f.episode_count);
+                .bind_int(7, f.episode_count)
+                .bind_int(8, e.settings.auto_download as i32)
+                .bind_int(9, e.settings.delete_played as i32)
+                .bind_int(10, e.settings.keep_limit);
             if stmt.step() != Step::Done {
                 crate::log_err!("{WHO}: insert failed: {}", db.errmsg());
             }
@@ -92,9 +124,9 @@ fn save(s: &mut State) {
 fn load(s: &mut State) {
     s.subs.clear();
     let Some(db) = open_db(&s.db_path) else { return };
-    if let Some(mut stmt) =
-        db.prepare("SELECT id,title,author,image,url,episodes FROM PODCAST_SUBS ORDER BY followed_at DESC")
-    {
+    if let Some(mut stmt) = db.prepare(
+        "SELECT id,title,author,image,url,episodes,auto_download,delete_played,keep_limit FROM PODCAST_SUBS ORDER BY followed_at DESC",
+    ) {
         while s.subs.len() < MAX && stmt.step() == Step::Row {
             let feed = Feed {
                 id: stmt.i64(0),
@@ -108,7 +140,12 @@ fn load(s: &mut State) {
                 continue;
             }
             podcastrss::remember(feed.id, &feed.url);
-            s.subs.push(feed);
+            let settings = ShowSettings {
+                auto_download: stmt.int(6) != 0,
+                delete_played: stmt.int(7) != 0,
+                keep_limit: stmt.int(8),
+            };
+            s.subs.push(Entry { feed, settings });
         }
     }
     drop(db);
@@ -139,8 +176,8 @@ fn import_legacy(s: &mut State) {
         let mut field = || parts.next().map(|p| p.split('|').next().unwrap_or("").to_string()).unwrap_or_default();
         let feed = Feed { id, title: field(), author: field(), image: field(), ..Default::default() };
         // A duplicate: the database copy is newer by construction.
-        if !s.subs.iter().any(|f| f.id == id) {
-            s.subs.push(feed);
+        if !s.subs.iter().any(|e| e.feed.id == id) {
+            s.subs.push(Entry { feed, settings: ShowSettings::default() });
             imported += 1;
         }
     }
@@ -188,11 +225,32 @@ pub fn count() -> usize {
 }
 
 pub fn list() -> Vec<Feed> {
-    st().subs.clone()
+    st().subs.iter().map(|e| e.feed.clone()).collect()
 }
 
 pub fn is_followed(feed_id: i64) -> bool {
-    st().subs.iter().any(|f| f.id == feed_id)
+    st().subs.iter().any(|e| e.feed.id == feed_id)
+}
+
+pub fn settings(feed_id: i64) -> ShowSettings {
+    st().subs.iter().find(|e| e.feed.id == feed_id).map(|e| e.settings).unwrap_or_default()
+}
+
+pub fn set_settings(feed_id: i64, settings: ShowSettings) {
+    let mut s = st();
+    let Some(e) = s.subs.iter_mut().find(|e| e.feed.id == feed_id) else { return };
+    if e.settings != settings {
+        e.settings = settings;
+        save(&mut s);
+    }
+}
+
+pub fn auto_download_feeds() -> Vec<Feed> {
+    st().subs
+        .iter()
+        .filter(|e| e.settings.auto_download)
+        .map(|e| e.feed.clone())
+        .collect()
 }
 
 /// Followed, to the head. Already followed: refreshed and moved up, keeping
@@ -207,31 +265,32 @@ pub fn follow(given: &Feed) {
     }
     podcastrss::remember(feed.id, &feed.url);
     let mut s = st();
-    if let Some(i) = s.subs.iter().position(|f| f.id == feed.id) {
-        let old = s.subs.remove(i);
+    if let Some(i) = s.subs.iter().position(|e| e.feed.id == feed.id) {
+        let mut old = s.subs.remove(i);
         if feed.url.is_empty() {
-            feed.url = old.url;
+            feed.url = old.feed.url;
         }
         if feed.episode_count <= 0 {
-            feed.episode_count = old.episode_count;
+            feed.episode_count = old.feed.episode_count;
         }
-        s.subs.insert(0, feed);
+        old.feed = feed;
+        s.subs.insert(0, old);
         save(&mut s);
         return;
     }
     // Full: the oldest goes, rather than a star that does nothing.
     s.subs.truncate(MAX - 1);
-    s.subs.insert(0, feed);
+    s.subs.insert(0, Entry { feed, settings: ShowSettings::default() });
     save(&mut s);
 }
 
 pub fn unfollow(feed_id: i64) {
     let removed = {
         let mut s = st();
-        let Some(i) = s.subs.iter().position(|f| f.id == feed_id) else { return };
+        let Some(i) = s.subs.iter().position(|e| e.feed.id == feed_id) else { return };
         let removed = s.subs.remove(i);
         save(&mut s);
-        removed
+        removed.feed
     };
     // Its episodes may still be on the card: the podcast stays reachable.
     if podcastrss::is_id(feed_id) {
@@ -247,11 +306,11 @@ pub fn follow_batch(feeds: &[Feed]) -> usize {
         if s.subs.len() >= MAX {
             break;
         }
-        if f.id <= 0 || s.subs.iter().any(|x| x.id == f.id) {
+        if f.id <= 0 || s.subs.iter().any(|e| e.feed.id == f.id) {
             continue;
         }
         podcastrss::remember(f.id, &f.url);
-        s.subs.insert(0, f.clone());
+        s.subs.insert(0, Entry { feed: f.clone(), settings: ShowSettings::default() });
         added += 1;
     }
     if added > 0 {
@@ -261,7 +320,16 @@ pub fn follow_batch(feeds: &[Feed]) -> usize {
 }
 
 pub fn missing_urls(max: usize) -> Vec<i64> {
-    st().subs.iter().filter(|f| f.url.is_empty()).take(max).map(|f| f.id).collect()
+    st().subs.iter().filter(|e| e.feed.url.is_empty()).take(max).map(|e| e.feed.id).collect()
+}
+
+pub fn missing_details(max: usize) -> Vec<i64> {
+    st().subs
+        .iter()
+        .filter(|e| e.feed.url.is_empty() || e.feed.episode_count <= 0)
+        .take(max)
+        .map(|e| e.feed.id)
+        .collect()
 }
 
 pub fn set_url(feed_id: i64, url: &str) {
@@ -269,16 +337,16 @@ pub fn set_url(feed_id: i64, url: &str) {
         return;
     }
     let mut s = st();
-    if let Some(f) = s.subs.iter_mut().find(|f| f.id == feed_id) {
-        if f.url != url {
-            f.url = url.to_string();
+    if let Some(e) = s.subs.iter_mut().find(|e| e.feed.id == feed_id) {
+        if e.feed.url != url {
+            e.feed.url = url.to_string();
             save(&mut s);
         }
     }
 }
 
 pub fn is_followed_url(url: &str) -> bool {
-    !url.is_empty() && st().subs.iter().any(|f| !f.url.is_empty() && f.url == url)
+    !url.is_empty() && st().subs.iter().any(|e| !e.feed.url.is_empty() && e.feed.url == url)
 }
 
 /// Fills in what the stored entry lacks (address, count, author, image).
@@ -287,7 +355,8 @@ pub fn update(feed: &Feed) {
         return;
     }
     let mut s = st();
-    let Some(f) = s.subs.iter_mut().find(|f| f.id == feed.id) else { return };
+    let Some(e) = s.subs.iter_mut().find(|e| e.feed.id == feed.id) else { return };
+    let f = &mut e.feed;
     let mut changed = false;
     if f.url.is_empty() && !feed.url.is_empty() {
         f.url = feed.url.clone();
@@ -310,10 +379,6 @@ pub fn update(feed: &Feed) {
     }
 }
 
-pub fn missing_details(max: usize) -> Vec<i64> {
-    st().subs.iter().filter(|f| f.url.is_empty() || f.episode_count <= 0).take(max).map(|f| f.id).collect()
-}
-
 /// Keeps a feed-read podcast's address across restarts.
 pub fn keep_address(feed_id: i64, url: &str) {
     if !podcastrss::is_id(feed_id) || url.is_empty() {
@@ -334,8 +399,8 @@ pub fn keep_address(feed_id: i64, url: &str) {
 pub fn address(feed_id: i64) -> Option<String> {
     let path = {
         let s = st();
-        if let Some(f) = s.subs.iter().find(|f| f.id == feed_id && !f.url.is_empty()) {
-            return Some(f.url.clone());
+        if let Some(e) = s.subs.iter().find(|e| e.feed.id == feed_id && !e.feed.url.is_empty()) {
+            return Some(e.feed.url.clone());
         }
         s.db_path.clone()
     };

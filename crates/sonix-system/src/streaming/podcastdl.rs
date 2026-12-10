@@ -260,6 +260,7 @@ fn download_main(job: Job) {
         );
         podcaststate::downloaded(e.id, &job.path);
         fetch_cover(&job.folder, &job.image);
+        podcaststate::enforce_show_policies(e.feed_id);
     }
     sync();
     let cancelled = CANCEL.load(Relaxed);

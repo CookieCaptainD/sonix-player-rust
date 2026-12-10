@@ -1509,15 +1509,65 @@ fn unfollow() {
     }
 }
 
+fn show_keep_limit_menu(feed_id: i64, anchor: Obj) {
+    let settings = podcastsubs::settings(feed_id);
+    let make = |limit: i32, label: &str| {
+        let mut s = settings;
+        s.keep_limit = limit;
+        Item::new(label, move || {
+            podcastsubs::set_settings(feed_id, s);
+        })
+        .checked(settings.keep_limit == limit)
+    };
+    popover::show(
+        anchor,
+        &[
+            make(0, "Keep at most: Off"),
+            make(5, "Keep at most: 5"),
+            make(10, "Keep at most: 10"),
+            make(20, "Keep at most: 20"),
+        ],
+    );
+}
+
 fn row_menu(pool: usize, anchor: Obj) {
-    let id = ST.with(|s| {
+    let feed = ST.with(|s| {
         let i = usize::try_from(s.row_index[pool]).ok().filter(|&i| i < s.list_count)?;
         s.menu_row = Some(i);
-        s.feeds.get(i).map(|f| f.id)
+        s.feeds.get(i).cloned()
     });
-    let Some(id) = id else { return };
-    let item = if podcastsubs::is_followed(id) { Item::new("podcast_unfollow", unfollow) } else { Item::new("podcast_follow", follow) };
-    popover::show(anchor, &[item]);
+    let Some(feed) = feed else { return };
+    if !podcastsubs::is_followed(feed.id) {
+        popover::show(anchor, &[Item::new("podcast_follow", follow)]);
+        return;
+    }
+    let settings = podcastsubs::settings(feed.id);
+    let id = feed.id;
+    let keep_label = match settings.keep_limit {
+        5 => "Keep at most: 5",
+        10 => "Keep at most: 10",
+        20 => "Keep at most: 20",
+        _ => "Keep at most: Off",
+    };
+    let mut auto_s = settings;
+    auto_s.auto_download = !auto_s.auto_download;
+    let mut del_s = settings;
+    del_s.delete_played = !del_s.delete_played;
+    popover::show(
+        anchor,
+        &[
+            Item::new("Auto-download new episodes", move || {
+                podcastsubs::set_settings(id, auto_s);
+            })
+            .checked(settings.auto_download),
+            Item::new("Delete after heard", move || {
+                podcastsubs::set_settings(id, del_s);
+            })
+            .checked(settings.delete_played),
+            Item::new(keep_label, move || show_keep_limit_menu(id, anchor)),
+            Item::new("podcast_unfollow", unfollow),
+        ],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2501,6 +2551,7 @@ fn wifi_watch() {
         // Back: the catalogue's tabs work again, and the card stays until
         // another is picked.
         refresh_listening();
+        sonix_system::streaming::podcastauto::on_wifi_connect();
     }
 }
 

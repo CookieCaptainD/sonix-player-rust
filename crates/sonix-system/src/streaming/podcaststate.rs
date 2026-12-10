@@ -380,6 +380,9 @@ fn current_write(through: bool) {
     } else {
         writer_post(&key, &record);
     }
+    if record.played {
+        enforce_show_policies(record.feed_id);
+    }
 }
 
 fn current_load(path: &str) -> bool {
@@ -541,9 +544,20 @@ pub fn set_played(path: &str, played: bool) {
     if played {
         s.position = 0.0;
     }
+    if played {
+        let settings = super::podcastsubs::settings(s.feed_id);
+        if settings.delete_played && !s.path.is_empty() && super::podcastdl::owns(&s.path) {
+            let _ = std::fs::remove_file(&s.path);
+            let _ = std::fs::remove_file(format!("{}.tags", s.path));
+            s.path.clear();
+        }
+    }
     overlay_current(&key, &s);
     writer_drain();
     write_now(&key, &s);
+    if played {
+        enforce_show_policies(s.feed_id);
+    }
 }
 
 /// A position heard elsewhere (the media sync): taken over as it is.
@@ -736,6 +750,53 @@ pub fn in_progress(max: usize) -> Vec<EpisodeState> {
     out
 }
 
+/// Apply per-show policies after a played/download change: delete played
+/// downloads when enabled, then enforce keep limit (oldest heard first).
+pub fn enforce_show_policies(feed_id: i64) {
+    if feed_id <= 0 {
+        return;
+    }
+    let settings = super::podcastsubs::settings(feed_id);
+    if !settings.delete_played && settings.keep_limit <= 0 {
+        return;
+    }
+    let rows = for_feed(feed_id);
+    if settings.delete_played {
+        for r in &rows {
+            if r.played
+                && !r.path.is_empty()
+                && super::podcastdl::owns(&r.path)
+                && std::path::Path::new(&r.path).exists()
+            {
+                let _ = std::fs::remove_file(&r.path);
+                let _ = std::fs::remove_file(format!("{}.tags", r.path));
+            }
+        }
+    }
+    if settings.keep_limit > 0 {
+        let mut downloaded: Vec<_> = rows
+            .iter()
+            .filter(|r| {
+                !r.path.is_empty()
+                    && super::podcastdl::owns(&r.path)
+                    && std::path::Path::new(&r.path).exists()
+            })
+            .cloned()
+            .collect();
+        if downloaded.len() > settings.keep_limit as usize {
+            // Remove oldest heard first; never remove unplayed.
+            downloaded.sort_by_key(|r| (if r.played { 0i32 } else { 1i32 }, r.touched));
+            let excess = downloaded.len() - settings.keep_limit as usize;
+            for r in downloaded.into_iter().take(excess) {
+                if r.played {
+                    let _ = std::fs::remove_file(&r.path);
+                    let _ = std::fs::remove_file(format!("{}.tags", r.path));
+                }
+            }
+        }
+    }
+}
+
 /// Heard or not from a podcast's page, with no file to name it by.
 pub fn set_played_episode(episode: &Episode, image: &str, played: bool) {
     if episode.id <= 0 || dbs().db_path.is_empty() {
@@ -755,9 +816,20 @@ pub fn set_played_episode(episode: &Episode, image: &str, played: bool) {
     if played {
         s.position = 0.0;
     }
+    if played {
+        let settings = super::podcastsubs::settings(s.feed_id);
+        if settings.delete_played && !s.path.is_empty() && super::podcastdl::owns(&s.path) {
+            let _ = std::fs::remove_file(&s.path);
+            let _ = std::fs::remove_file(format!("{}.tags", s.path));
+            s.path.clear();
+        }
+    }
     overlay_current(&key, &s);
     writer_drain();
     write_now(&key, &s);
+    if played {
+        enforce_show_policies(s.feed_id);
+    }
 }
 
 /// Where the card is; "" forgets it.
