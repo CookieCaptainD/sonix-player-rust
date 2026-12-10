@@ -1089,6 +1089,7 @@ pub fn init() -> bool {
     register_hooks();
     alsa_controls::set_volume_percent(40); // audible on the dB taper
     alsa_controls::auto_set_output();
+    alsa_controls::volume_safety_enforce_active();
     {
         let mut st = lock();
         st.stop_thread = false;
