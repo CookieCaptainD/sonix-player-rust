@@ -293,7 +293,7 @@ pub(super) fn row_bind(p: usize, i: usize, index: i32) {
     w.button.y(model::row_y(p, index));
     // An album row is named by its value -- name and key -- and only the
     // name is for reading.
-    w.label.text(library::album_title(&name));
+    crate::shell::scrolltext::set(Some(w.label), library::album_title(&name));
     // Decided here and not at construction: the same panel serves Artists,
     // Albums and Genres in turn, and only the bind knows which is loaded.
     if panel_shows_icons(p) {
@@ -642,13 +642,12 @@ pub(super) fn build_row(p: usize, body: Obj, width: i32, is_tracks: bool) -> Row
     text.event_bubble(true);
 
     let label = Obj::label(text);
-    label.long_mode(LV_LABEL_LONG_MODE_DOTS);
     label.width(lv::pct(100));
-    // One line, always: dots wrap before they truncate, and a title on two
-    // lines pushes the badge under it out of the row.
+    // One line, always; long names scroll when enabled, dots otherwise.
     label.height(font::ui24().line_height());
     label.add_style(&STYLE_TEXT, 0);
     label.style_text_font(font::ui24(), 0);
+    crate::shell::scrolltext::apply_list(Some(label));
 
     let detail = Obj::new_obj(text);
     detail.remove_style_all();

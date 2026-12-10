@@ -10,12 +10,18 @@
 use super::animpark;
 use crate::fonts;
 use crate::lv::{self, sys::*, Image, Obj, Timer, Ui, UiRef};
+use sonix_system::core::config;
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 
 /// A reading pace at any length: an ICY on-air title is several times a track
 /// title, and under a fixed duration it would fly past unreadable.
-const SPEED_PX_S: i64 = 55;
+pub const SPEED_SLOW: i64 = 35;
+pub const SPEED_NORMAL: i64 = 55;
+pub const SPEED_FAST: i64 = 80;
+const SPEED_DEFAULT: i64 = SPEED_NORMAL;
+const SPEED_MIN: i64 = 20;
+const SPEED_MAX: i64 = 120;
 /// The floor stops a barely-overflowing title from twitching; the ceiling only
 /// bounds the pathological case.
 const MIN_MS: u32 = 4000;
@@ -24,6 +30,17 @@ const DELAY_MS: u32 = 2500;
 /// LVGL scrolls the text plus this many spaces (LV_LABEL_WAIT_CHAR_COUNT, not
 /// a public header): the measured distance is exactly the animated one.
 const WAIT_CHARS: i32 = 3;
+
+/// Whether list rows scroll long names. Now Playing and other always-on
+/// labels ignore this setting.
+pub fn auto_enabled() -> bool {
+    config::main().get_bool("ui", "scroll_names", false)
+}
+
+/// The current speed in pixels per second, clamped to 20..120.
+pub fn speed_px_s() -> i64 {
+    config::main().get_int("ui", "scroll_speed", SPEED_DEFAULT).clamp(SPEED_MIN, SPEED_MAX)
+}
 
 /// The template every scrolling label points at; the style keeps the pointer.
 struct Template(UnsafeCell<lv_anim_t>);
@@ -76,7 +93,6 @@ fn text_width(label: Obj, text: &str) -> i32 {
 
 const FADE_EDGE_PX: i32 = 24;
 const FADE_CACHE_MAX: usize = 8;
-const FADE_LABELS_MAX: usize = 16;
 const FADE_POLL_MS: u32 = 80;
 
 /// One size: `both` while the text moves, `tail` while it stands.
@@ -121,7 +137,7 @@ fn fade_masks(w: i32, h: i32) -> Option<Masks> {
 }
 
 /// The labels a mask has been worked out for.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Entry {
     label: Obj,
     masks: Option<Masks>, // None while the text fits
@@ -129,6 +145,11 @@ struct Entry {
     /// `resume` while it is still to be put back.
     resume_time: i32,
     resume: bool,
+    /// A list row label obeys the scroll_names switch.
+    list: bool,
+    /// Full text last set through `set()`. LVGL rewrites the label buffer in
+    /// DOT mode, so it cannot be used to measure the pass or the fade.
+    source: String,
 }
 
 static LABELS: UiRef<Vec<Entry>> = UiRef::new(Vec::new());
@@ -137,13 +158,10 @@ static FADE_TIMER: Ui<Option<Timer>> = Ui::new(None);
 fn entry(label: Obj) -> Option<Entry> {
     LABELS.with(|v| {
         if let Some(e) = v.iter().find(|e| e.label == label) {
-            return Some(*e);
+            return Some(e.clone());
         }
-        if v.len() >= FADE_LABELS_MAX {
-            return None;
-        }
-        let e = Entry { label, masks: None, resume_time: 0, resume: false };
-        v.push(e);
+        let e = Entry { label, masks: None, resume_time: 0, resume: false, list: false, source: String::new() };
+        v.push(e.clone());
         Some(e)
     })
 }
@@ -165,6 +183,14 @@ fn anim_of(label: Obj) -> *mut lv_anim_t {
 fn text_is_moving(label: Obj) -> bool {
     let a = anim_of(label);
     !a.is_null() && unsafe { (*a).act_time } > 0
+}
+
+fn list_enabled(e: &Entry) -> bool {
+    !e.list || auto_enabled()
+}
+
+fn label_source(e: &Entry) -> String {
+    if e.source.is_empty() { e.label.get_text() } else { e.source.clone() }
 }
 
 /// The right mask of the pair on the label, or none. Compared first: writing
@@ -199,10 +225,13 @@ fn fade_update(label: Obj) {
     let Some(mut e) = entry(label) else { return };
     let (w, h) = (label.get_width(), label.get_height());
     e.masks = None;
-    if w > 0 && text_width(label, &label.get_text()) > label.content_width() {
-        e.masks = fade_masks(w, h);
+    if list_enabled(&e) {
+        let src = label_source(&e);
+        if w > 0 && text_width(label, &src) > label.content_width() {
+            e.masks = fade_masks(w, h);
+        }
     }
-    store(e);
+    store(e.clone());
     fade_pick(&e);
     // One timer for every scrolling label, made when the first overflowing
     // one turns up and paused by the poll once none is left.
@@ -214,8 +243,9 @@ fn fade_update(label: Obj) {
     }
 }
 
-/// What LVGL is about to animate, as a duration at SPEED_PX_S. LVGL's own
-/// speed encoding caps a pass at 10230 ms, too short for a long radio title.
+/// What LVGL is about to animate, as a duration at the configured speed.
+/// LVGL's own speed encoding caps a pass at 10230 ms, too short for a long
+/// radio title.
 fn apply_duration(label: Obj, text: &str) {
     let font = label.get_text_font(LV_PART_MAIN);
     if font.0.is_null() || text.is_empty() {
@@ -226,14 +256,15 @@ fn apply_duration(label: Obj, text: &str) {
     if distance <= 0 {
         return;
     }
-    let ms = ((distance as i64 * 1000) / SPEED_PX_S).clamp(MIN_MS as i64, MAX_MS as i64) as u32;
+    let ms = ((distance as i64 * 1000) / speed_px_s()).clamp(MIN_MS as i64, MAX_MS as i64) as u32;
     label.style_anim_duration(ms, 0);
 }
 
 /// A change of text size: every pass measured again, the fades follow.
 fn fonts_changed() {
     for e in LABELS.with(|v| v.clone()) {
-        apply_duration(e.label, &e.label.get_text());
+        let src = label_source(&e);
+        apply_duration(e.label, &src);
         fade_update(e.label);
     }
 }
@@ -262,13 +293,14 @@ unsafe extern "C" fn resume_cb(ev: *mut lv_event_t) {
         return;
     }
     e.resume = false;
-    store(e);
+    let resume_time = e.resume_time;
+    store(e.clone());
     let a = anim_of(label);
     if a.is_null() || (*a).exec_cb.is_none() || (*a).path_cb.is_none() || (*a).duration == 0 {
         return;
     }
     // The pass may have got shorter (a smaller font): no further than its end.
-    (*a).act_time = e.resume_time.min((*a).duration as i32);
+    (*a).act_time = resume_time.min((*a).duration as i32);
     if (*a).act_time > 0 {
         (*a).current_value = ((*a).path_cb.unwrap())(a);
         ((*a).exec_cb.unwrap())((*a).var, (*a).current_value);
@@ -277,7 +309,12 @@ unsafe extern "C" fn resume_cb(ev: *mut lv_event_t) {
 }
 
 fn scroll_unpark(label: Obj) {
-    label.long_mode(LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
+    let mode = if entry(label).is_some_and(|e| list_enabled(&e)) {
+        LV_LABEL_LONG_MODE_SCROLL_CIRCULAR
+    } else {
+        LV_LABEL_LONG_MODE_DOTS
+    };
+    label.long_mode(mode);
     if entry(label).is_some_and(|e| e.resume) {
         // After the label's own handler, which set_long_mode just queued for
         // the same event: the animation exists by then.
@@ -301,9 +338,15 @@ pub fn apply(label: Option<Obj>) {
     if !REGISTERED.replace(true) {
         fonts::register_change(fonts_changed);
     }
+    let mut e = entry(label).unwrap();
+    if e.source.is_empty() {
+        e.source = label.get_text();
+        store(e.clone());
+    }
     label.long_mode(LV_LABEL_LONG_MODE_SCROLL_CIRCULAR);
     unsafe { lv_obj_set_style_anim(label.raw(), t, LV_PART_MAIN) };
-    apply_duration(label, &label.get_text());
+    let src = label_source(&e);
+    apply_duration(label, &src);
     // The width is not known yet, and changes with the box around it.
     label.on(LV_EVENT_SIZE_CHANGED, |e| fade_update(e.target()));
     // A label that goes away leaves the list: the next one could land on the
@@ -317,6 +360,44 @@ pub fn apply(label: Option<Obj>) {
     });
     fade_update(label);
     animpark::watch(label, scroll_park, scroll_unpark);
+}
+
+fn apply_mode(label: Obj) {
+    if animpark::is_parked(label) {
+        return;
+    }
+    let mode = if entry(label).is_some_and(|e| list_enabled(&e)) {
+        LV_LABEL_LONG_MODE_SCROLL_CIRCULAR
+    } else {
+        LV_LABEL_LONG_MODE_DOTS
+    };
+    label.long_mode(mode);
+    fade_update(label);
+}
+
+/// Applies the marquee to a list row's label. The row obeys the scroll_names
+/// switch, unlike the always-on surfaces.
+pub fn apply_list(label: Option<Obj>) {
+    let Some(label) = label else { return };
+    apply(Some(label));
+    if let Some(mut e) = entry(label) {
+        e.list = true;
+        store(e);
+    }
+    apply_mode(label);
+}
+
+/// Called after either setting changes. Re-modes list rows and re-measures
+/// durations for every scrolling label.
+pub fn settings_changed() {
+    let all = LABELS.with(|v| v.clone());
+    for e in &all {
+        if e.list {
+            apply_mode(e.label);
+        }
+        let src = label_source(e);
+        apply_duration(e.label, &src);
+    }
 }
 
 /// `text` on one line: control characters become one space, trailing spaces
@@ -373,6 +454,8 @@ pub fn set(label: Option<Obj>, text: &str) {
     // A new text scrolls from its start.
     if let Some(mut e) = entry(label) {
         e.resume = false;
+        e.source.clear();
+        e.source.push_str(&line);
         store(e);
     }
     // The duration first: changing it rebuilds the animation, so the text
