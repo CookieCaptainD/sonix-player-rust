@@ -3,13 +3,14 @@
 //! plus the accent colour, the clock position, the text size and the status
 //! bar's switches.
 
-use super::bootlogopage;
+use super::{accentpage, bootlogopage};
 use crate::fonts;
 use crate::lv::{self, font, sys::*, Event, Obj, Ui, OPA_COVER, RADIUS_CIRCLE, SIZE_CONTENT};
 use crate::nowplaying::player;
 use crate::screens;
 use crate::shell::gui::GuiConfig;
-use crate::shell::theme::{self, ACCENT_COUNT, STYLE_CARD, STYLE_TEXT, STYLE_TEXT_DIM};
+use crate::shell::icons;
+use crate::shell::theme::{self, ACCENT_COUNT, STYLE_CARD, STYLE_ICON, STYLE_TEXT, STYLE_TEXT_DIM};
 use crate::shell::{corners, settingsrow, switcher, topbar};
 use sonix_system::core::config;
 use sonix_system::core::lang::tr;
@@ -20,6 +21,10 @@ static BTN_LIGHT: Ui<Option<Obj>> = Ui::new(None);
 static BTN_CLOCK: Ui<[Option<Obj>; 4]> = Ui::new([None; 4]);
 /// The coloured circles.
 static BTN_ACCENT: Ui<[Option<Obj>; ACCENT_COUNT]> = Ui::new([None; ACCENT_COUNT]);
+/// The seventh swatch (opens picker) and its icon / value label.
+static BTN_ACCENT_CUSTOM: Ui<Option<Obj>> = Ui::new(None);
+static BTN_ACCENT_CUSTOM_ICON: Ui<Option<Obj>> = Ui::new(None);
+static CUSTOM_VALUE: Ui<Option<Obj>> = Ui::new(None);
 /// Normal / large, by the fonts' numbers.
 static TEXT_SIZE_PILL: Ui<[Option<Obj>; 2]> = Ui::new([None; 2]);
 
@@ -62,7 +67,7 @@ fn refresh_buttons() {
     let t = theme::theme();
     on.style_bg_color(t.accent, 0);
     if let Some(c) = on.child(0) {
-        c.style_text_color(lv::WHITE, 0);
+        c.style_text_color(theme::on_accent(), 0);
     }
     off.style_bg_color(t.surface_pressed, 0);
     if let Some(c) = off.child(0) {
@@ -71,18 +76,44 @@ fn refresh_buttons() {
 }
 
 /// The active circle wears a ring in the text colour; the rest sit flat.
+/// While a custom colour is live, the seventh circle is ringed instead.
 fn refresh_accent_buttons() {
+    let custom = theme::is_custom();
     let active = theme::get_accent();
     for (i, b) in BTN_ACCENT.get().into_iter().enumerate() {
         let Some(b) = b else { continue };
         b.style_bg_color(theme::accent_preset(i as i32), 0);
-        if i as i32 == active {
+        if !custom && i as i32 == active {
             b.style_border_width(3, 0);
             b.style_border_color(theme::theme().text_primary, 0);
             b.style_border_opa(OPA_COVER, 0);
         } else {
             b.style_border_width(0, 0);
         }
+    }
+    if let Some(b) = BTN_ACCENT_CUSTOM.get() {
+        b.style_bg_color(if custom { theme::custom_color() } else { theme::theme().surface_pressed }, 0);
+        if custom {
+            b.style_border_width(3, 0);
+            b.style_border_color(theme::theme().text_primary, 0);
+            b.style_border_opa(OPA_COVER, 0);
+        } else {
+            b.style_border_width(0, 0);
+        }
+    }
+    if let Some(icon) = BTN_ACCENT_CUSTOM_ICON.get() {
+        icon.style_image_recolor(if custom { theme::on_accent() } else { theme::theme().text_primary }, 0);
+        icon.style_image_recolor_opa(OPA_COVER, 0);
+    }
+}
+
+fn refresh_custom_value() {
+    let Some(l) = CUSTOM_VALUE.get() else { return };
+    if theme::is_custom() {
+        let c = theme::custom_color();
+        l.text(&format!("#{:02x}{:02x}{:02x}", c.red, c.green, c.blue));
+    } else {
+        l.text(&tr("appearance_choose"));
     }
 }
 
@@ -95,7 +126,7 @@ fn refresh_clock_buttons() {
         let on = i as i64 == active;
         b.style_bg_color(if on { t.accent } else { t.surface_pressed }, 0);
         if let Some(c) = b.child(0) {
-            c.style_text_color(if on { lv::WHITE } else { t.text_primary }, 0);
+            c.style_text_color(if on { theme::on_accent() } else { t.text_primary }, 0);
         }
     }
 }
@@ -207,7 +238,7 @@ pub fn init(cfg: &GuiConfig) {
     // A third card: the accent colour, as a row of coloured circles.
     let accent_card = choice_card(container, "appearance_accent_colour", true);
     let accent_row =
-        choice_row(accent_card, 14, LV_FLEX_FLOW_ROW, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER);
+        choice_row(accent_card, 10, LV_FLEX_FLOW_ROW, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER);
     let mut accents = [None; ACCENT_COUNT];
     for (i, slot) in accents.iter_mut().enumerate() {
         let b = Obj::button(accent_row);
@@ -223,6 +254,28 @@ pub fn init(cfg: &GuiConfig) {
         *slot = Some(b);
     }
     BTN_ACCENT.set(accents);
+
+    // Seventh swatch: opens the custom picker.
+    let custom = Obj::button(accent_row);
+    custom.size(48, 48);
+    custom.style_radius(RADIUS_CIRCLE, 0);
+    custom.style_shadow_width(0, 0);
+    custom.style_bg_opa(OPA_COVER, 0);
+    custom.style_border_width(0, 0);
+    custom.on(LV_EVENT_CLICKED, |_| {
+        if let Some(s) = accentpage::screen() { switcher::switch_screen(s); }
+    });
+    let icon = Obj::image(custom);
+    icon.src(&*icons::ICON_PLUS);
+    icon.add_style(&STYLE_ICON, 0);
+    icon.center();
+    BTN_ACCENT_CUSTOM.set(Some(custom));
+    BTN_ACCENT_CUSTOM_ICON.set(Some(icon));
+
+    let (_, v) = settingsrow::add(container, "appearance_custom_accent", true, |_| {
+        if let Some(s) = accentpage::screen() { switcher::switch_screen(s); }
+    });
+    CUSTOM_VALUE.set(v);
 
     // Straight under the accent, because it is what the tint is made from: the
     // same hue carried across the backgrounds, the cards and the status bar.
@@ -277,9 +330,11 @@ pub fn init(cfg: &GuiConfig) {
     refresh_buttons();
     refresh_clock_buttons();
     refresh_accent_buttons();
+    refresh_custom_value();
     refresh_text_size_pills();
     theme::register_refresh(refresh_buttons);
     theme::register_refresh(refresh_text_size_pills);
     theme::register_refresh(refresh_clock_buttons);
     theme::register_refresh(refresh_accent_buttons);
+    theme::register_refresh(refresh_custom_value);
 }
