@@ -57,6 +57,82 @@ pub fn update_file_find() -> Option<String> {
     find_in_dir(&super::sd_root()?, &update_stem()?)
 }
 
+/// The part of the model name that survives every image build: "HiBy R1" and
+/// "HiBy R3", from "HiBy R1" and "HiBy R3 Pro II". The stock R3 image spells
+/// it "HiBy R3PROII", so the full name would miss a stock image and refuse a
+/// legitimate rollback.
+fn model_marker(name: &str) -> String {
+    let mut parts = name.splitn(3, ' ');
+    let first = parts.next().unwrap_or(name);
+    let Some(second) = parts.next() else { return name.to_string() };
+    format!("{first} {second}")
+}
+
+/// Case-insensitive search across chunk boundaries. An image is tens of
+/// megabytes, so it is read a piece at a time; the last needle.len()-1 bytes
+/// stay in the buffer to catch a name split between two reads.
+fn file_contains(path: &str, needle: &str) -> bool {
+    use std::io::Read;
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut buf = [0u8; 8192];
+    let mut have = 0usize;
+    loop {
+        let n = match f.read(&mut buf[have..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        have += n;
+        let mut i = 0usize;
+        while i + needle.len() <= have {
+            if buf[i..i + needle.len()]
+                .iter()
+                .zip(needle.iter())
+                .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+            {
+                return true;
+            }
+            i += 1;
+        }
+        if have < needle.len() - 1 {
+            break;
+        }
+        let keep = needle.len() - 1;
+        buf.copy_within(have - keep..have, 0);
+        have = keep;
+    }
+    false
+}
+
+/// Checks an image before recovery is armed. The file name must be this
+/// model's, and the image must carry this model's name in its payload: the
+/// recovery kernel flashes whatever it is handed, so a wrong image renamed to
+/// the right file name would otherwise brick the player.
+pub fn update_model_check(path: &str) -> super::ota::Outcome {
+    use super::ota::Outcome;
+    if path.is_empty() {
+        return Outcome::ModelMismatch;
+    }
+    let Some(stem) = update_stem() else { return Outcome::NoModel };
+    let base = std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path);
+    let wanted = format!("{stem}.upt");
+    if !base.eq_ignore_ascii_case(&wanted) {
+        return Outcome::ModelMismatch;
+    }
+    let Some(model) = sysinfo::model() else { return Outcome::NoModel };
+    if model.name.is_empty() {
+        return Outcome::NoModel;
+    }
+    let marker = model_marker(model.name);
+    if file_contains(path, &marker) { Outcome::Ok } else { Outcome::ModelMismatch }
+}
+
 /// Arms recovery and reboots into it; does not return on the device. Only
 /// logs elsewhere: writing /dev/mtd5 on a developer's machine is not a
 /// mistake worth being able to make.
@@ -114,6 +190,29 @@ mod tests {
         assert_eq!(find_in_dir(root, "r1"), None);
         std::fs::write(dir.join("R1.Upt"), b"x").unwrap();
         assert!(find_in_dir(root, "r1").unwrap().ends_with("R1.Upt"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn model_marker_keeps_first_two_words() {
+        assert_eq!(model_marker("HiBy R1"), "HiBy R1");
+        assert_eq!(model_marker("HiBy R3 Pro II"), "HiBy R3");
+        assert_eq!(model_marker("Single"), "Single");
+    }
+
+    #[test]
+    fn file_contains_finds_marker_across_chunk_boundary() {
+        let dir = std::env::temp_dir().join(format!("sonix-fw-marker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("img.upt");
+        let mut bytes = vec![b'x'; 8190];
+        bytes.extend_from_slice(b"HiBy R3PROII");
+        bytes.extend_from_slice(&[b'y'; 32]);
+        std::fs::write(&path, &bytes).unwrap();
+        let p = path.to_str().unwrap();
+        assert!(file_contains(p, "HiBy R3"));
+        assert!(file_contains(p, "hiby r3proii"));
+        assert!(!file_contains(p, "HiBy R1"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

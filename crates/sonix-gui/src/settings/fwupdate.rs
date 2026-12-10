@@ -544,9 +544,20 @@ fn show_installing() {
     layout(PRODUCT_NAME, &tr("system_update_installing"), false, false);
     hide_buttons(0);
     let t = Timer::new(INSTALL_DELAY_MS, |_| {
-        firmware::update_start();
-        // Returns only on the host build.
-        close_card();
+        let Some(path) = firmware::update_file_find() else {
+            show_notice(&tr("system_update_file_missing"));
+            return;
+        };
+        match firmware::update_model_check(&path) {
+            Outcome::Ok => {
+                firmware::update_start();
+                // Returns only on the host build.
+                close_card();
+            }
+            Outcome::ModelMismatch => show_notice(&tr("system_update_model_mismatch")),
+            Outcome::NoModel => show_notice(&tr("system_update_unknown_model")),
+            _ => show_notice(&tr("system_update_file_missing")),
+        }
     });
     t.set_repeat_count(1);
 }
@@ -571,6 +582,8 @@ fn download_finished(r: Outcome) {
         Outcome::NoCard => show_notice(&tr("system_no_card")),
         Outcome::NoSpace => show_notice(&tr("system_update_no_space")),
         Outcome::Corrupt => show_notice(&tr("system_update_corrupt")),
+        Outcome::ModelMismatch => show_notice(&tr("system_update_model_mismatch")),
+        Outcome::NoModel => show_notice(&tr("system_update_unknown_model")),
         Outcome::Cancelled => close_card(),
         _ => show_notice(&tr("system_update_download_failed")),
     }
@@ -617,7 +630,12 @@ fn sd_clicked() {
             return;
         };
         log_info!("firmware: update file {path}");
-        firmware::update_start();
+        match firmware::update_model_check(&path) {
+            Outcome::Ok => firmware::update_start(),
+            Outcome::ModelMismatch => gui::popup_show("system_update_model_mismatch"),
+            Outcome::NoModel => gui::popup_show("system_update_unknown_model"),
+            _ => gui::popup_show("system_update_file_missing"),
+        }
     });
 }
 
