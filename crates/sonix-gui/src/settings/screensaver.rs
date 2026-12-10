@@ -17,7 +17,8 @@ use crate::shell::icons::{ICON_CHEVRON_UP, ICON_MUSIC_NOTE, ICON_RADIO_PLAYER};
 use crate::shell::{clocklabel, scrolltext, theme};
 use crate::standby;
 use sonix_system::core::config;
-use sonix_system::device::{power, screensaverpics};
+use sonix_system::core::lang::tr;
+use sonix_system::device::{clock, power, screensaverpics};
 use sonix_system::library::metadata;
 use sonix_system::playback::device_state;
 use std::ffi::c_void;
@@ -29,7 +30,7 @@ const DRAG_ENGAGE_PX: i32 = 8;
 const DISMISS_ANIM_MS: u32 = 180;
 /// The strip without artwork to size it from, and always over a picture from
 /// the folder (built to order there, nothing to measure).
-const DEFAULT_STRIP_H: i32 = 250;
+const DEFAULT_STRIP_H: i32 = 290;
 
 /// Where the picture comes from. Album is free; Images costs a decode at every
 /// wake, which is why it is not the default.
@@ -52,6 +53,7 @@ struct W {
     strip: Obj,
     title: Obj,
     artist: Obj,
+    date: Obj,
     clock: Obj,
     timer: Timer,
 }
@@ -85,6 +87,7 @@ static PICS: UiRef<Pics> = UiRef::new(Pics {
     next_pending: false,
 });
 static ENABLED: Ui<bool> = Ui::new(false);
+static SHOW_DATE: Ui<bool> = Ui::new(true);
 static SOURCE: Ui<Source> = Ui::new(Source::Album);
 static SCREEN_W: Ui<i32> = Ui::new(0);
 static SCREEN_H: Ui<i32> = Ui::new(0);
@@ -117,6 +120,10 @@ pub fn is_visible() -> bool {
 
 pub fn get_enabled() -> bool {
     ENABLED.get()
+}
+
+pub fn get_show_date() -> bool {
+    SHOW_DATE.get()
 }
 
 pub fn source() -> Source {
@@ -243,6 +250,16 @@ pub fn set_enabled(on: bool) {
     }
 }
 
+pub fn set_show_date(on: bool) {
+    SHOW_DATE.set(on);
+    {
+        let mut c = config::main();
+        c.set_bool("screen", "screensaver_show_date", on);
+        c.save();
+    }
+    refresh_date();
+}
+
 /// Resizes the strip and gives the picture what is left. LVGL paints what a
 /// background image does not cover, so the strip takes the picture's height.
 /// Over a photograph from the folder the picture is the whole screen and the
@@ -338,8 +355,43 @@ fn now_key(s: &device_state::State) -> String {
     if s.live { s.metadata.title.clone() } else { s.current_file.clone() }
 }
 
+fn refresh_date() {
+    let Some(w) = WIDGETS.get() else { return };
+    if !SHOW_DATE.get() || !clock::is_set() {
+        w.date.text("");
+        w.date.hidden(true);
+        return;
+    }
+
+    const MONTHS: [&str; 12] = [
+        "podcast_january",
+        "podcast_february",
+        "podcast_march",
+        "podcast_april",
+        "podcast_may",
+        "podcast_june",
+        "podcast_july",
+        "podcast_august",
+        "podcast_september",
+        "podcast_october",
+        "podcast_november",
+        "podcast_december",
+    ];
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+        w.date.text("");
+        w.date.hidden(true);
+        return;
+    }
+    let month = tr(MONTHS[(tm.tm_mon as usize) % 12]);
+    w.date.text(&format!("{} {} {}", tm.tm_mday, month, tm.tm_year + 1900));
+    w.date.hidden(false);
+}
+
 fn refresh_clock() {
     clocklabel::refresh(WIDGETS.get().map(|w| w.clock));
+    refresh_date();
 }
 
 /// The album artwork is borrowed for as long as the screensaver is up; a
@@ -589,6 +641,7 @@ pub fn init(cfg: &GuiConfig) {
     {
         let c = config::main();
         ENABLED.set(c.get_bool("screen", "screensaver", false));
+        SHOW_DATE.set(c.get_bool("screen", "screensaver_show_date", true));
         SOURCE.set(if c.get_int("screen", "screensaver_source", 0) == Source::Images as i64 {
             Source::Images
         } else {
@@ -668,10 +721,18 @@ pub fn init(cfg: &GuiConfig) {
     artist.style_text_align(LV_TEXT_ALIGN_CENTER, 0);
     scrolltext::apply(Some(artist));
 
+    let date = Obj::label(strip);
+    date.width(lv::pct(100));
+    date.style_text_font(font::ui22(), 0);
+    date.style_text_color(lv::WHITE, 0);
+    date.style_text_align(LV_TEXT_ALIGN_CENTER, 0);
+    date.text("");
+    date.hidden(true);
+
     // The time, in the largest figures the screen has.
     let clock = clocklabel::create(strip, font::ui72(), 72, font::ui32(), 32);
     clock.style_text_color(lv::WHITE, 0);
-    clock.style_pad_top(6, 0);
+    clock.style_pad_top(2, 0);
 
     // The way out, spelled out: a sign, not a button -- a finger on it talks
     // to the saver underneath, where the drag lives.
@@ -697,7 +758,8 @@ pub fn init(cfg: &GuiConfig) {
     // With the panel off nothing is scanned out: no ticking all night.
     standby::pause_in_standby(timer);
 
-    WIDGETS.set(Some(W { saver, cover_box, cover_img, placeholder, strip, title, artist, clock, timer }));
+    WIDGETS.set(Some(W { saver, cover_box, cover_img, placeholder, strip, title, artist, date, clock, timer }));
+    refresh_date();
 }
 
 /// `style_bg_image_src` with a raw source (NULL clears it).
