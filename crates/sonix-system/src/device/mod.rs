@@ -60,6 +60,8 @@ pub fn register_hooks() {
         let mut d = crate::audio::usbdac::hooks();
         d.usb_set_dac_mode = Some(usb::set_dac_mode);
         d.usb_product = Some(usb::product);
+        d.set_charging_allowed = Some(power::set_charging_allowed);
+        d.suppress_charging = Some(system::suppress_charging);
         crate::audio::usbdac::set_hooks(d);
     }
 }

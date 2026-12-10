@@ -32,6 +32,9 @@ const REG_VOLTAGE: u8 = 0x64;
 const VOLTAGE_MASK: u8 = 0x07;
 const VOLTAGE_CAP: u8 = 3;
 const VOLTAGE_STOCK: u8 = 5;
+/// REG18h[1]: the cell-charge enable (R1 PMIC is the charger).
+const REG_CHARGE: u8 = 0x18;
+const CHARGE_ENABLE_BIT: u8 = 0x02;
 const REASSERT_MS: u128 = 5000;
 /// The current found before the cap first lowered it.
 const CURRENT_KEY: &str = "axp_charge_current";
@@ -72,6 +75,12 @@ struct State {
     voltage_stock: u8,
     voltage_seen: bool,
     first_contact: bool,
+    // USB DAC: the cell-charge enable bit (REG18h[1]) held off while the
+    // DAC toggle is off. A release is retried until confirmed; a confirmed
+    // release is not re-asserted forever.
+    want_charge_enabled: bool,
+    charge_configured: bool,
+    charge_release_pending: bool,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -83,6 +92,9 @@ static STATE: Mutex<State> = Mutex::new(State {
     voltage_stock: VOLTAGE_STOCK,
     voltage_seen: false,
     first_contact: false,
+    want_charge_enabled: true,
+    charge_configured: false,
+    charge_release_pending: false,
 });
 
 /// Writes `target` into the bits of `mask` and reads it back.
@@ -134,6 +146,26 @@ impl State {
         let ok = self.apply_current(r) && ok;
         self.holding = self.want_voltage && r.read(REG_STATUS).is_some_and(|s| s & 7 == STATUS_DONE);
         ok
+    }
+
+    fn apply_charge(&mut self, r: &mut impl Regs) -> bool {
+        if !self.charge_configured {
+            return true;
+        }
+        let want = self.want_charge_enabled;
+        let ok = set_field(r, REG_CHARGE, CHARGE_ENABLE_BIT, if want { CHARGE_ENABLE_BIT } else { 0 });
+        if want {
+            // A release is retried until the PMIC confirms it, then left alone.
+            self.charge_release_pending = !ok;
+        } else {
+            // A stop stays enforced until the PMIC agrees.
+            self.charge_release_pending = false;
+        }
+        ok
+    }
+
+    fn charge_needs_tick(&self) -> bool {
+        self.charge_configured && (!self.want_charge_enabled || self.charge_release_pending)
     }
 }
 
@@ -204,16 +236,56 @@ pub fn tick(charger: bool) {
         }
     };
     let mut s = state();
+    let need_limits = s.configured;
+    let need_charge = s.charge_needs_tick();
+    if !need_limits && !need_charge {
+        return;
+    }
     let Some(every) = reassert_every(super::saver::enabled(), charger, plugged_ms) else {
         s.next = None; // due at once when a charger comes
         s.holding = false;
         return;
     };
-    if !s.configured || s.next.is_some_and(|t| t.elapsed().as_millis() < every) {
+    if s.next.is_some_and(|t| t.elapsed().as_millis() < every) {
         return;
     }
     s.next = Some(std::time::Instant::now());
-    s.apply(&mut Pmic);
+    if need_limits {
+        s.apply(&mut Pmic);
+    } else {
+        s.holding = false;
+    }
+    if need_charge {
+        s.apply_charge(&mut Pmic);
+    }
+}
+
+/// USB DAC (R1 PMIC charger): allow or forbid cell charging by toggling
+/// REG18h[1]. A stop stays enforced until confirmed; a release is retried
+/// until confirmed and then left alone.
+pub fn set_charging_enabled(enabled: bool) {
+    if !applies() || cfg!(not(target_arch = "mips")) {
+        return;
+    }
+    let mut s = state();
+    s.charge_configured = true;
+    s.want_charge_enabled = enabled;
+    s.charge_release_pending = enabled;
+    let ok = s.apply_charge(&mut Pmic);
+    if enabled {
+        s.charge_release_pending = !ok;
+    }
+    s.next = Some(std::time::Instant::now());
+    crate::log_info!(
+        "axpcharge: cell charging {}{}",
+        if enabled { "allowed" } else { "stopped" },
+        if ok { "" } else { " (the PMIC did not take it, retrying)" }
+    );
+}
+
+/// Release the DAC charge stop (startup / poweroff / DAC exit).
+pub fn release_charging() {
+    set_charging_enabled(true);
 }
 
 /// The voltage cap is on and the PMIC reports the charge done.
