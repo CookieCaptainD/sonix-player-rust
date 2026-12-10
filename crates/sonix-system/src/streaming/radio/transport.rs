@@ -5,7 +5,7 @@
 //! at its next step, and a new one starts only after the old one is joined.
 
 use super::{onair_clean, station_problem, store, Now, Station};
-use crate::audio::{eq, external, player};
+use crate::audio::{eq, external, player, swvolume};
 use crate::core::lang::{tr, trf};
 use crate::decode::aacdec::AacDec;
 use crate::net::hls::{self, Hls};
@@ -504,10 +504,16 @@ fn push_pcm(out: &mut Out, pcm: &mut [i16], frames: usize, rate: i32, channels: 
     if channels == 2 {
         let s = &mut pcm[..frames * 2];
         eq::process(s, 2, rate);
+        if swvolume::active() {
+            swvolume::apply_s16(s);
+        }
         external::write(bytes_of(s), frames);
     } else {
         let mut s = to_stereo(pcm, frames, channels as usize, |v| v as i16);
         eq::process(&mut s, 2, rate);
+        if swvolume::active() {
+            swvolume::apply_s16(&mut s);
+        }
         external::write(bytes_of(&s), frames);
     }
     true
@@ -523,10 +529,16 @@ fn push_pcm32(out: &mut Out, pcm: &mut [i32], frames: usize, rate: i32, channels
     if channels == 2 {
         let s = &mut pcm[..frames * 2];
         eq::process_s32(s, 2, rate);
+        if swvolume::active() {
+            swvolume::apply_s32(s);
+        }
         external::write(bytes_of(s), frames);
     } else {
         let mut s = to_stereo(pcm, frames, channels as usize, |v| v as i32);
         eq::process_s32(&mut s, 2, rate);
+        if swvolume::active() {
+            swvolume::apply_s32(&mut s);
+        }
         external::write(bytes_of(&s), frames);
     }
     true
