@@ -7,6 +7,7 @@
 //! powering off a music player in a pocket must take a deliberate gesture,
 //! not a stray tap.
 
+use crate::library::browser;
 use crate::lv::{self, font, sys::*, Image, Obj, Ui, OPA_20, OPA_30, OPA_40, OPA_80, OPA_COVER, OPA_TRANSP, RADIUS_CIRCLE};
 use crate::shell::gui::{self, GuiConfig};
 use crate::shell::icons::{ICON_CLOSE, ICON_POWER_OFF, ICON_REBOOT};
@@ -74,12 +75,14 @@ pub fn request_show() {
 // than one that takes an extra moment to stop.
 fn do_power_off() {
     log_info!("power: shutting down");
+    browser::state_flush();
     power::shutdown();
 }
 
 fn do_reboot() {
     log_info!("power: rebooting");
     device_state::remember_flush();
+    browser::state_flush();
     clock::shutdown();
     radio::store_close();
     qobuzcache::clear_on_exit();
